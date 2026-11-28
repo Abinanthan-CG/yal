@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
+
+PackageIdentifier: Abinanthan-CG.YAL
+PackageVersion: 1.1.0
+InstallerLocale: en-US
+Platform:
+- Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+- interactive
+- silent
+UpgradeBehavior: install
+Protocols:
+- tinycast
+ReleaseDate: 2026-11-29
+AppsAndFeaturesEntries:
+- DisplayName: YAL
+  Publisher: YAL
+  InstallerType: nullsoft
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/Abinanthan-CG/yal/releases/download/v1.1.0/yal-setup-1.1.0-x64.exe
+  InstallerSha256: D9D0FF0303A762AFA03DAA90A13BE8CB4BC5FAE5E1F60C0A3E1B3A0ED07F19DE
+- Architecture: arm64
+  InstallerUrl: https://github.com/Abinanthan-CG/yal/releases/download/v1.1.0/yal-setup-1.1.0-arm64.exe
+  InstallerSha256: B28C43D5D05581A8A0A6FDDD29BE71B6546058D75DBCD1FAE81F642D33A25B14
+ManifestType: installer
+ManifestVersion: 1.12.0
