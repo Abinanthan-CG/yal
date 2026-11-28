@@ -107,7 +107,7 @@ jobs:
       - name: The self-test passes
         run: ./target/release/yal.exe --self-test
 
-      - name: Build the installer and the portable zip
+      - name: Build the installer
         run: cargo run --quiet -p xtask -- dist --arch x64
 
       - name: The installer smoke test
@@ -120,6 +120,5 @@ jobs:
           name: yal-windows-x64
           path: |
             dist/yal-setup-*-x64.exe
-            dist/yal-*-x64-portable.zip
             dist/SHA256SUMS.txt
           if-no-files-found: ignore

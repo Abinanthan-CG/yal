@@ -4,9 +4,8 @@
 
 .DESCRIPTION
     A thin wrapper over `cargo xtask dist`. It runs the tests, builds the
-    release binaries and the helper processes, builds the NSIS installer and
-    the portable zip, and writes the SHA-256 checksums. It exits non-zero on
-    any failure.
+    release binary and the NSIS installer, and writes the SHA-256 checksums.
+    It exits non-zero on any failure.
 
 .PARAMETER SkipTests
     Build without running the test suite.

@@ -6,13 +6,9 @@
 
 ## Install it
 
-Run `yal-setup-<version>-x64.exe` from the releases page. The installer is per
-user: it never asks for administrator rights, and it can be removed completely
-from *Settings → Apps → Installed apps*.
-
-If you prefer to try it without installing, download the portable zip, extract
-it anywhere, and run `yal.exe`. A portable build keeps its data in a folder
-next to the executable, so nothing is left in your profile.
+Run `yal-setup-<version>-x64.exe` (or `-arm64.exe` on Windows on ARM) from the
+releases page. The installer is per user: it never asks for administrator
+rights, and it can be removed completely from *Settings → Apps → Installed apps*.
 
 ---
 
@@ -115,8 +111,7 @@ Nothing leaves your machine unless you ask it to.
 
 ## Next
 
-- [Installing](installing.md) — the installer, the portable build, the
-  checksums, and how to remove YAL
+- [Installing](installing.md) — the installer, the checksums, and how to remove YAL
 - [Settings](settings.md) — what each setting does
 - [Troubleshooting](troubleshooting.md) — when it does not work
 - [Shortcuts](../SHORTCUTS.md) — every shortcut in the palette

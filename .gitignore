@@ -48,3 +48,6 @@ palette-*.png
 # The reverse-engineering toolchain's own working files; the tools live
 # outside the repository in C:\Users\dabin\tools\rea
 /.re-tools/
+
+# Local OpenCode agent plans and scratch walkthroughs
+/.opencode/

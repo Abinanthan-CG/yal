@@ -13,6 +13,5 @@ publish = false
 anyhow.workspace = true
 sha2.workspace = true
 hex.workspace = true
-zip.workspace = true
 chrono.workspace = true
 tc-core = { path = "../crates/tc-core" }

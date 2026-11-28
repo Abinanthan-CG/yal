@@ -130,7 +130,7 @@ Each one is started by the launcher and its standard output is read as JSON.
 | `cargo xtask ledger` | Generate `parity/parts/generated/` from the upstream documentation |
 | `cargo xtask tags` | Print the rows a count check binds to |
 | `cargo xtask i18n` | Regenerate the string catalogue from upstream's `Localizable.xcstrings` |
-| `cargo xtask dist` | Build the release binaries, the installer, the portable zip and the checksums |
+| `cargo xtask dist` | Build the release binary, the NSIS installer, and the checksums |
 | `cargo xtask selftest` | Run the self-test |
 
 ### The frontend

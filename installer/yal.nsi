@@ -126,7 +126,7 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function .onInit
-  ; A running instance holds the portable data folder, so close it first.
+  ; Close any running instance before replacing the installed binary.
   IfFileExists "$INSTDIR\yal.exe" 0 +2
   ExecWait '"$INSTDIR\yal.exe" --quit-running' $0
 FunctionEnd

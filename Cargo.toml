@@ -63,10 +63,6 @@ ed25519-dalek = "2"
 zstd = "0.13"
 tar = "0.4"
 flate2 = "1"
-# `zip` 9.0.5 fixes RUSTSEC-2026-0548: a ZIP archive can name an entry twice - once in
-# the local file header and once in the central directory - and a reader that uses the
-# local names can write files under names a check never saw.
-zip = { version = "9", default-features = false, features = ["deflate"] }
 rqrr = { version = "0.11", default-features = false }
 walkdir = "2"
 globset = "0.4"

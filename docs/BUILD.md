@@ -33,7 +33,7 @@ and window mover) and exits non-zero if any check fails.
 
 ---
 
-## Full release build (installer + portable zip)
+## Full release build (installer)
 
 ```powershell
 .\scripts\build.ps1 -Arch x64
@@ -50,7 +50,6 @@ Artifacts are written to `dist/`:
 | Artifact | Description |
 |---|---|
 | `dist/yal-setup-<version>-x64.exe` | Per-user NSIS installer (`RequestExecutionLevel user`) |
-| `dist/yal-<version>-x64-portable.zip` | Standalone portable build |
 | `dist/SHA256SUMS.txt` | SHA-256 checksums for verification |
 
 Useful switches:

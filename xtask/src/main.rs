@@ -1,7 +1,7 @@
 //! `xtask` - build orchestration for YAL.
 //!
 //! Subcommands:
-//!   dist      build the release binary, installer, portable zip and checksums
+//!   dist      build the release binary, NSIS installer, and checksums
 //!   selftest  run `yal.exe --self-test` and print its JSON report
 //!
 //! Run with: `cargo run -q -p xtask -- <command>`
@@ -35,7 +35,7 @@ fn print_help() {
          Usage: cargo run -q -p xtask -- <command>\n\
          \n\
          Commands:\n\
-         \x20 dist              Build yal.exe, installer, portable zip and checksums\n\
+         \x20 dist              Build yal.exe, NSIS installer, and checksums\n\
          \x20 selftest          Run yal.exe --self-test and print its JSON report\n"
     );
 }

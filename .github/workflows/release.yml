@@ -118,7 +118,6 @@ jobs:
           name: yal-${{ matrix.arch }}
           path: |
             dist/yal-setup-*-${{ matrix.arch }}.exe
-            dist/yal-*-${{ matrix.arch }}-portable.zip
           if-no-files-found: error
 
   sign:
@@ -135,8 +134,8 @@ jobs:
       - name: Collect release assets and write SHA256SUMS.txt
         run: |
           mkdir -p release-assets
-          cp artifacts/*/*.exe artifacts/*/*.zip release-assets/
-          (cd release-assets && sha256sum *.exe *.zip > SHA256SUMS.txt)
+          cp artifacts/*/*.exe release-assets/
+          (cd release-assets && sha256sum *.exe > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
       # The signature is a promise about the release. When there is no key
@@ -150,7 +149,7 @@ jobs:
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
           chmod 600 "$RUNNER_TEMP/minisign.key"
           cd release-assets
-          for f in *.exe *.zip SHA256SUMS.txt; do
+          for f in *.exe SHA256SUMS.txt; do
             minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f" < /dev/null
           done
           rm -f "$RUNNER_TEMP/minisign.key"

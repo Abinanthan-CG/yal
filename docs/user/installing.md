@@ -37,42 +37,13 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\YAL-stable
 
 ---
 
-## The portable build
-
-Download `yal-<version>-x64-portable.zip`, extract it, and run `yal.exe`.
-
-A portable build keeps **everything** next to the executable, in a `portable`
-folder:
-
-```text
-yal-0.1.0-x64-portable\
-  yal.exe
-  yal-indexer.exe
-  yal-ocr.exe
-  yal-dictation.exe
-  portable
-  portable\
-    settings.json
-    quicklinks.sqlite3
-    ...
-```
-
-Nothing is written to `%APPDATA%` and nothing is written to the registry, so
-you can run it from a USB stick with nothing left behind.
-
-**One exception:** your AI provider keys are still kept in Windows Credential
-Manager, not in the portable folder. A key in a file on a USB stick is not a
-secret.
-
----
-
 ## The checksums
 
 Every release publishes a `SHA256SUMS.txt`. Check it before you run
 anything:
 
 ```powershell
-Get-FileHash .\yal-setup-0.1.0-x64.exe -Algorithm SHA256
+Get-FileHash .\yal-setup-1.1.0-x64.exe -Algorithm SHA256
 ```
 
 Compare the value with the one in `SHA256SUMS.txt`. They must be the same.

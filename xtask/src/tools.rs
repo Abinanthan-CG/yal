@@ -122,7 +122,7 @@ const ARTIFACTS: &[Artifact] = &[
     },
 ];
 
-/// Build release binaries, the installer, the portable zip and the checksums.
+/// Build release binaries, the NSIS installer, and the checksums.
 pub fn dist(args: &[String]) -> Result<()> {
     let channel = flag_value(args, "--channel").unwrap_or_else(|| "stable".to_string());
     let only = flag_value(args, "--arch");
@@ -180,11 +180,8 @@ pub fn dist(args: &[String]) -> Result<()> {
         }
         copy_if_present(&root.join("assets"), &stage)?;
         copy_if_present(&root.join("installer").join("assets"), &stage)?;
-        // The portable build keeps its data beside the executable.
-        std::fs::write(stage.join("portable"), b"yal portable marker\n")
-            .context("writing portable marker")?;
 
-        // Installer
+        // Installer (never includes the portable marker so installed builds use %APPDATA%\yal).
         let nsi = root.join("installer").join("yal.nsi");
         if !nsi.exists() {
             bail!("installer script {} is missing", nsi.display());
@@ -217,12 +214,6 @@ pub fn dist(args: &[String]) -> Result<()> {
             "NSIS installer build",
         )?;
         produced.push(setup);
-
-        // Portable zip
-        let zip_path = dist_dir.join(format!("yal-{version}-{file}-portable.zip"));
-        println!("dist: building portable zip {}", zip_path.display());
-        make_zip(&stage, &zip_path)?;
-        produced.push(zip_path);
     }
 
     // Checksums
@@ -271,11 +262,7 @@ fn write_packaging_manifests(
     };
     let installer_x64 = digest_of(&format!("yal-setup-{version}-x64.exe"));
     let installer_arm64 = digest_of(&format!("yal-setup-{version}-arm64.exe"));
-    let portable_x64 = digest_of(&format!("yal-{version}-x64-portable.zip"));
-    let portable_arm64 = digest_of(&format!("yal-{version}-arm64-portable.zip"));
-    let (Some(installer_x64), Some(installer_arm64), Some(portable_x64), Some(portable_arm64)) =
-        (installer_x64, installer_arm64, portable_x64, portable_arm64)
-    else {
+    let (Some(installer_x64), Some(installer_arm64)) = (installer_x64, installer_arm64) else {
         // A single architecture was built, so there is nothing complete to
         // write. The release workflow builds both.
         return Ok(());
@@ -295,8 +282,6 @@ fn write_packaging_manifests(
             "{{INSTALLER_SHA256_ARM64_UPPER}}",
             installer_arm64.to_ascii_uppercase(),
         ),
-        ("{{PORTABLE_SHA256_X64}}", portable_x64),
-        ("{{PORTABLE_SHA256_ARM64}}", portable_arm64),
     ];
 
     let out_dir = dist_dir.join("packaging");
@@ -349,36 +334,6 @@ fn copy_if_present(dir: &Path, stage: &Path) -> Result<()> {
             std::fs::copy(&path, stage.join(entry.file_name()))?;
         }
     }
-    Ok(())
-}
-
-fn make_zip(stage: &Path, zip_path: &Path) -> Result<()> {
-    use std::io::Write;
-    let file = std::fs::File::create(zip_path).context("creating portable zip")?;
-    let mut zip = zip::ZipWriter::new(file);
-    let options = zip::write::FileOptions::<()>::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(0o755);
-    let mut stack = vec![stage.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let name = path
-                .strip_prefix(stage)
-                .expect("staged path is under the staging directory")
-                .to_string_lossy()
-                .replace('\\', "/");
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                zip.start_file(name, options)?;
-                let bytes = std::fs::read(&path)?;
-                zip.write_all(&bytes)?;
-            }
-        }
-    }
-    zip.finish()?;
     Ok(())
 }
 
