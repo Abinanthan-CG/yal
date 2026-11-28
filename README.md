@@ -36,6 +36,8 @@ Ctrl + Space      Alternative open shortcut
 Ctrl + K          Open contextual Action Panel for any item
 Ctrl + I          Toggle Master-Detail info & preview pane
 Tab / Shift+Tab   Fill inline Quicklink arguments or drill into folders
+Ctrl + Alt + T    Screen OCR & QR code capture
+Ctrl + Alt + X    Pixel-magnifier Color Picker
 ```
 
 ---
@@ -67,19 +69,21 @@ Tab / Shift+Tab   Fill inline Quicklink arguments or drill into folders
 
 ---
 
-## Features (v1.0.1)
+## Features (v1.1.0)
 
-- **Native Win32 + Direct2D UI:** Hardware-accelerated rendering with Windows 11 rounded corners, native shadows, per-monitor DPI scaling, automatic Dark & Light themes, and **Compact** (single search pill) or **Expanded** window mode.
+- **Native Win32 + Direct2D UI & First-Run Onboarding:** Hardware-accelerated rendering with Windows 11 rounded corners, native shadows, per-monitor DPI scaling, automatic Dark & Light themes, **Compact** (single search pill) or **Expanded** window mode, and an interactive 5-step Direct2D First-Run Onboarding Wizard (`Show Welcome Guide` / `--onboarding`).
+- **Native Screen OCR & QR Decoder (`Ctrl+Alt+T`):** Built-in WinRT OCR + pure-Rust QR decoding directly from any screen region or clipboard image (`Ctrl+Shift+O`) with Smart reflow vs. Raw mode (`Tab`), small-crop upscaling, and configurable OCR language.
+- **Color Picker & Inspector (`Ctrl+Alt+X`):** Pixel-magnifier loupe with arrow-key precision nudging, `HEX` / `RGB` / `HSL` / `OKLCH` formats, persistent Color History, WCAG `AA`/`AAA` contrast ratios, and a 9-step shade ramp.
 - **Instant App & Command Search:** Indexes Start Menu, App Paths, registry uninstall entries, and Microsoft Store / MSIX apps with real extracted Windows icons, frecency learning, favorites (`Ctrl+1..0`), and per-command hotkeys & aliases.
 - **Fast Local File Search:** Background SQLite WAL + FTS5 trigram index across your user folders with a live overlapped Win32 `FileWatcher`, type filters, folder drill-down (`Tab`), preview pane (`Ctrl+I`), Reveal in Explorer, and Recycle Bin support.
 - **Swiss-Army Calculator:** Live arithmetic, units & compound measures, 159 fiat + 23 crypto currencies (live FX), DST-aware world clocks & date countdowns (`hours till 27 nov`, `days between ...`), variables & `ans`, color space transforms (`#hex` / `rgb` / `hsl`), statistics, finance, chemistry, and Calculator History.
-- **Rich Clipboard History & Paste Queue:** Captures text, links, emails, color swatches, files, and images with pinning, filtering, preview, and sequential `Paste Queue` (`Paste Next`).
+- **Rich Clipboard History, Preview Selection, Editor & Paste Queue:** Captures text, links, emails, color swatches, files, and images with pinning, filtering, scrollable/selectable preview text (`Ctrl+C` partial copy), multi-line clip editing (`Ctrl+E`), Clipboard Image OCR (`Ctrl+Shift+O`), and sequential `Paste Queue` (`Paste Next`).
 - **Snippets & Auto-Expansion:** Markdown-backed snippets with `{clipboard}`, `{selection}`, `{date}`, `{time}`, `{uuid}`, `{cursor}`, `{argument}`, and nested `{snippet:...}` templates, plus background `!keyword` auto-expansion and Raycast snippet import.
 - **2D Color Emoji & Symbol Picker:** Full searchable DirectWrite color emoji grid with frequent recents and pinning.
 - **Window Management & Switcher:** 40 native window tiling/snapping commands (halves, thirds, quarters, sixths, center, display moves, undo) plus live open-window switching.
 - **Quicklinks, Quick Notes & Fallback Search:** Parameterized `{query}` Quicklinks with inline `Tab` argument pills, persistent Quick Notes, and always-on `Use "<query>" with...` fallback search commands.
 - **Custom Commands & Shell Runner:** PowerShell, `cmd`, Git Bash, and WSL script commands running inside Win32 Job Objects, plus Raycast script-command import.
-- **Power-User Input & Backup:** Optional `CapsLock` Hyperkey, live hotkey recorder, 64 built-in Settings, `tinycast://` deep links, and SHA-256 verified backup & restore.
+- **Power-User Input & Backup:** Optional `CapsLock` Hyperkey, live hotkey recorder, built-in Settings, `tinycast://` deep links, and SHA-256 verified backup & restore.
 
 ---
 
@@ -87,13 +91,19 @@ Tab / Shift+Tab   Fill inline Quicklink arguments or drill into folders
 
 ### Per-user installer (recommended)
 
-Download `yal-setup-1.0.1-x64.exe` (or `-arm64.exe`) from the
+Download `yal-setup-1.1.0-x64.exe` (or `-arm64.exe`) from the
 [Releases page](https://github.com/Abinanthan-CG/yal/releases) and run it.
 
 - Installs **per user** (`%LOCALAPPDATA%\Programs\yal`) — never asks for administrator rights.
 - Offers optional Start Menu shortcut, Desktop shortcut, and Launch at Login.
 - Registers the `tinycast://` link protocol for your user account only.
 - Cleanly uninstallable from *Settings → Apps → Installed apps* while preserving your data in `%APPDATA%\yal` unless you choose to remove it.
+
+Verify any release installer against `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\yal-setup-1.1.0-x64.exe -Algorithm SHA256
+```
 
 ### Scoop
 
@@ -104,20 +114,10 @@ scoop bucket add yal https://github.com/Abinanthan-CG/yal
 scoop install yal/yal
 ```
 
-### Portable build
-
-Download `yal-1.0.1-x64-portable.zip` (or `-arm64-portable.zip`), extract it anywhere, and run `yal.exe`.
-
-Verify any release download against `SHA256SUMS.txt`:
-
-```powershell
-Get-FileHash .\yal-setup-1.0.1-x64.exe -Algorithm SHA256
-```
-
 ### WinGet manifest
 
 Validated multi-file WinGet manifests (`Abinanthan-CG.YAL`, schema `1.12.0`) live under
-[`packaging/winget/manifests/a/Abinanthan-CG/YAL/1.0.1/`](packaging/winget/manifests/a/Abinanthan-CG/YAL/1.0.1/)
+[`packaging/winget/manifests/a/Abinanthan-CG/YAL/1.1.0/`](packaging/winget/manifests/a/Abinanthan-CG/YAL/1.1.0/)
 for local manifest testing (`winget install --manifest ...`) and submission to `microsoft/winget-pkgs`.
 
 ---
@@ -133,7 +133,7 @@ cargo build --release --bin yal
 .\target\release\yal.exe --self-test
 ```
 
-To build the release installer, portable zip, and `SHA256SUMS.txt`:
+To build the release installer and `SHA256SUMS.txt`:
 
 ```powershell
 cargo run --quiet -p xtask -- dist --arch x64

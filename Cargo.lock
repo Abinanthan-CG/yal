@@ -876,14 +876,14 @@ dependencies = [
 
 [[package]]
 name = "tc-apps"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "tc-search",
 ]
 
 [[package]]
 name = "tc-backup"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "hex",
  "serde",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "tc-calc"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "jiff",
  "serde",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "tc-clipboard"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "tc-commands"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "tc-core"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "url",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "tc-emoji"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "tc-files"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "rusqlite",
  "tc-core",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "tc-palette"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "tc-files",
@@ -974,11 +974,11 @@ dependencies = [
 
 [[package]]
 name = "tc-platform"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "tc-platform-win"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "tc-apps",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "tc-search"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "pinyin",
  "serde",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "tc-snippets"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "tc-ui"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "tc-windows"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "tc-core",
 ]
@@ -1402,7 +1402,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "yal"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "embed-resource",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "yal-ui-probe"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "tc-ui",
 ]

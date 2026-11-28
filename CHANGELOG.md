@@ -9,6 +9,22 @@ and YAL uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.1.0] - 2026-11-29
+
+Feature release for **YAL** adding native **Screen OCR & QR decoding**, a native **Color Picker & Inspector**, a **Raycast-inspired First-Run Onboarding Wizard**, and upgraded **Clipboard History preview & multi-line editing**.
+
+### Added
+- **5-Step First-Run Onboarding Wizard (`--onboarding`, `Show Welcome Guide`):** Frameless `1040 × 640` DIP pure-Rust Direct2D welcome experience with a floating bottom glass navigation dock, monumental anodized hardware keycaps (`96×96` modifier + `360×96` Spacebar), single live Hotkey Recorder box with system-shortcut conflict protection, live Dark/Light & Compact/Expanded preview cards, a 2×3 Bento feature showcase with hand-drawn Direct2D mini UI vignettes and `Launch at Login` toggle, and a full-canvas Direct2D confetti burst that launches straight into YAL when you press your new shortcut. Auto-opens on fresh installs only and can be replayed anytime via **`Show Welcome Guide`** or `yal.exe --onboarding`.
+- **Native WinRT Screen OCR & Pure-Rust QR Decoding (`Ctrl+Alt+T`):** Drag-to-select Direct2D capture overlay across multi-monitor DPI setups with zero external OCR binaries; supports **Smart** (paragraph reflow & URL cleanup) vs **Raw** (`Tab`) text modes, automatic 2×/3× small-crop upscaling + padding, `Shift`-held preview pane, pure-Rust QR code decoding (`rqrr`), and **Clipboard Image OCR** (`Ctrl+Shift+O`). Configurable **OCR Language** and **OCR Formatting Mode** under Settings.
+- **Native Color Picker & Color History Inspector (`Ctrl+Alt+X`):** Real-time Direct2D pixel-magnifier loupe with zoom controls and arrow-key pixel nudging, instant copy in `HEX`, `RGB`, `HSL`, or `OKLCH` (configurable default format), persistent **Color History / Inspector** (`%APPDATA%\yal\color-history.json`) with WCAG `AA`/`AAA` contrast checks and a 9-step shade ramp.
+- **Clipboard History Preview Selection & Multi-Line Editor:** Scroll and select preview text directly in the Direct2D Master-Detail pane (`Ctrl+C` or right-click for partial copy, preserving up to `32,000` characters), and edit text clips in place (`Ctrl+E`, save in place with `Ctrl+Enter`/`Ctrl+S`, or save as a new copy with `Ctrl+Shift+Enter`/`Ctrl+Shift+S`).
+
+### Improved & Fixed
+- **Clipboard Action Menu & UX:** Expanded `Ctrl+K` Action Menu automatically on short lists when Preview (`Ctrl+I`) is off, fixed Clipboard History first-press open and foreground focus preservation, switched destructive delete to `Ctrl+D`, and improved search ranking so `"clipboard history"` ranks **Clipboard History** #1.
+- **Hardened Settings & Installer-Only Packaging:** Upgraded `WindowsSettings` to atomic temp-file replacement with automatic `.bak` recovery on interrupted writes, fixed NSIS upgrades to remove legacy stray `portable` markers, and streamlined releases to per-user **NSIS installers only** (`yal-setup-1.1.0-x64.exe` and `yal-setup-1.1.0-arm64.exe`).
+
+---
+
 ## [1.0.1] - 2026-11-26
 
 Polish & daily-driver bug-fix release for **YAL**.
