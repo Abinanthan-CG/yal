@@ -13,6 +13,7 @@ mod features;
 mod hotkeys;
 mod launcher;
 mod native;
+mod onboarding;
 mod open;
 mod palette;
 mod screens;

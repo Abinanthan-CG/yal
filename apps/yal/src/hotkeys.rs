@@ -157,6 +157,13 @@ pub fn get_command_hotkey(settings: &impl Settings, entry_id: &str) -> Option<Ho
     default_command_hotkey(entry_id)
 }
 
+/// Return the human-readable shortcut label for a command entry, or `"Disabled"` when cleared.
+pub fn configured_command_hotkey_label(settings: &impl Settings, entry_id: &str) -> String {
+    get_command_hotkey(settings, entry_id)
+        .map(|trigger| trigger.format())
+        .unwrap_or_else(|| "Disabled".to_string())
+}
+
 /// Save or clear a per-command global hotkey in settings.
 ///
 /// Clearing a command with a built-in default persists `"none"` so it stays
@@ -248,6 +255,7 @@ pub fn conflict_message(kind: ConflictKind) -> String {
             "Reserved for standard text editing (Ctrl+C/V/X/Z)".to_string()
         }
         ConflictKind::ReservedWindowsKey => "Bare Windows key is reserved by Windows".to_string(),
+        ConflictKind::SystemShortcut(label) => format!("{label} is reserved by Windows"),
         ConflictKind::Duplicate(id) => {
             if id == BINDING_LAUNCHER_TOGGLE {
                 "Already assigned to Launcher Toggle".to_string()
@@ -349,6 +357,29 @@ impl HotkeyController {
 
     fn service(&self) -> Option<Arc<GlobalHotkeyService>> {
         lock_or_recover(&self.service).as_ref().map(Arc::clone)
+    }
+
+    /// Whether a live `GlobalHotkeyService` is currently attached.
+    pub fn has_service(&self) -> bool {
+        self.service().is_some()
+    }
+
+    /// Temporarily override `BINDING_LAUNCHER_TOGGLE` in the live hook without
+    /// writing to `settings.json` (used during onboarding preview; reverted by
+    /// `reload_bindings` if the user skips).
+    pub fn preview_launcher_hotkey(&self, settings: &WindowsSettings, trigger: HotkeyTrigger) {
+        let mut bindings = build_all_bindings(settings);
+        if let Some(launcher) = bindings
+            .iter_mut()
+            .find(|b| b.id == BINDING_LAUNCHER_TOGGLE)
+        {
+            launcher.trigger = trigger;
+        } else {
+            bindings.insert(0, HotkeyBinding::new(BINDING_LAUNCHER_TOGGLE, trigger));
+        }
+        if let Some(service) = self.service() {
+            service.set_bindings(bindings);
+        }
     }
 
     /// Rebuild all configured bindings from `settings` and push them live.
@@ -576,9 +607,27 @@ mod tests {
     #[test]
     fn clipboard_suppression_window_tracks_active_period() {
         let controller = HotkeyController::new();
+        assert!(!controller.has_service());
         assert!(!controller.should_suppress_clipboard());
         controller.suppress_clipboard_for_ms(2_000);
         assert!(controller.should_suppress_clipboard());
         assert!(!controller.begin_capture(|_| {}));
+    }
+
+    #[test]
+    fn system_shortcut_conflict_formats_clear_message() {
+        let msg = conflict_message(ConflictKind::SystemShortcut("Alt+Tab"));
+        assert_eq!(msg, "Alt+Tab is reserved by Windows");
+
+        let settings = FakeSettings::new();
+        assert_eq!(
+            configured_command_hotkey_label(&settings, "command:clipboard-history"),
+            "Ctrl+Alt+V"
+        );
+        set_command_hotkey(&settings, "command:clipboard-history", None).expect("clear");
+        assert_eq!(
+            configured_command_hotkey_label(&settings, "command:clipboard-history"),
+            "Disabled"
+        );
     }
 }

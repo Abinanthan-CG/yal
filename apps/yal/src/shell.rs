@@ -11,8 +11,8 @@ use tc_commands::COMMANDS_FILE;
 use tc_core::CommandId;
 use tc_platform::{FileSystem, Settings, SingleInstance};
 use tc_platform_win::{
-    ClipboardUpdate, ClipboardWatcher, FileWatcher, GlobalHotkeyService, QuitWatcher, ShowWatcher,
-    TrayAction, WindowsSettings, WindowsSingleInstance, WindowsTray,
+    ClipboardUpdate, ClipboardWatcher, FileWatcher, GlobalHotkeyService, OnboardingWatcher,
+    QuitWatcher, ShowWatcher, TrayAction, WindowsSettings, WindowsSingleInstance, WindowsTray,
 };
 use tc_ui::{PaletteHandle, Theme, Tokens};
 
@@ -73,6 +73,7 @@ pub fn usage() -> String {
      \x20 --version              Print the version\n\
      \x20 --help                 Print this text\n\
      \x20 --autostart            Start hidden in the system tray\n\
+     \x20 --onboarding           Open the interactive Welcome & Setup guide\n\
      \x20 --settings             Open the native settings screen\n\
      \x20 --style-pack <file>    Load a JSON style pack for the palette\n\
      \x20 --native-palette       Open the palette window alone without tray or hotkey\n\
@@ -86,23 +87,45 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
         return quit_running();
     }
 
+    let force_onboarding = arguments.iter().any(|a| a == "--onboarding");
+
     // Single-instance guard: if YAL is already running, wake it and exit.
     let single_instance = WindowsSingleInstance::new();
     if !single_instance.acquire() {
-        let _ = tc_platform_win::signal_show();
+        if force_onboarding {
+            let _ = tc_platform_win::signal_onboarding();
+        } else {
+            let _ = tc_platform_win::signal_show();
+        }
         return Ok(());
     }
 
     // Shared slot filled once the native palette window is created on this thread.
     let handle_slot: Arc<Mutex<Option<PaletteHandle>>> = Arc::new(Mutex::new(None));
+    let onboarding_bridge = Arc::new(crate::onboarding::OnboardingBridge::new());
 
-    // Create the wake and quit watchers immediately after acquiring the
+    // Create the wake, onboarding, and quit watchers immediately after acquiring the
     // single-instance lock so neither a second launch nor `--quit-running`
     // can ever race startup.
     let show_slot = Arc::clone(&handle_slot);
+    let show_onboarding = Arc::clone(&onboarding_bridge);
     let show_watcher = ShowWatcher::spawn(move || {
         if let Some(handle) = *lock_or_recover(&show_slot) {
-            toggle_palette(handle);
+            if show_onboarding.is_active() {
+                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
+            } else {
+                toggle_palette(handle);
+            }
+        }
+    })
+    .ok();
+
+    let onboarding_slot = Arc::clone(&handle_slot);
+    let onboarding_watcher_bridge = Arc::clone(&onboarding_bridge);
+    let onboarding_watcher = OnboardingWatcher::spawn(move || {
+        onboarding_watcher_bridge.request_replay(true);
+        if let Some(handle) = *lock_or_recover(&onboarding_slot) {
+            tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
         }
     })
     .ok();
@@ -123,6 +146,10 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     let _ = fs.ensure_dir(&paths.data_dir);
     let _ = fs.ensure_dir(&paths.cache_dir);
 
+    let settings_existed = paths.settings_file.is_file()
+        && std::fs::metadata(&paths.settings_file)
+            .map(|m| m.len() > 2)
+            .unwrap_or(false);
     let settings = Arc::new(WindowsSettings::load(paths.settings_file.clone()));
     let features = Arc::new(FeatureStores::open(&paths));
     let launcher = Arc::new(build_launcher(&paths, &settings));
@@ -222,6 +249,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             hotkeys: Arc::clone(&hotkeys),
             pending_hotkey_command: Arc::clone(&pending_hotkey_command),
             tools: Arc::clone(&tools_bridge),
+            onboarding: Arc::clone(&onboarding_bridge),
         },
         theme,
     )?;
@@ -238,12 +266,22 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     let hk_controller = Arc::clone(&hotkeys);
     let hk_settings = Arc::clone(&settings);
     let hk_tools = Arc::clone(&tools_bridge);
+    let hk_onboarding = Arc::clone(&onboarding_bridge);
     match GlobalHotkeyService::spawn(initial_bindings, move |binding_id| {
         if binding_id == BINDING_LAUNCHER_TOGGLE {
-            toggle_palette(handle);
+            if hk_onboarding.is_waiting_for_hotkey() {
+                tc_ui::post_command(handle, crate::onboarding::COMMAND_ONBOARDING_HOTKEY_FIRED);
+            } else if hk_onboarding.is_active() {
+                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
+            } else {
+                toggle_palette(handle);
+            }
             return;
         }
         if let Some(entry_id) = hotkeys::command_entry_from_binding(&binding_id) {
+            if hk_onboarding.is_active() {
+                return;
+            }
             dispatch_global_command_hotkey(
                 entry_id,
                 handle,
@@ -267,18 +305,31 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     }
 
     // Start the native Win32 system tray icon.
+    let tray_onboarding = Arc::clone(&onboarding_bridge);
     let tray = match WindowsTray::spawn(move |action| match action {
         TrayAction::Toggle => {
-            tc_platform_win::window_control::remember_foreground();
-            tc_ui::post_toggle_from_tray(handle);
+            if tray_onboarding.is_active() {
+                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
+            } else {
+                tc_platform_win::window_control::remember_foreground();
+                tc_ui::post_toggle_from_tray(handle);
+            }
         }
         TrayAction::Open => {
-            tc_platform_win::window_control::remember_foreground();
-            tc_ui::post_show(handle);
+            if tray_onboarding.is_active() {
+                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
+            } else {
+                tc_platform_win::window_control::remember_foreground();
+                tc_ui::post_show(handle);
+            }
         }
         TrayAction::Settings => {
-            tc_platform_win::window_control::remember_foreground();
-            tc_ui::post_command(handle, COMMAND_OPEN_SETTINGS);
+            if tray_onboarding.is_active() {
+                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
+            } else {
+                tc_platform_win::window_control::remember_foreground();
+                tc_ui::post_command(handle, COMMAND_OPEN_SETTINGS);
+            }
         }
         TrayAction::Support => {
             std::thread::spawn(|| {
@@ -296,9 +347,18 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
         }
     };
 
-    // Initial visibility.
+    // Initial visibility strictly after GlobalHotkeyService and WindowsTray are attached.
+    let should_onboard = force_onboarding
+        || crate::onboarding::should_auto_show_onboarding(
+            settings_existed,
+            settings.as_ref(),
+            arguments,
+        );
     if open_settings {
         tc_ui::post_command(handle, COMMAND_OPEN_SETTINGS);
+    } else if should_onboard {
+        onboarding_bridge.request_replay(force_onboarding);
+        tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
     } else if !autostart {
         tc_platform_win::window_control::remember_foreground();
         native.show();
@@ -308,9 +368,12 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     native.run();
 
     // Explicit ordered teardown before releasing the single-instance lock.
+    onboarding_bridge.force_clear();
+    drop(native);
     drop(file_watcher);
     drop(clipboard_watcher);
     drop(show_watcher);
+    drop(onboarding_watcher);
     drop(quit_watcher);
     drop(tray);
     drop(hotkeys.detach());

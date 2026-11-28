@@ -70,6 +70,7 @@ pub const FILE_PREFIX: &str = "file:";
 pub const CMD_SCREEN_OCR: &str = "command:screen-ocr";
 pub const CMD_COLOR_PICKER: &str = "command:color-picker";
 pub const CMD_COLOR_HISTORY: &str = "command:color-history";
+pub const CMD_WELCOME_GUIDE: &str = "command:welcome-guide";
 
 struct PowerToolSpec {
     id: &'static str,
@@ -123,6 +124,20 @@ const POWER_TOOL_COMMANDS: &[PowerToolSpec] = &[
             "wcag",
             "hex",
             "inspector",
+        ],
+    },
+    PowerToolSpec {
+        id: CMD_WELCOME_GUIDE,
+        name: "Show Welcome Guide",
+        detail: "Replay YAL's interactive setup & feature tour",
+        keywords: &[
+            "onboarding",
+            "welcome",
+            "tour",
+            "setup",
+            "guide",
+            "confetti",
+            "getting started",
         ],
     },
 ];
@@ -1545,6 +1560,15 @@ mod tests {
                 "expected `{query}` to find `{CMD_COLOR_HISTORY}`"
             );
         }
+
+        for query in ["welcome", "onboarding", "confetti", "getting started"] {
+            let rows = launcher.search(query);
+            assert!(
+                rows.iter()
+                    .any(|row| row.id == CMD_WELCOME_GUIDE && row.kind == COMMAND_SECTION),
+                "expected `{query}` to find `{CMD_WELCOME_GUIDE}`"
+            );
+        }
     }
 
     #[test]
@@ -1554,6 +1578,7 @@ mod tests {
             (CMD_SCREEN_OCR, "Extract Text (OCR)"),
             (CMD_COLOR_PICKER, "Pick Color"),
             (CMD_COLOR_HISTORY, "Color History"),
+            (CMD_WELCOME_GUIDE, "Show Welcome Guide"),
         ] {
             assert!(is_power_tool_command(id));
             let row = launcher

@@ -4,6 +4,7 @@
 //! reaches Windows through `tc-platform`, so the rules can be tested without a
 //! desktop.
 
+pub mod autostart;
 pub mod capture;
 mod clipboard;
 pub mod clipboard_watcher;
@@ -24,6 +25,9 @@ pub mod tray;
 pub mod window_control;
 mod windows;
 
+pub use autostart::{
+    format_autostart_command, is_autostart_enabled, parse_autostart_exe, set_autostart_enabled,
+};
 pub use capture::ScreenSnapshot;
 pub use clipboard::{encode_dib_rgba, is_sensitive_clipboard, parse_dib_rgba, WindowsClipboard};
 pub use clipboard_watcher::{is_password_manager_title, ClipboardUpdate, ClipboardWatcher};
@@ -52,6 +56,8 @@ pub fn attach_parent_console_if_needed() {
         AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
     };
 
+    // SAFETY: `GetStdHandle`, `GetFileType`, and `AttachConsole` have no pointer preconditions,
+    // and `handle` is validated against `is_invalid()` and `INVALID_HANDLE_VALUE` before use.
     unsafe {
         let needs_attach = match GetStdHandle(STD_OUTPUT_HANDLE) {
             Ok(handle) if !handle.is_invalid() && handle != INVALID_HANDLE_VALUE => {
@@ -76,10 +82,11 @@ pub use paste::{
     copy_and_paste_async, erase_and_paste_async, has_paste_target, paste_files_async,
     paste_image_async,
 };
-pub use paths::is_portable;
-pub use paths::windows_paths;
+pub use paths::{is_portable, resolve_paths, windows_paths};
 pub use programs::programs;
-pub use quit::{signal_quit, signal_show, QuitWatcher, ShowWatcher};
+pub use quit::{
+    signal_onboarding, signal_quit, signal_show, OnboardingWatcher, QuitWatcher, ShowWatcher,
+};
 pub use single_instance::{another_instance_is_running, WindowsSingleInstance};
 pub use system_actions::{
     apps_use_dark_theme, is_available, mechanism, run, unavailable_reason, ExitMode, Mechanism,
@@ -165,12 +172,44 @@ pub struct WindowsSettings {
     file: std::path::PathBuf,
 }
 
+fn backup_file_path(file: &std::path::Path) -> std::path::PathBuf {
+    let mut os = file.as_os_str().to_os_string();
+    os.push(".bak");
+    std::path::PathBuf::from(os)
+}
+
+fn temp_file_path(file: &std::path::Path) -> std::path::PathBuf {
+    let mut os = file.as_os_str().to_os_string();
+    os.push(format!(".tmp.{}", std::process::id()));
+    std::path::PathBuf::from(os)
+}
+
+fn read_settings_map(path: &std::path::Path) -> Option<BTreeMap<String, String>> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<BTreeMap<String, String>>(&text).ok())
+}
+
+fn path_to_wide(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 impl WindowsSettings {
-    /// Load the settings, or start empty when there is no file yet.
+    fn lock_values(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+        self.values
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Load the settings, recovering from sibling `<file>.bak` if the primary file
+    /// cannot be read or parsed, or starting empty when neither exists.
     pub fn load(file: std::path::PathBuf) -> WindowsSettings {
-        let values = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<BTreeMap<String, String>>(&text).ok())
+        let values = read_settings_map(&file)
+            .or_else(|| read_settings_map(&backup_file_path(&file)))
             .unwrap_or_default();
         WindowsSettings {
             values: Mutex::new(values),
@@ -178,40 +217,92 @@ impl WindowsSettings {
         }
     }
 
-    /// Re-read the settings file from disk (for example after restoring a backup).
+    /// Re-read the settings file from disk (falling back to `<file>.bak` if needed).
     pub fn reload(&self) {
-        if let Ok(text) = std::fs::read_to_string(&self.file) {
-            if let Ok(fresh) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
-                if let Ok(mut guard) = self.values.lock() {
-                    *guard = fresh;
-                }
-            }
+        if let Some(fresh) = read_settings_map(&self.file)
+            .or_else(|| read_settings_map(&backup_file_path(&self.file)))
+        {
+            *self.lock_values() = fresh;
         }
+    }
+
+    /// Atomically update and persist multiple settings keys under a single lock.
+    pub fn set_batch(&self, entries: &[(&str, &str)]) -> Result<(), String> {
+        use ::windows::core::PCWSTR;
+        use ::windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        use std::io::Write;
+
+        let mut guard = self.lock_values();
+        let mut next = guard.clone();
+        for &(key, value) in entries {
+            next.insert(key.to_string(), value.to_string());
+        }
+
+        let text = serde_json::to_string_pretty(&next)
+            .map_err(|error| format!("settings could not be encoded: {error}"))?;
+
+        if let Some(parent) = self.file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|error| format!("{error}"))?;
+        }
+
+        let tmp_path = temp_file_path(&self.file);
+        let write_result = (|| -> Result<(), String> {
+            let mut file = std::fs::File::create(&tmp_path)
+                .map_err(|error| format!("{}: {error}", tmp_path.display()))?;
+            file.write_all(text.as_bytes())
+                .map_err(|error| format!("{}: {error}", tmp_path.display()))?;
+            file.sync_all()
+                .map_err(|error| format!("{}: {error}", tmp_path.display()))?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+
+        let bak_path = backup_file_path(&self.file);
+        if self.file.exists() && read_settings_map(&self.file).is_some() {
+            let _ = std::fs::copy(&self.file, &bak_path);
+        }
+
+        let wide_tmp = path_to_wide(&tmp_path);
+        let wide_dst = path_to_wide(&self.file);
+        // SAFETY: `wide_tmp` and `wide_dst` are valid NUL-terminated UTF-16 paths
+        // that remain live for the duration of `MoveFileExW`.
+        let move_res = unsafe {
+            MoveFileExW(
+                PCWSTR(wide_tmp.as_ptr()),
+                PCWSTR(wide_dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if let Err(error) = move_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("{}: {error}", self.file.display()));
+        }
+
+        if !bak_path.exists() {
+            let _ = std::fs::copy(&self.file, &bak_path);
+        }
+
+        *guard = next;
+        Ok(())
     }
 }
 
 impl Settings for WindowsSettings {
     fn all(&self) -> BTreeMap<String, String> {
-        self.values.lock().expect("settings lock").clone()
+        self.lock_values().clone()
     }
 
     fn get(&self, key: &str) -> Option<String> {
-        self.values.lock().expect("settings lock").get(key).cloned()
+        self.lock_values().get(key).cloned()
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        self.values
-            .lock()
-            .expect("settings lock")
-            .insert(key.to_string(), value.to_string());
-        let snapshot = self.values.lock().expect("settings lock").clone();
-        let text = serde_json::to_string_pretty(&snapshot)
-            .map_err(|error| format!("settings could not be encoded: {error}"))?;
-        if let Some(parent) = self.file.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| format!("{error}"))?;
-        }
-        std::fs::write(&self.file, text)
-            .map_err(|error| format!("{}: {error}", self.file.display()))
+        self.set_batch(&[(key, value)])
     }
 }
 
@@ -267,5 +358,82 @@ mod tests {
         // asserts that the attempt is well behaved.
         let _ = hotkey.is_available();
         hotkey.uninstall();
+    }
+
+    fn unique_settings_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "yal-settings-test-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn windows_settings_set_and_set_batch_persist_atomically() {
+        let dir = unique_settings_test_dir("atomic");
+        let file = dir.join("settings.json");
+        let tmp_file = temp_file_path(&file);
+        let bak_file = backup_file_path(&file);
+
+        let store = WindowsSettings::load(file.clone());
+        store.set("theme", "dark").expect("set single key");
+        assert!(!tmp_file.exists(), "temp file should be moved away");
+        assert!(
+            bak_file.exists(),
+            "backup file should exist after first write"
+        );
+
+        store
+            .set_batch(&[("hotkey", "Alt+Space"), ("density", "compact")])
+            .expect("set batch");
+        assert!(
+            !tmp_file.exists(),
+            "temp file should not remain after batch"
+        );
+
+        let reloaded = WindowsSettings::load(file.clone());
+        assert_eq!(reloaded.get("theme").as_deref(), Some("dark"));
+        assert_eq!(reloaded.get("hotkey").as_deref(), Some("Alt+Space"));
+        assert_eq!(reloaded.get("density").as_deref(), Some("compact"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_settings_recovers_from_backup_when_corrupted() {
+        let dir = unique_settings_test_dir("backup");
+        let file = dir.join("settings.json");
+
+        let store = WindowsSettings::load(file.clone());
+        store.set("alpha", "1").expect("first write");
+        store.set("beta", "2").expect("second write");
+        // At this point `.bak` holds the last known good snapshot before the second write,
+        // and a third write guarantees `.bak` has both `alpha` and `beta`.
+        store.set("gamma", "3").expect("third write");
+
+        // Corrupt/truncate the primary settings.json.
+        std::fs::write(&file, "{corrupt").expect("corrupt primary");
+
+        let recovered = WindowsSettings::load(file.clone());
+        assert_eq!(recovered.get("alpha").as_deref(), Some("1"));
+        assert_eq!(recovered.get("beta").as_deref(), Some("2"));
+
+        // `reload()` also recovers from `.bak` when primary is corrupt.
+        let stale = WindowsSettings::load(dir.join("nonexistent.json"));
+        assert!(stale.all().is_empty());
+        let live = WindowsSettings {
+            values: Mutex::new(BTreeMap::new()),
+            file: file.clone(),
+        };
+        live.reload();
+        assert_eq!(live.get("alpha").as_deref(), Some("1"));
+        assert_eq!(live.get("beta").as_deref(), Some("2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

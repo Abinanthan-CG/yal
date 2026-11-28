@@ -78,6 +78,8 @@ Section "YAL" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
   File /r "${STAGE}\*"
+  ; Ensure upgrades from older installers never carry a stray portable marker.
+  Delete "$INSTDIR\portable"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ; The protocol is registered per user, so no administrator rights are needed

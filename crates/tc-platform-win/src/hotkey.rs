@@ -55,6 +55,7 @@ const VK_LEFT: u32 = 0x25;
 const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
 const VK_DOWN: u32 = 0x28;
+const VK_SNAPSHOT: u32 = 0x2C;
 const VK_DELETE: u32 = 0x2E;
 const VK_LSHIFT: u32 = 0xA0;
 const VK_RSHIFT: u32 = 0xA1;
@@ -230,7 +231,7 @@ impl HotkeyTrigger {
                 }
             }
             if let Some(vk) = named_key_to_vk(&lower) {
-                if (0x70..=0x7B).contains(&vk) {
+                if (0x70..=0x7B).contains(&vk) || vk == VK_SNAPSHOT {
                     return Some(HotkeyTrigger::Chord {
                         modifiers: HotkeyModifiers::default(),
                         vk,
@@ -326,6 +327,8 @@ pub enum ConflictKind {
     ReservedTextEditing,
     /// Bare Windows key is reserved for the OS shell.
     ReservedWindowsKey,
+    /// Shadows a core Windows system or shell shortcut.
+    SystemShortcut(&'static str),
     /// Another binding already owns this trigger.
     Duplicate(String),
 }
@@ -348,6 +351,9 @@ pub fn check_conflict(
             {
                 return Some(ConflictKind::ReservedTextEditing);
             }
+            if let Some(label) = system_shortcut_label(modifiers, vk) {
+                return Some(ConflictKind::SystemShortcut(label));
+            }
         }
         HotkeyTrigger::SingleTap {
             key: ModifierKey::Win,
@@ -367,6 +373,39 @@ pub fn check_conflict(
         }
     }
 
+    None
+}
+
+fn system_shortcut_label(modifiers: HotkeyModifiers, vk: u32) -> Option<&'static str> {
+    if modifiers.alt && !modifiers.ctrl && !modifiers.shift && !modifiers.win {
+        return match vk {
+            VK_TAB => Some("Alt+Tab"),
+            VK_ESCAPE => Some("Alt+Esc"),
+            0x73 => Some("Alt+F4"),
+            VK_SNAPSHOT => Some("Alt+PrintScreen"),
+            _ => None,
+        };
+    }
+    if modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.win && vk == VK_ESCAPE {
+        return Some("Ctrl+Esc");
+    }
+    if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.win && vk == VK_ESCAPE {
+        return Some("Ctrl+Shift+Esc");
+    }
+    if modifiers.is_empty() && vk == VK_SNAPSHOT {
+        return Some("PrintScreen");
+    }
+    if modifiers.win && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+        return match vk {
+            0x4C => Some("Win+L"),
+            0x44 => Some("Win+D"),
+            0x45 => Some("Win+E"),
+            0x52 => Some("Win+R"),
+            VK_TAB => Some("Win+Tab"),
+            0x47 => Some("Win+G"),
+            _ => None,
+        };
+    }
     None
 }
 
@@ -1190,6 +1229,7 @@ fn named_key_to_vk(name: &str) -> Option<u32> {
         "backspace" => 0x08,
         "delete" | "del" => 0x2E,
         "insert" | "ins" => 0x2D,
+        "printscreen" | "prtsc" | "prtscr" | "snapshot" => VK_SNAPSHOT,
         "home" => 0x24,
         "end" => 0x23,
         "pageup" | "pgup" => 0x21,
@@ -1235,6 +1275,7 @@ fn vk_to_name(vk: u32) -> String {
         0x08 => "Backspace".to_string(),
         0x2E => "Delete".to_string(),
         0x2D => "Insert".to_string(),
+        VK_SNAPSHOT => "PrintScreen".to_string(),
         0x24 => "Home".to_string(),
         0x23 => "End".to_string(),
         0x21 => "PageUp".to_string(),
@@ -1330,6 +1371,14 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn replace_active_capture(
+    slot: &Mutex<Option<ActiveCapture>>,
+    next: ActiveCapture,
+) -> Option<Box<dyn FnOnce(Option<HotkeyTrigger>) + Send>> {
+    let mut guard = lock_or_recover(slot);
+    guard.replace(next).map(|prev| prev.on_captured)
 }
 
 /// A live background global hotkey service backed by `WH_KEYBOARD_LL`.
@@ -1489,11 +1538,16 @@ impl GlobalHotkeyService {
     pub fn begin_capture(&self, on_captured: impl FnOnce(Option<HotkeyTrigger>) + Send + 'static) {
         let hyperkey_enabled = lock_or_recover(&self.matcher).is_hyperkey_enabled();
         lock_or_recover(&self.snippets).expander.clear();
-        let mut guard = lock_or_recover(&self.capture);
-        *guard = Some(ActiveCapture {
-            state: HotkeyCapture::new(hyperkey_enabled),
-            on_captured: Box::new(on_captured),
-        });
+        let prev_cb = replace_active_capture(
+            &self.capture,
+            ActiveCapture {
+                state: HotkeyCapture::new(hyperkey_enabled),
+                on_captured: Box::new(on_captured),
+            },
+        );
+        if let Some(prev_cb) = prev_cb {
+            prev_cb(None);
+        }
     }
 
     /// Exit live hotkey capture mode without firing a callback.
@@ -1809,6 +1863,7 @@ impl Hotkey for WindowsHotkey {
 }
 
 unsafe extern "system" fn probe_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: Forwarding all probe hook events to `CallNextHookEx` preserves the Windows hook chain.
     CallNextHookEx(None, code, wparam, lparam)
 }
 
@@ -2343,5 +2398,95 @@ mod tests {
         );
         assert_eq!(matcher.feed(up(0x56, 520)), HookDecision::Swallow);
         assert_eq!(matcher.feed(up(VK_LMENU, 540)), HookDecision::Pass);
+    }
+
+    #[test]
+    fn conflict_check_blocks_system_shortcuts_and_allows_safe_chords() {
+        let blocked = [
+            ("Alt+Tab", "Alt+Tab"),
+            ("Alt+Esc", "Alt+Esc"),
+            ("Alt+F4", "Alt+F4"),
+            ("Ctrl+Esc", "Ctrl+Esc"),
+            ("Ctrl+Shift+Esc", "Ctrl+Shift+Esc"),
+            ("PrintScreen", "PrintScreen"),
+            ("Alt+PrintScreen", "Alt+PrintScreen"),
+            ("Win+L", "Win+L"),
+            ("Win+D", "Win+D"),
+            ("Win+E", "Win+E"),
+            ("Win+R", "Win+R"),
+            ("Win+Tab", "Win+Tab"),
+            ("Win+G", "Win+G"),
+        ];
+        for (spec, expected_label) in blocked {
+            let trigger = HotkeyTrigger::parse(spec).unwrap_or_else(|| panic!("parse {spec}"));
+            assert_eq!(
+                check_conflict(trigger, &[], None),
+                Some(ConflictKind::SystemShortcut(expected_label)),
+                "{spec} should be rejected as SystemShortcut"
+            );
+        }
+
+        assert_eq!(
+            HotkeyTrigger::parse("prtsc").map(HotkeyTrigger::format),
+            Some("PrintScreen".to_string())
+        );
+
+        for allowed in ["Win+.", "Win+F", "Alt+Space", "Ctrl+Space"] {
+            let trigger =
+                HotkeyTrigger::parse(allowed).unwrap_or_else(|| panic!("parse {allowed}"));
+            assert_eq!(
+                check_conflict(trigger, &[], None),
+                None,
+                "{allowed} should not be flagged as a system shortcut"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_active_capture_cancels_previous_outside_lock_and_keeps_new() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let slot = Arc::new(Mutex::new(None));
+        let first_called_with_none = Arc::new(AtomicBool::new(false));
+        let lock_was_free = Arc::new(AtomicBool::new(false));
+        let second_called = Arc::new(AtomicBool::new(false));
+
+        let slot_for_first = Arc::clone(&slot);
+        let first_flag = Arc::clone(&first_called_with_none);
+        let lock_flag = Arc::clone(&lock_was_free);
+        let first_prev = replace_active_capture(
+            &slot,
+            ActiveCapture {
+                state: HotkeyCapture::new(false),
+                on_captured: Box::new(move |trigger| {
+                    if trigger.is_none() {
+                        first_flag.store(true, Ordering::SeqCst);
+                    }
+                    // Verify `slot` is not locked when the previous callback runs.
+                    if slot_for_first.try_lock().is_ok() {
+                        lock_flag.store(true, Ordering::SeqCst);
+                    }
+                }),
+            },
+        );
+        assert!(first_prev.is_none());
+
+        let second_flag = Arc::clone(&second_called);
+        let prev = replace_active_capture(
+            &slot,
+            ActiveCapture {
+                state: HotkeyCapture::new(false),
+                on_captured: Box::new(move |_| {
+                    second_flag.store(true, Ordering::SeqCst);
+                }),
+            },
+        );
+        let prev_cb = prev.expect("previous capture callback should be returned");
+        prev_cb(None);
+
+        assert!(first_called_with_none.load(Ordering::SeqCst));
+        assert!(lock_was_free.load(Ordering::SeqCst));
+        assert!(!second_called.load(Ordering::SeqCst));
+        assert!(lock_or_recover(&slot).is_some());
     }
 }

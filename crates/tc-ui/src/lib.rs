@@ -7,6 +7,7 @@ pub mod capture_overlay;
 pub mod event;
 pub mod hud;
 pub mod model;
+pub mod onboarding;
 pub mod paint;
 pub mod theme;
 pub mod tokens;
@@ -21,6 +22,10 @@ pub use hud::show_hud;
 pub use model::{
     ActionMenuItem, ActionMenuModel, DetailPane, EditorModel, GridCell, GridModel, Icon,
     IconBitmap, IconKind, InlineArgBanner, Model, PaletteLayout, Row, ToastKind, ToastModel,
+};
+pub use onboarding::{
+    OnboardingAppearance, OnboardingCallback, OnboardingConfig, OnboardingEvent, OnboardingOutcome,
+    OnboardingReply, OnboardingStep, OnboardingWindow, OnboardingWindowMode, TourFeatureItem,
 };
 pub use theme::{Appearance, Color, Metrics, Theme, PALETTE};
 pub use tokens::{TokenColor, TokenColors, TokenMetrics, Tokens};

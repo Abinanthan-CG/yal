@@ -8,8 +8,10 @@
 //! Calculator History, Shell Runner, floating `Ctrl+K` Action Panel,
 //! Master-Detail preview panes, Pop-to-Root timer, and live-themed Settings.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,8 +23,9 @@ use tc_platform_win::window_control::WindowInfo;
 use tc_platform_win::{HotkeyTrigger, WindowsClipboard, WindowsSettings};
 use tc_snippets::StoredSnippet;
 use tc_ui::{
-    ActionKey, ActionMenuModel, Color, GridCell, Icon, IconBitmap, Model, Palette, PaletteEvent,
-    PaletteHandle, PaletteReply, Row, Theme, ToastKind, ToastModel, Tokens,
+    ActionKey, ActionMenuModel, Color, GridCell, Icon, IconBitmap, Model, OnboardingEvent,
+    OnboardingReply, OnboardingStep, OnboardingWindow, Palette, PaletteEvent, PaletteHandle,
+    PaletteReply, Row, Theme, ToastKind, ToastModel, Tokens,
 };
 
 use crate::actions::{self, LauncherActionMeta};
@@ -37,8 +40,12 @@ use crate::hotkeys::{
 use crate::launcher::{
     filter_directory_entries, is_power_tool_command, parse_numeric_answer, LauncherState,
     ResultRow, CALCULATOR_PREFIX, CALCULATOR_SECTION, CMD_COLOR_HISTORY, CMD_COLOR_PICKER,
-    CMD_SCREEN_OCR, COMMAND_SECTION, CUSTOM_COMMAND_SECTION, FILE_PREFIX, FILE_SECTION,
-    RANKING_FILE, SYSTEM_ACTION_SECTION, WINDOW_COMMAND_SECTION,
+    CMD_SCREEN_OCR, CMD_WELCOME_GUIDE, COMMAND_SECTION, CUSTOM_COMMAND_SECTION, FILE_PREFIX,
+    FILE_SECTION, RANKING_FILE, SYSTEM_ACTION_SECTION, WINDOW_COMMAND_SECTION,
+};
+use crate::onboarding::{
+    self, OnboardingBridge, COMMAND_ONBOARDING_CAPTURE_DONE, COMMAND_ONBOARDING_FINISHED,
+    COMMAND_ONBOARDING_HOTKEY_FIRED, COMMAND_OPEN_ONBOARDING,
 };
 use crate::open::Runner;
 use crate::palette::{PaletteState, SettingRow};
@@ -198,6 +205,7 @@ pub struct NativeContext {
     pub hotkeys: Arc<HotkeyController>,
     pub pending_hotkey_command: Arc<Mutex<Option<String>>>,
     pub tools: Arc<ToolsBridge>,
+    pub onboarding: Arc<OnboardingBridge>,
 }
 
 /// The native palette window.
@@ -739,6 +747,115 @@ fn spawn_icon_worker(
     tx
 }
 
+fn open_or_focus_onboarding(
+    ctx: &Arc<NativeContext>,
+    shown_lock: &Arc<Mutex<Shown>>,
+    handle_slot: &Arc<Mutex<Option<PaletteHandle>>>,
+    onboarding_window: &Rc<RefCell<Option<OnboardingWindow>>>,
+    onboarding_hotkey_label: &Rc<RefCell<String>>,
+) {
+    if let Some(existing) = onboarding_window.borrow().as_ref() {
+        if existing.is_open() {
+            existing.focus();
+            return;
+        }
+    }
+    let _ = onboarding_window.borrow_mut().take();
+
+    // Cancel any active Settings hotkey recording and mark palette hidden
+    // without holding `MutexGuard<Shown>` across Win32 calls or `OnboardingWindow::open`.
+    {
+        let mut shown = lock_shown(shown_lock);
+        shown.visible = false;
+        shown.action_menu_open = false;
+        shown.compact_expanded = false;
+        shown.recording_hotkey = None;
+    }
+    ctx.hotkeys.cancel_capture();
+
+    let is_replay = ctx.onboarding.take_replay_flag();
+    let gen = ctx.onboarding.enter();
+    let config =
+        onboarding::build_onboarding_config(&*ctx.settings, ctx.hotkeys.has_service(), is_replay);
+    let theme = onboarding::resolve_theme_for_appearance(config.appearance);
+    *onboarding_hotkey_label.borrow_mut() = config.hotkey_label.clone();
+
+    let cb_ctx = Arc::clone(ctx);
+    let cb_handle_slot = Arc::clone(handle_slot);
+    let cb_hotkey_label = Rc::clone(onboarding_hotkey_label);
+    let callback = Box::new(move |ev: OnboardingEvent| -> OnboardingReply {
+        match ev {
+            OnboardingEvent::StartHotkeyCapture => {
+                let bridge = Arc::clone(&cb_ctx.onboarding);
+                let h_slot = Arc::clone(&cb_handle_slot);
+                let started = cb_ctx.hotkeys.begin_capture(move |res| {
+                    bridge.store_capture(gen, res);
+                    if let Some(handle) = *lock_or_recover(&h_slot) {
+                        tc_ui::post_command(handle, COMMAND_ONBOARDING_CAPTURE_DONE);
+                    }
+                });
+                if started {
+                    OnboardingReply::None
+                } else {
+                    OnboardingReply::CaptureUnavailable(
+                        "Global hotkey service is unavailable".to_string(),
+                    )
+                }
+            }
+            OnboardingEvent::CancelHotkeyCapture => {
+                cb_ctx.hotkeys.cancel_capture();
+                OnboardingReply::None
+            }
+            OnboardingEvent::ResetHotkey => {
+                cb_ctx.hotkeys.cancel_capture();
+                let default_trigger = HotkeyTrigger::default_launcher();
+                *cb_hotkey_label.borrow_mut() = default_trigger.format();
+                cb_ctx
+                    .hotkeys
+                    .preview_launcher_hotkey(&cb_ctx.settings, default_trigger);
+                OnboardingReply::None
+            }
+            OnboardingEvent::HotkeyUpdated(label) => {
+                *cb_hotkey_label.borrow_mut() = label.clone();
+                if let Some(trigger) = HotkeyTrigger::parse(&label) {
+                    cb_ctx
+                        .hotkeys
+                        .preview_launcher_hotkey(&cb_ctx.settings, trigger);
+                }
+                OnboardingReply::None
+            }
+            OnboardingEvent::PreviewAppearance(app) => {
+                OnboardingReply::ApplyTheme(Box::new(onboarding::resolve_theme_for_appearance(app)))
+            }
+            OnboardingEvent::StepChanged(step) => {
+                cb_ctx
+                    .onboarding
+                    .set_waiting(gen, step == OnboardingStep::Ready);
+                OnboardingReply::None
+            }
+            OnboardingEvent::Finished(outcome) => {
+                cb_ctx.onboarding.exit(gen);
+                cb_ctx.hotkeys.cancel_capture();
+                cb_ctx.onboarding.store_finish(outcome);
+                if let Some(handle) = *lock_or_recover(&cb_handle_slot) {
+                    tc_ui::post_command(handle, COMMAND_ONBOARDING_FINISHED);
+                }
+                OnboardingReply::None
+            }
+        }
+    });
+
+    match OnboardingWindow::open(config, theme, callback) {
+        Ok(win) => {
+            *onboarding_window.borrow_mut() = Some(win);
+        }
+        Err(error) => {
+            ctx.onboarding.exit(gen);
+            eprintln!("yal: onboarding window unavailable: {error}");
+        }
+    }
+}
+
 fn build(
     launcher: Arc<LauncherState>,
     runner: Arc<Runner>,
@@ -752,12 +869,17 @@ fn build(
     let icon_tx = spawn_icon_worker(Arc::clone(&icons), Arc::clone(&handle_slot));
     let shown: Arc<Mutex<Shown>> = Arc::new(Mutex::new(Shown::new(icons, icon_tx)));
     let context = context.map(Arc::new);
+    let onboarding_window: Rc<RefCell<Option<OnboardingWindow>>> = Rc::new(RefCell::new(None));
+    let onboarding_hotkey_label: Rc<RefCell<String>> =
+        Rc::new(RefCell::new(HotkeyTrigger::default_launcher().format()));
 
     let handler_shown = Arc::clone(&shown);
     let handler_launcher = Arc::clone(&launcher);
     let handler_runner = Arc::clone(&runner);
     let handler_context = context.clone();
     let handler_handle = Arc::clone(&handle_slot);
+    let handler_onboarding = Rc::clone(&onboarding_window);
+    let handler_onboarding_hotkey = Rc::clone(&onboarding_hotkey_label);
 
     let close_reply = move || {
         if quit_on_close {
@@ -1116,6 +1238,20 @@ fn build(
                             .map(tc_ui::is_visible)
                             .unwrap_or(shown.visible);
                         match entry_id.as_str() {
+                            CMD_WELCOME_GUIDE => {
+                                ctx.onboarding.request_replay(true);
+                                shown.visible = false;
+                                shown.last_dismissed_at = Some(Instant::now());
+                                drop(shown);
+                                if let Some(handle) = *lock_or_recover(&handler_handle) {
+                                    tc_ui::post_command(handle, COMMAND_OPEN_ONBOARDING);
+                                }
+                                return if actually_visible {
+                                    close_reply()
+                                } else {
+                                    PaletteReply::Keep
+                                };
+                            }
                             CMD_COLOR_HISTORY => {
                                 if actually_visible && shown.mode == Mode::ColorHistory {
                                     shown.visible = false;
@@ -1249,6 +1385,96 @@ fn build(
                         };
                     }
                     PaletteReply::Keep
+                }
+                PaletteEvent::Command(COMMAND_OPEN_ONBOARDING) => {
+                    let Some(ctx) = handler_context.as_ref() else {
+                        return PaletteReply::Keep;
+                    };
+                    let was_visible = lock_or_recover(&handler_handle)
+                        .map(tc_ui::is_visible)
+                        .unwrap_or(false);
+                    open_or_focus_onboarding(
+                        ctx,
+                        &handler_shown,
+                        &handler_handle,
+                        &handler_onboarding,
+                        &handler_onboarding_hotkey,
+                    );
+                    if was_visible {
+                        PaletteReply::Close
+                    } else {
+                        PaletteReply::Keep
+                    }
+                }
+                PaletteEvent::Command(COMMAND_ONBOARDING_CAPTURE_DONE) => {
+                    let Some(ctx) = handler_context.as_ref() else {
+                        return PaletteReply::Keep;
+                    };
+                    let Some((gen, captured)) = ctx.onboarding.take_capture() else {
+                        return PaletteReply::Keep;
+                    };
+                    if gen != ctx.onboarding.current_generation() {
+                        return PaletteReply::Keep;
+                    }
+                    match captured {
+                        Some(trigger) => {
+                            let (result, warning) =
+                                onboarding::validate_onboarding_hotkey(&trigger, &*ctx.settings);
+                            if let Some(win) = handler_onboarding.borrow().as_ref() {
+                                win.deliver_captured_hotkey(result, warning);
+                            }
+                        }
+                        None => {
+                            let current = handler_onboarding_hotkey.borrow().clone();
+                            if let Some(win) = handler_onboarding.borrow().as_ref() {
+                                win.deliver_captured_hotkey(Ok(current), None);
+                            }
+                        }
+                    }
+                    PaletteReply::Keep
+                }
+                PaletteEvent::Command(COMMAND_ONBOARDING_HOTKEY_FIRED) => {
+                    if let Some(win) = handler_onboarding.borrow().as_ref() {
+                        if win.is_open() {
+                            win.trigger_confetti();
+                        }
+                    }
+                    PaletteReply::Keep
+                }
+                PaletteEvent::Command(COMMAND_ONBOARDING_FINISHED) => {
+                    let _ = handler_onboarding.borrow_mut().take();
+                    let Some(ctx) = handler_context.as_ref() else {
+                        return PaletteReply::Keep;
+                    };
+                    let Some(outcome) = ctx.onboarding.take_finish() else {
+                        return PaletteReply::Keep;
+                    };
+                    let (new_theme, _open_palette, toast_msg) =
+                        onboarding::commit_onboarding_outcome(
+                            &outcome,
+                            &ctx.settings,
+                            &ctx.palette,
+                            &ctx.hotkeys,
+                        );
+                    ctx.palette.back_to_root();
+                    let rows = suggestions_with_favorites(&handler_launcher, Some(ctx));
+                    let mut shown = lock_shown(&handler_shown);
+                    shown.visible = true;
+                    shown.mode = Mode::Launcher;
+                    shown.query.clear();
+                    shown.selected = 0;
+                    shown.action_menu_open = false;
+                    shown.compact_expanded = false;
+                    shown.rows = rows.clone();
+                    shown.settings_rows.clear();
+                    let mut model = model_for_with_icons("", &rows, true, 0, Some(ctx), &mut shown);
+                    if let Some(message) = toast_msg {
+                        model.toast = Some(ToastModel {
+                            kind: ToastKind::Success,
+                            message,
+                        });
+                    }
+                    PaletteReply::UpdateTheme(Box::new(new_theme), model)
                 }
                 PaletteEvent::Command(_) => PaletteReply::Keep,
                 PaletteEvent::QueryChanged(query) => {
@@ -1585,6 +1811,12 @@ fn build(
                 }
             }
         })();
+        if matches!(reply, PaletteReply::Quit) {
+            if let Some(ctx) = handler_context.as_ref() {
+                ctx.onboarding.force_clear();
+            }
+            let _ = handler_onboarding.borrow_mut().take();
+        }
         if matches!(
             reply,
             PaletteReply::Close | PaletteReply::CloseWithHud(_) | PaletteReply::Quit
@@ -1958,10 +2190,23 @@ fn handle_activate(
                 return close_with_hud("Opened in Browser".to_string());
             }
 
-            // 1f. Native Screen OCR, Color Picker, and Color Inspector power tools.
+            // 1f. Native Screen OCR, Color Picker, Color Inspector, and Welcome Guide power tools.
             if is_power_tool_command(&row.id) {
                 launcher.remember(&row.id, &shown.query);
                 match row.id.as_str() {
+                    CMD_WELCOME_GUIDE => {
+                        if let Some(ctx) = ctx {
+                            ctx.onboarding.request_replay(true);
+                            shown.visible = false;
+                            shown.last_dismissed_at = Some(Instant::now());
+                            drop(shown);
+                            if let Some(handle) = *lock_or_recover(handle_slot) {
+                                tc_ui::post_command(handle, COMMAND_OPEN_ONBOARDING);
+                            }
+                            return close_reply();
+                        }
+                        return PaletteReply::Keep;
+                    }
                     CMD_SCREEN_OCR => {
                         if let Some(ctx_shared) = ctx_arc {
                             shown.visible = false;
@@ -6165,6 +6410,7 @@ mod tests {
             hotkeys: Arc::new(HotkeyController::new()),
             pending_hotkey_command: Arc::new(Mutex::new(None)),
             tools: Arc::new(ToolsBridge::new()),
+            onboarding: Arc::new(OnboardingBridge::new()),
         };
 
         let rows = collect_settings_rows(&ctx, "");

@@ -2376,7 +2376,7 @@ unsafe fn apply_theme_live(state_ptr: *mut State, new_theme: Theme) {
     }
 }
 
-unsafe fn apply_dwm_chrome(hwnd: HWND, theme: &Theme) {
+pub(crate) unsafe fn apply_dwm_chrome(hwnd: HWND, theme: &Theme) {
     let corner = DWMWCP_ROUND;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -2880,14 +2880,14 @@ fn place_editor_rect(
 }
 
 /// A theme colour in GDI `COLORREF` (`0x00BBGGRR`) layout.
-fn colorref(color: Color) -> COLORREF {
+pub(crate) fn colorref(color: Color) -> COLORREF {
     let r = (color.red.clamp(0.0, 1.0) * 255.0).round() as u32;
     let g = (color.green.clamp(0.0, 1.0) * 255.0).round() as u32;
     let b = (color.blue.clamp(0.0, 1.0) * 255.0).round() as u32;
     COLORREF(r | (g << 8) | (b << 16))
 }
 
-unsafe fn set_dpi_aware() {
+pub(crate) unsafe fn set_dpi_aware() {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 }
 

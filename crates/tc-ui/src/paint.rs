@@ -40,9 +40,9 @@ use crate::theme::{Appearance, Color, Theme};
 
 /// Primary UI font (DirectWrite cleanly resolves Segoe UI Variable on Windows 11
 /// and falls back gracefully on Windows 10).
-const FONT_FAMILY: &str = "Segoe UI";
+pub(crate) const FONT_FAMILY: &str = "Segoe UI";
 /// Windows color emoji font for the 2D Emoji & Symbol grid.
-const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
+pub(crate) const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
 
 /// Maximum GPU-cached application icon bitmaps to keep RAM strictly bounded.
 const MAX_CACHED_BITMAPS: usize = 128;
@@ -1901,15 +1901,7 @@ impl Renderer {
         center_y: f32,
         theme: &Theme,
     ) -> f32 {
-        let keys: Vec<&str> = if shortcut.contains('+') {
-            shortcut
-                .split('+')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            vec![shortcut]
-        };
+        let keys = shortcut_keycap_tokens(shortcut);
         if keys.is_empty() {
             return 0.0;
         }
@@ -1949,7 +1941,7 @@ impl Renderer {
                 }
             }
             if let Some(centered) = self.layout(key, &self.keycap_format, cap_w, 16.0) {
-                let y_nudge = if *key == "↵" { 1.0 } else { 2.0 };
+                let y_nudge = if key.as_str() == "↵" { 1.0 } else { 2.0 };
                 if let Some(fg) = self.brush(fg_col) {
                     unsafe {
                         self.target.DrawTextLayout(
@@ -3262,7 +3254,7 @@ impl Renderer {
     }
 }
 
-fn measure_width(layout: &IDWriteTextLayout) -> f32 {
+pub(crate) fn measure_width(layout: &IDWriteTextLayout) -> f32 {
     let mut metrics = DWRITE_TEXT_METRICS::default();
     unsafe {
         if layout.GetMetrics(&mut metrics).is_ok() {
@@ -3273,7 +3265,7 @@ fn measure_width(layout: &IDWriteTextLayout) -> f32 {
     }
 }
 
-fn measure_height(layout: &IDWriteTextLayout) -> f32 {
+pub(crate) fn measure_height(layout: &IDWriteTextLayout) -> f32 {
     let mut metrics = DWRITE_TEXT_METRICS::default();
     unsafe {
         if layout.GetMetrics(&mut metrics).is_ok() {
@@ -3284,7 +3276,7 @@ fn measure_height(layout: &IDWriteTextLayout) -> f32 {
     }
 }
 
-fn dwrite_format_wrapped(
+pub(crate) fn dwrite_format_wrapped(
     dwrite: &IDWriteFactory,
     family: &str,
     weight: DWRITE_FONT_WEIGHT,
@@ -3311,7 +3303,7 @@ fn dwrite_format_wrapped(
     }
 }
 
-fn dwrite_format(
+pub(crate) fn dwrite_format(
     dwrite: &IDWriteFactory,
     family: &str,
     weight: DWRITE_FONT_WEIGHT,
@@ -3344,7 +3336,7 @@ fn dwrite_format(
     Ok(format)
 }
 
-fn to_d2d(color: Color) -> D2D1_COLOR_F {
+pub(crate) fn to_d2d(color: Color) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: color.red,
         g: color.green,
@@ -3353,12 +3345,41 @@ fn to_d2d(color: Color) -> D2D1_COLOR_F {
     }
 }
 
+/// Splits standard `+`-joined shortcut chords (`"Ctrl+Alt+T"` -> `["Ctrl", "Alt", "T"]`)
+/// while preserving single modifier-tap or status phrases intact (`"Double-Tap Ctrl"`,
+/// `"Double Alt"`, `"Disabled"`).
+pub(crate) fn shortcut_keycap_tokens(shortcut: &str) -> Vec<String> {
+    let trimmed = shortcut.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains('+') {
+        let tokens: Vec<String> = trimmed
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !tokens.is_empty() {
+            return tokens;
+        }
+    }
+    vec![trimmed.to_string()]
+}
+
 /// Pre-builds YAL's Launch Ring vector mark (centered at `(0, 0)` in DIPs, matching
 /// `assets/yal-mark.svg`) once per `Renderer` so painting allocates zero COM objects.
-fn build_launch_ring_geometry(
+pub(crate) fn build_launch_ring_geometry(
     factory: &ID2D1Factory,
 ) -> (Option<ID2D1PathGeometry>, Option<ID2D1PathGeometry>) {
-    let scale = 0.85_f32;
+    build_launch_ring_geometry_scaled(factory, 0.85_f32)
+}
+
+/// Pre-builds YAL's Launch Ring vector mark scaled by `scale` around `(0, 0)` in DIPs.
+pub(crate) fn build_launch_ring_geometry_scaled(
+    factory: &ID2D1Factory,
+    scale: f32,
+) -> (Option<ID2D1PathGeometry>, Option<ID2D1PathGeometry>) {
     let r = 7.2 * scale;
     let a_start = 10.0_f32.to_radians();
     let a_end = (-100.0_f32).to_radians();
@@ -3819,5 +3840,30 @@ mod tests {
         // Degenerate selection returns None.
         state.selection = Some((5, 5));
         assert_eq!(state.selected_range(), None);
+    }
+
+    #[test]
+    fn shortcut_keycap_tokens_splits_chords_and_preserves_single_phrases() {
+        assert_eq!(
+            shortcut_keycap_tokens("Alt+Space"),
+            vec!["Alt".to_string(), "Space".to_string()]
+        );
+        assert_eq!(
+            shortcut_keycap_tokens("Ctrl+Alt+T"),
+            vec!["Ctrl".to_string(), "Alt".to_string(), "T".to_string()]
+        );
+        assert_eq!(
+            shortcut_keycap_tokens("Double-Tap Ctrl"),
+            vec!["Double-Tap Ctrl".to_string()]
+        );
+        assert_eq!(
+            shortcut_keycap_tokens("Double Alt"),
+            vec!["Double Alt".to_string()]
+        );
+        assert_eq!(
+            shortcut_keycap_tokens("Disabled"),
+            vec!["Disabled".to_string()]
+        );
+        assert!(shortcut_keycap_tokens("   ").is_empty());
     }
 }
