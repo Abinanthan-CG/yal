@@ -194,6 +194,46 @@ pub struct Display {
     pub target_height: f32,
 }
 
+/// RAII wrapper for a Win32 `HFONT` (`DeleteObject` on drop).
+struct OwnedFont(HFONT);
+
+impl OwnedFont {
+    fn raw(&self) -> HFONT {
+        self.0
+    }
+}
+
+impl Drop for OwnedFont {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned GDI font handle created by `CreateFontW`.
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+}
+
+/// RAII wrapper for a Win32 `HBRUSH` (`DeleteObject` on drop).
+struct OwnedBrush(HBRUSH);
+
+impl OwnedBrush {
+    fn raw(&self) -> HBRUSH {
+        self.0
+    }
+}
+
+impl Drop for OwnedBrush {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned GDI brush handle created by `CreateSolidBrush`.
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+}
+
 /// Everything the palette's window procedure needs.
 struct State {
     hwnd: HWND,
@@ -202,17 +242,17 @@ struct State {
     theme: Theme,
     edit: HWND,
     edit_proc: isize,
-    font: Option<HFONT>,
+    font: Option<OwnedFont>,
     editor_edit: HWND,
     editor_edit_proc: isize,
-    editor_font: Option<HFONT>,
+    editor_font: Option<OwnedFont>,
     detail_text: DetailTextState,
     editor_active: bool,
     editor_seed: Option<(String, String)>,
     last_placeholder: String,
     last_edit_rect: Option<(i32, i32, i32, i32)>,
     last_editor_rect: Option<(i32, i32, i32, i32)>,
-    field_brush: Option<HBRUSH>,
+    field_brush: Option<OwnedBrush>,
     last_blur_dismiss: Option<Instant>,
     last_shown_at: Option<Instant>,
     previous_foreground: Option<HWND>,
@@ -550,17 +590,9 @@ impl Drop for Palette {
                     let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(self.hwnd);
                 }
-                let mut state = Box::from_raw(self.state);
+                let state = Box::from_raw(self.state);
                 self.state = std::ptr::null_mut();
-                if let Some(font) = state.font.take() {
-                    let _ = DeleteObject(font.into());
-                }
-                if let Some(editor_font) = state.editor_font.take() {
-                    let _ = DeleteObject(editor_font.into());
-                }
-                if let Some(brush) = state.field_brush.take() {
-                    let _ = DeleteObject(brush.into());
-                }
+                // RAII `OwnedFont` / `OwnedBrush` fields release GDI handles automatically on drop.
                 drop(state);
             }
         }
@@ -599,7 +631,7 @@ unsafe extern "system" fn window_procedure(
             let dpi = GetDpiForWindow(hwnd).max(96);
             apply_dwm_chrome(hwnd, &theme);
 
-            let field = CreateSolidBrush(colorref(theme.field));
+            let field = OwnedBrush(CreateSolidBrush(colorref(theme.field)));
             {
                 (*state_ptr).field_brush = Some(field);
             }
@@ -625,11 +657,11 @@ unsafe extern "system" fn window_procedure(
             )
             .unwrap_or_default();
 
-            let font = create_edit_font(dpi);
+            let font = OwnedFont(create_edit_font(dpi));
             let _ = SendMessageW(
                 edit,
                 WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
+                Some(WPARAM(font.raw().0 as usize)),
                 Some(LPARAM(1)),
             );
             set_cue_banner(edit, &placeholder);
@@ -666,7 +698,7 @@ unsafe extern "system" fn window_procedure(
             )
             .unwrap_or_default();
 
-            let editor_font = create_editor_font(dpi);
+            let editor_font = OwnedFont(create_editor_font(dpi));
             let mut prev_editor = 0isize;
             if !editor_edit.0.is_null() {
                 let _ = SendMessageW(
@@ -678,7 +710,7 @@ unsafe extern "system" fn window_procedure(
                 let _ = SendMessageW(
                     editor_edit,
                     WM_SETFONT,
-                    Some(WPARAM(editor_font.0 as usize)),
+                    Some(WPARAM(editor_font.raw().0 as usize)),
                     Some(LPARAM(1)),
                 );
                 apply_editor_theme(editor_edit, theme.appearance);
@@ -702,9 +734,11 @@ unsafe extern "system" fn window_procedure(
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xffff) as u32;
             let dpi = new_dpi.max(96);
-            let new_font = create_edit_font(dpi);
-            let new_editor_font = create_editor_font(dpi);
-            let (edit, editor_edit, old_font, old_editor_font, metrics, layout) = {
+            let new_font = OwnedFont(create_edit_font(dpi));
+            let new_editor_font = OwnedFont(create_editor_font(dpi));
+            let new_font_raw = new_font.raw();
+            let new_editor_font_raw = new_editor_font.raw();
+            let (edit, editor_edit, _old_font, _old_editor_font, metrics, layout) = {
                 let state = &mut *state_ptr;
                 if let Some(renderer) = state.renderer.as_ref() {
                     renderer.set_dpi(dpi as f32);
@@ -724,23 +758,19 @@ unsafe extern "system" fn window_procedure(
             let _ = SendMessageW(
                 edit,
                 WM_SETFONT,
-                Some(WPARAM(new_font.0 as usize)),
+                Some(WPARAM(new_font_raw.0 as usize)),
                 Some(LPARAM(1)),
             );
             if !editor_edit.0.is_null() {
                 let _ = SendMessageW(
                     editor_edit,
                     WM_SETFONT,
-                    Some(WPARAM(new_editor_font.0 as usize)),
+                    Some(WPARAM(new_editor_font_raw.0 as usize)),
                     Some(LPARAM(1)),
                 );
             }
-            if let Some(old) = old_font {
-                let _ = DeleteObject(old.into());
-            }
-            if let Some(old) = old_editor_font {
-                let _ = DeleteObject(old.into());
-            }
+            drop(_old_font);
+            drop(_old_editor_font);
             (*state_ptr).last_edit_rect = None;
             (*state_ptr).last_editor_rect = None;
             let _ = resize_window_rect_for_dpi(hwnd, metrics, layout.window_height, dpi as f32);
@@ -874,7 +904,11 @@ unsafe extern "system" fn window_procedure(
             let state = &*state_ptr;
             let _ = SetTextColor(control, colorref(state.theme.text));
             let _ = SetBkColor(control, colorref(state.theme.field));
-            let brush = state.field_brush.map(|b| b.0).unwrap_or_default();
+            let brush = state
+                .field_brush
+                .as_ref()
+                .map(|b| b.raw().0)
+                .unwrap_or_default();
             LRESULT(brush as isize)
         }
         WM_NCHITTEST => {
@@ -2474,11 +2508,9 @@ unsafe fn apply_theme_live(state_ptr: *mut State, new_theme: Theme) {
     let hwnd = (*state_ptr).hwnd;
     let edit = (*state_ptr).edit;
     let editor_edit = (*state_ptr).editor_edit;
-    let new_brush = CreateSolidBrush(colorref(new_theme.field));
-    let old_brush = (*state_ptr).field_brush.replace(new_brush);
-    if let Some(old) = old_brush {
-        let _ = DeleteObject(old.into());
-    }
+    let new_brush = OwnedBrush(CreateSolidBrush(colorref(new_theme.field)));
+    // Replacing `OwnedBrush` drops and frees the previous GDI brush automatically.
+    let _ = (*state_ptr).field_brush.replace(new_brush);
     (*state_ptr).theme = new_theme;
     apply_dwm_chrome(hwnd, &new_theme);
     apply_editor_theme(editor_edit, new_theme.appearance);

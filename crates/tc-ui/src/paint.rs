@@ -262,7 +262,8 @@ pub struct Renderer {
     round_stroke: Option<ID2D1StrokeStyle>,
     logo_ring: Option<ID2D1PathGeometry>,
     logo_arrow: Option<ID2D1PathGeometry>,
-    brushes: Vec<(Color, ID2D1SolidColorBrush)>,
+    solid_brush: ID2D1SolidColorBrush,
+    effect_brush: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, ID2D1Bitmap>,
     last_pixel_size: (u32, u32),
 }
@@ -486,6 +487,22 @@ impl Renderer {
             factory.CreateStrokeStyle(&props, None).ok()
         };
         let (logo_ring, logo_arrow) = build_launch_ring_geometry(&factory);
+        let transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let solid_brush = unsafe {
+            target
+                .CreateSolidColorBrush(&transparent, None)
+                .map_err(|error| format!("solid brush could not be created: {error}"))?
+        };
+        let effect_brush = unsafe {
+            target
+                .CreateSolidColorBrush(&transparent, None)
+                .map_err(|error| format!("effect brush could not be created: {error}"))?
+        };
 
         let renderer = Self {
             target,
@@ -517,7 +534,8 @@ impl Renderer {
             round_stroke,
             logo_ring,
             logo_arrow,
-            brushes: Vec::new(),
+            solid_brush,
+            effect_brush,
             bitmaps: HashMap::new(),
             last_pixel_size: (1, 1),
         };
@@ -598,20 +616,21 @@ impl Renderer {
         false
     }
 
+    /// O(1) reusable solid color brush (updates color in place, zero GPU/heap churn).
     fn brush(&mut self, color: Color) -> Option<ID2D1SolidColorBrush> {
-        if let Some((_, brush)) = self.brushes.iter().find(|(held, _)| *held == color) {
-            return Some(brush.clone());
+        unsafe {
+            self.solid_brush.SetColor(&to_d2d(color));
         }
-        let brush = unsafe {
-            self.target
-                .CreateSolidColorBrush(&to_d2d(color), None)
-                .ok()?
-        };
-        if self.brushes.len() > 128 {
-            self.brushes.clear();
+        Some(self.solid_brush.clone())
+    }
+
+    /// Secondary reusable solid brush for DirectWrite `SetDrawingEffect` spans
+    /// so inline text effects never alias `solid_brush` during `DrawTextLayout`.
+    fn effect_brush(&mut self, color: Color) -> Option<ID2D1SolidColorBrush> {
+        unsafe {
+            self.effect_brush.SetColor(&to_d2d(color));
         }
-        self.brushes.push((color, brush.clone()));
-        Some(brush)
+        Some(self.effect_brush.clone())
     }
 
     fn cached_bitmap(&mut self, key: &str, image: &IconBitmap) -> Option<ID2D1Bitmap> {
@@ -1502,7 +1521,7 @@ impl Renderer {
         };
         if let Some(layout) = self.layout(&formatted_expr, expr_fmt, expr_w, 38.0) {
             if !dim_ranges.is_empty() {
-                if let Some(dim_brush) = self.brush(dim_token_col) {
+                if let Some(dim_brush) = self.effect_brush(dim_token_col) {
                     if let Ok(effect) = dim_brush.cast::<IUnknown>() {
                         for (start, len) in dim_ranges {
                             let range = DWRITE_TEXT_RANGE {
@@ -2984,17 +3003,15 @@ impl Renderer {
         let stroke = self.round_stroke.clone();
         let ring_geo = self.logo_ring.clone();
         let arrow_geo = self.logo_arrow.clone();
-        let ring_brush = self.brush(ring_col);
-        let arrow_brush = self.brush(arrow_col);
 
         unsafe {
             let translate = Matrix3x2::translation(cx, cy);
             self.target.SetTransform(&translate);
-            if let (Some(geo), Some(brush)) = (ring_geo.as_ref(), ring_brush.as_ref()) {
-                self.target.DrawGeometry(geo, brush, 1.8, stroke.as_ref());
+            if let (Some(geo), Some(brush)) = (ring_geo.as_ref(), self.brush(ring_col)) {
+                self.target.DrawGeometry(geo, &brush, 1.8, stroke.as_ref());
             }
-            if let (Some(geo), Some(brush)) = (arrow_geo.as_ref(), arrow_brush.as_ref()) {
-                self.target.DrawGeometry(geo, brush, 1.8, stroke.as_ref());
+            if let (Some(geo), Some(brush)) = (arrow_geo.as_ref(), self.brush(arrow_col)) {
+                self.target.DrawGeometry(geo, &brush, 1.8, stroke.as_ref());
             }
             self.target.SetTransform(&Matrix3x2::identity());
         }

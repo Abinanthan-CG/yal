@@ -394,38 +394,6 @@ impl Shown {
         }
     }
 
-    /// Bounded O(1) cache lookup for decoded & downsampled clipboard image
-    /// previews `(width, height, detail_preview, square_row_thumb)`.
-    fn lookup_clipboard_thumb(
-        &mut self,
-        features: &FeatureStores,
-        item: &ClipboardItem,
-        load_if_missing: bool,
-    ) -> Option<(u32, u32, Arc<IconBitmap>, Arc<IconBitmap>)> {
-        if item.kind != ItemKind::Image {
-            return None;
-        }
-        if let Some(cached) = self.clipboard_thumbs.get(&item.id) {
-            return Some(cached.clone());
-        }
-        if !load_if_missing {
-            return None;
-        }
-        let (width, height, rgba) = features.load_clipboard_image_rgba(item)?;
-        let detail_bitmap = Arc::new(downsample_rgba_premultiplied(
-            width, height, &rgba, 440, 260,
-        )?);
-        let row_thumb = Arc::new(downsample_square_cover_premultiplied(
-            width, height, &rgba, 44,
-        )?);
-        if self.clipboard_thumbs.len() >= CLIPBOARD_THUMB_CACHE_CAPACITY {
-            self.clipboard_thumbs.clear();
-        }
-        let entry = (width, height, detail_bitmap, row_thumb);
-        self.clipboard_thumbs.insert(item.id.clone(), entry.clone());
-        Some(entry)
-    }
-
     /// Filter the active File Search view (indexed search or drilled folder)
     /// without re-reading `std::fs::read_dir` on every keystroke.
     fn filtered_file_rows(&mut self, launcher: &LauncherState, query: &str) -> Vec<ResultRow> {
@@ -469,25 +437,67 @@ impl Shown {
 
     /// Non-blocking O(1) cache lookup. If an icon is not yet decoded, queues it
     /// to the background `yal-icons` worker so the UI thread never stalls.
-    fn lookup_or_queue_icon(&mut self, target: &str) -> Option<Arc<IconBitmap>> {
-        if target.trim().is_empty() {
-            return None;
-        }
-        let should_queue = {
-            let mut cache = lock_or_recover(&self.icons);
-            if let Some(cached) = cache.entries.get(target) {
-                return cached.clone();
-            }
-            cache.clear_if_full();
-            cache.queued.insert(target.to_string())
-        };
-        if should_queue {
-            if let Some(tx) = self.icon_tx.as_ref() {
-                let _ = tx.send(target.to_string());
-            }
-        }
-        None
+    /// Takes `&self` (interior-mutable `IconCache`) so callers can borrow other
+    /// `Shown` slices (`rows`, `file_rows`, `clipboard_items`) without cloning.
+    fn lookup_or_queue_icon(&self, target: &str) -> Option<Arc<IconBitmap>> {
+        lookup_or_queue_icon_in(&self.icons, self.icon_tx.as_ref(), target)
     }
+}
+
+fn lookup_or_queue_icon_in(
+    icons: &Mutex<IconCache>,
+    icon_tx: Option<&mpsc::Sender<String>>,
+    target: &str,
+) -> Option<Arc<IconBitmap>> {
+    if target.trim().is_empty() {
+        return None;
+    }
+    let should_queue = {
+        let mut cache = lock_or_recover(icons);
+        if let Some(cached) = cache.entries.get(target) {
+            return cached.clone();
+        }
+        cache.clear_if_full();
+        cache.queued.insert(target.to_string())
+    };
+    if should_queue {
+        if let Some(tx) = icon_tx {
+            let _ = tx.send(target.to_string());
+        }
+    }
+    None
+}
+
+type ClipboardThumbMap = HashMap<String, (u32, u32, Arc<IconBitmap>, Arc<IconBitmap>)>;
+
+fn lookup_clipboard_thumb_in(
+    thumbs: &mut ClipboardThumbMap,
+    features: &FeatureStores,
+    item: &ClipboardItem,
+    load_if_missing: bool,
+) -> Option<(u32, u32, Arc<IconBitmap>, Arc<IconBitmap>)> {
+    if item.kind != ItemKind::Image {
+        return None;
+    }
+    if let Some(cached) = thumbs.get(&item.id) {
+        return Some(cached.clone());
+    }
+    if !load_if_missing {
+        return None;
+    }
+    let (width, height, rgba) = features.load_clipboard_image_rgba(item)?;
+    let detail_bitmap = Arc::new(downsample_rgba_premultiplied(
+        width, height, &rgba, 440, 260,
+    )?);
+    let row_thumb = Arc::new(downsample_square_cover_premultiplied(
+        width, height, &rgba, 44,
+    )?);
+    if thumbs.len() >= CLIPBOARD_THUMB_CACHE_CAPACITY {
+        thumbs.clear();
+    }
+    let entry = (width, height, detail_bitmap, row_thumb);
+    thumbs.insert(item.id.clone(), entry.clone());
+    Some(entry)
 }
 
 fn lock_or_recover<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -505,18 +515,21 @@ fn apply_recording_overlay(model: &mut Model, shown: &Shown) {
     }
 }
 
-fn build_clipboard_screen_model(
+#[allow(clippy::too_many_arguments)]
+fn build_clipboard_screen_model_fields(
     ctx: &NativeContext,
-    shown: &mut Shown,
+    filter: ClipboardViewFilter,
+    show_detail: bool,
+    thumbs: &mut ClipboardThumbMap,
+    icons: &Mutex<IconCache>,
+    icon_tx: Option<&mpsc::Sender<String>>,
     query: &str,
     items: &[ClipboardItem],
     selected: usize,
 ) -> Model {
-    let filter = shown.clipboard_filter;
     let queue_len = ctx.features.paste_queue_len();
-    let show_detail = shown.show_detail;
     let features = &ctx.features;
-    // Two-pass borrow split: resolve image thumbs & file/app icons cleanly through `shown`.
+    // Two-pass borrow split: resolve image thumbs & file/app icons with zero Vec<ClipboardItem> clone.
     let mut preloaded_icons: HashMap<String, Arc<IconBitmap>> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
         if idx >= 32 {
@@ -525,7 +538,7 @@ fn build_clipboard_screen_model(
         match item.kind {
             ItemKind::File => {
                 if let Some(first) = parse_clipboard_file_paths(item).into_iter().next() {
-                    if let Some(bmp) = shown.lookup_or_queue_icon(&first) {
+                    if let Some(bmp) = lookup_or_queue_icon_in(icons, icon_tx, &first) {
                         preloaded_icons.insert(first, bmp);
                     }
                 }
@@ -533,7 +546,7 @@ fn build_clipboard_screen_model(
             ItemKind::Text => {
                 if let Some(src) = item.source_bundle_id.as_deref() {
                     if src.contains('\\') || src.to_ascii_lowercase().ends_with(".exe") {
-                        if let Some(bmp) = shown.lookup_or_queue_icon(src) {
+                        if let Some(bmp) = lookup_or_queue_icon_in(icons, icon_tx, src) {
                             preloaded_icons.insert(src.to_string(), bmp);
                         }
                     }
@@ -549,7 +562,7 @@ fn build_clipboard_screen_model(
         queue_len,
         selected,
         show_detail,
-        |item, load| shown.lookup_clipboard_thumb(features, item, load),
+        |item, load| lookup_clipboard_thumb_in(thumbs, features, item, load),
         |target| preloaded_icons.get(target).cloned(),
     );
     let primary = if tc_platform_win::has_paste_target() {
@@ -562,6 +575,26 @@ fn build_clipboard_screen_model(
         first_hint.1 = primary.to_string();
     }
     model
+}
+
+fn build_clipboard_screen_model(
+    ctx: &NativeContext,
+    shown: &mut Shown,
+    query: &str,
+    items: &[ClipboardItem],
+    selected: usize,
+) -> Model {
+    build_clipboard_screen_model_fields(
+        ctx,
+        shown.clipboard_filter,
+        shown.show_detail,
+        &mut shown.clipboard_thumbs,
+        &shown.icons,
+        shown.icon_tx.as_ref(),
+        query,
+        items,
+        selected,
+    )
 }
 
 fn start_hotkey_capture(
@@ -893,7 +926,7 @@ fn build(
     let initial_model = {
         let mut guard = lock_shown(&shown);
         guard.rows = rows.clone();
-        model_for_with_icons("", &rows, true, 0, context.as_deref(), &mut guard)
+        model_for_with_icons("", &rows, true, 0, context.as_deref(), &guard)
     };
 
     let handler_shown = Arc::clone(&shown);
@@ -972,7 +1005,7 @@ fn build(
                             false,
                             sel,
                             handler_context.as_deref(),
-                            &mut shown,
+                            &shown,
                         );
                         return PaletteReply::UpdateWithEdit(saved_query, model);
                     }
@@ -1012,7 +1045,7 @@ fn build(
                                 is_suggestions,
                                 sel,
                                 handler_context.as_deref(),
-                                &mut shown,
+                                &shown,
                             ))
                         }
                         Mode::Files => {
@@ -1490,7 +1523,7 @@ fn build(
                     shown.compact_expanded = false;
                     shown.rows = rows.clone();
                     shown.settings_rows.clear();
-                    let mut model = model_for_with_icons("", &rows, true, 0, Some(ctx), &mut shown);
+                    let mut model = model_for_with_icons("", &rows, true, 0, Some(ctx), &shown);
                     if let Some(message) = toast_msg {
                         model.toast = Some(ToastModel {
                             kind: ToastKind::Success,
@@ -1533,7 +1566,7 @@ fn build(
                                 is_suggestions,
                                 0,
                                 handler_context.as_deref(),
-                                &mut shown,
+                                &shown,
                             ))
                         }
                         Mode::Clipboard => {
@@ -3327,7 +3360,7 @@ fn handle_action(
                 is_suggestions,
                 0,
                 ctx,
-                &mut shown,
+                &shown,
             ));
         }
         return PaletteReply::Keep;
@@ -3660,7 +3693,7 @@ fn handle_action(
                     let sel = selected.min(rows.len().saturating_sub(1));
                     shown.selected = sel;
                     let mut model =
-                        model_for_with_icons(&q, &rows, is_suggestions, sel, Some(ctx), &mut shown);
+                        model_for_with_icons(&q, &rows, is_suggestions, sel, Some(ctx), &shown);
                     model.toast = Some(ToastModel {
                         kind: ToastKind::Success,
                         message: if pinned {
@@ -3693,8 +3726,7 @@ fn handle_action(
                     shown.rows = rows.clone();
                     let sel = selected.min(rows.len().saturating_sub(1));
                     shown.selected = sel;
-                    let mut model =
-                        model_for_with_icons(&q, &rows, false, sel, Some(ctx), &mut shown);
+                    let mut model = model_for_with_icons(&q, &rows, false, sel, Some(ctx), &shown);
                     model.toast = Some(ToastModel {
                         kind: ToastKind::Info,
                         message: "Deleted Snippet".to_string(),
@@ -3708,8 +3740,7 @@ fn handle_action(
                     shown.rows = rows.clone();
                     let sel = selected.min(rows.len().saturating_sub(1));
                     shown.selected = sel;
-                    let mut model =
-                        model_for_with_icons(&q, &rows, false, sel, Some(ctx), &mut shown);
+                    let mut model = model_for_with_icons(&q, &rows, false, sel, Some(ctx), &shown);
                     model.toast = Some(ToastModel {
                         kind: ToastKind::Info,
                         message: "Deleted Quicklink".to_string(),
@@ -4747,59 +4778,63 @@ fn rebuild_current_model(
     shown: &mut Shown,
     toast: Option<ToastModel>,
 ) -> Option<Model> {
-    let query = shown.query.clone();
     let sel = shown.selected;
     let show_detail = shown.show_detail;
-    let mut model = match shown.mode.clone() {
+    let mut model = match &shown.mode {
         Mode::Launcher => {
-            let rows = shown.rows.clone();
-            let is_suggestions = query.trim().is_empty();
-            model_for_with_icons(&query, &rows, is_suggestions, sel, ctx, shown)
+            let is_suggestions = shown.query.trim().is_empty();
+            model_for_with_icons(&shown.query, &shown.rows, is_suggestions, sel, ctx, shown)
         }
         Mode::Clipboard => {
             let ctx = ctx?;
-            let items = shown.clipboard_items.clone();
-            build_clipboard_screen_model(ctx, shown, &query, &items, sel)
+            build_clipboard_screen_model_fields(
+                ctx,
+                shown.clipboard_filter,
+                show_detail,
+                &mut shown.clipboard_thumbs,
+                &shown.icons,
+                shown.icon_tx.as_ref(),
+                &shown.query,
+                &shown.clipboard_items,
+                sel,
+            )
         }
         Mode::EditClipboard { .. } => return None,
-        Mode::Emoji => emoji_model(&query, shown.emoji_cells.clone(), sel),
+        Mode::Emoji => emoji_model(&shown.query, shown.emoji_cells.clone(), sel),
         Mode::Snippets => {
             let ctx = ctx?;
-            snippets_model(&query, &shown.snippets, sel, show_detail, |rec| {
+            snippets_model(&shown.query, &shown.snippets, sel, show_detail, |rec| {
                 ctx.features.expand_snippet(rec)
             })
         }
-        Mode::CreateSnippet(draft) => create_snippet_model(&draft, &query),
-        Mode::Notes => notes_model(&query, &shown.notes, sel, show_detail),
-        Mode::CreateNote(draft) => create_note_model(&draft, &query),
-        Mode::Quicklinks => quicklinks_model(&query, &shown.quicklinks, sel, show_detail),
-        Mode::QuicklinkArg { link, .. } => quicklink_arg_model(&link, &query),
+        Mode::CreateSnippet(draft) => create_snippet_model(draft, &shown.query),
+        Mode::Notes => notes_model(&shown.query, &shown.notes, sel, show_detail),
+        Mode::CreateNote(draft) => create_note_model(draft, &shown.query),
+        Mode::Quicklinks => quicklinks_model(&shown.query, &shown.quicklinks, sel, show_detail),
+        Mode::QuicklinkArg { link, .. } => quicklink_arg_model(link, &shown.query),
         Mode::SetAlias {
             title,
             current_alias,
             ..
-        } => set_alias_model(&title, current_alias.as_deref(), &query),
-        Mode::CreateQuicklink(draft) => create_quicklink_model(&draft, &query),
-        Mode::RunShell => run_shell_model(&query, shown.last_shell_output.as_deref()),
+        } => set_alias_model(title, current_alias.as_deref(), &shown.query),
+        Mode::CreateQuicklink(draft) => create_quicklink_model(draft, &shown.query),
+        Mode::RunShell => run_shell_model(&shown.query, shown.last_shell_output.as_deref()),
         Mode::Files => {
-            let rows = shown.file_rows.clone();
-            let filter = shown.file_filter;
-            let current_dir = shown.file_dir.clone();
             let indexing = ctx.is_some_and(|c| c.features.is_file_indexing());
             files_model(
-                &query,
-                &rows,
-                filter,
-                current_dir.as_deref(),
+                &shown.query,
+                &shown.file_rows,
+                shown.file_filter,
+                shown.file_dir.as_deref(),
                 indexing,
                 sel,
                 show_detail,
                 |target| shown.lookup_or_queue_icon(target),
             )
         }
-        Mode::SwitchWindows => windows_model(&query, &shown.windows, sel),
+        Mode::SwitchWindows => windows_model(&shown.query, &shown.windows, sel),
         Mode::CalcHistory => calc_history_model(
-            &query,
+            &shown.query,
             shown.calc_live.as_ref(),
             &shown.calc_entries,
             sel,
@@ -4808,13 +4843,13 @@ fn rebuild_current_model(
         Mode::ColorHistory => {
             let ctx = ctx?;
             let fmt = tools::configured_color_format(&*ctx.settings);
-            color_history_model(&query, &shown.color_entries, sel, show_detail, fmt)
+            color_history_model(&shown.query, &shown.color_entries, sel, show_detail, fmt)
         }
         Mode::OcrPreview => {
             let state = shown.ocr_preview.as_ref()?;
             ocr_preview_model(state, sel)
         }
-        Mode::Settings => settings_model_for(&query, &shown.settings_rows, sel),
+        Mode::Settings => settings_model_for(&shown.query, &shown.settings_rows, sel),
         Mode::Status => return None,
     };
     apply_recording_overlay(&mut model, shown);
@@ -5826,7 +5861,7 @@ fn model_for_with_icons(
     is_suggestions: bool,
     selected: usize,
     ctx: Option<&NativeContext>,
-    shown: &mut Shown,
+    shown: &Shown,
 ) -> Model {
     let clamped_sel = selected.min(rows.len().saturating_sub(1));
     let ui_rows: Vec<Row> = rows

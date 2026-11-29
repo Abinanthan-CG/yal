@@ -894,7 +894,7 @@ struct WizardRenderer {
     round_stroke: Option<ID2D1StrokeStyle>,
     hero_ring: Option<ID2D1PathGeometry>,
     hero_arrow: Option<ID2D1PathGeometry>,
-    brushes: Vec<(Color, ID2D1SolidColorBrush)>,
+    solid_brush: ID2D1SolidColorBrush,
 }
 
 impl WizardRenderer {
@@ -1072,6 +1072,13 @@ impl WizardRenderer {
 
         let (hero_ring, hero_arrow) = build_launch_ring_geometry_scaled(&factory, 4.2);
 
+        let transparent = to_d2d(Color::rgba(0, 0, 0, 0));
+        let solid_brush = unsafe {
+            target
+                .CreateSolidColorBrush(&transparent, None)
+                .map_err(|error| format!("onboarding solid brush failed: {error}"))?
+        };
+
         Ok(Self {
             target,
             dwrite,
@@ -1093,7 +1100,7 @@ impl WizardRenderer {
             round_stroke,
             hero_ring,
             hero_arrow,
-            brushes: Vec::new(),
+            solid_brush,
         })
     }
 
@@ -1114,20 +1121,12 @@ impl WizardRenderer {
         }
     }
 
+    /// O(1) reusable solid color brush (updates color in place, zero heap/GPU churn).
     fn brush(&mut self, color: Color) -> Option<ID2D1SolidColorBrush> {
-        if let Some((_, brush)) = self.brushes.iter().find(|(held, _)| *held == color) {
-            return Some(brush.clone());
+        unsafe {
+            self.solid_brush.SetColor(&to_d2d(color));
         }
-        let brush = unsafe {
-            self.target
-                .CreateSolidColorBrush(&to_d2d(color), None)
-                .ok()?
-        };
-        if self.brushes.len() > 128 {
-            self.brushes.clear();
-        }
-        self.brushes.push((color, brush.clone()));
-        Some(brush)
+        Some(self.solid_brush.clone())
     }
 
     fn layout(
@@ -2366,8 +2365,6 @@ impl WizardRenderer {
         let stroke = self.round_stroke.clone();
         let ring_geo = self.hero_ring.clone();
         let arrow_geo = self.hero_arrow.clone();
-        let ring_brush = self.brush(Color::rgb(0xF1, 0xF5, 0xF9));
-        let bolt_glow = self.brush(Self::brand_cyan().with_alpha(0.28));
         let bolt_grad = self.linear_gradient(
             (-16.0, 16.0),
             (22.0, -22.0),
@@ -2376,11 +2373,17 @@ impl WizardRenderer {
 
         unsafe {
             self.target.SetTransform(&Matrix3x2::translation(cx, cy));
-            if let (Some(arrow), Some(glow)) = (arrow_geo.as_ref(), bolt_glow.as_ref()) {
-                self.target.DrawGeometry(arrow, glow, 10.5, stroke.as_ref());
+            if let (Some(arrow), Some(glow)) = (
+                arrow_geo.as_ref(),
+                self.brush(Self::brand_cyan().with_alpha(0.28)),
+            ) {
+                self.target
+                    .DrawGeometry(arrow, &glow, 10.5, stroke.as_ref());
             }
-            if let (Some(ring), Some(brush)) = (ring_geo.as_ref(), ring_brush.as_ref()) {
-                self.target.DrawGeometry(ring, brush, 5.8, stroke.as_ref());
+            if let (Some(ring), Some(brush)) =
+                (ring_geo.as_ref(), self.brush(Color::rgb(0xF1, 0xF5, 0xF9)))
+            {
+                self.target.DrawGeometry(ring, &brush, 5.8, stroke.as_ref());
             }
             if let (Some(arrow), Some(grad)) = (arrow_geo.as_ref(), bolt_grad.as_ref()) {
                 self.target.DrawGeometry(arrow, grad, 5.8, stroke.as_ref());

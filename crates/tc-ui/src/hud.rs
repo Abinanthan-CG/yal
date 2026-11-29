@@ -33,7 +33,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
     MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
@@ -68,6 +69,52 @@ const HUD_BOTTOM_OFFSET_DIP: f32 = 62.0;
 const SHADOW_PAD_X_DIP: f32 = 8.0;
 const SHADOW_PAD_TOP_DIP: f32 = 6.0;
 const SHADOW_PAD_BOTTOM_DIP: f32 = 12.0;
+
+/// RAII guard for a Win32 memory `HDC` (`DeleteDC` on drop).
+struct OwnedDc(HDC);
+
+impl Drop for OwnedDc {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is a memory DC created by `CreateCompatibleDC` and owned exclusively here.
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+/// RAII guard for a Win32 `HBITMAP` (`DeleteObject` on drop).
+struct OwnedBitmap(HBITMAP);
+
+impl Drop for OwnedBitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is owned exclusively here and deselected before drop.
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+}
+
+/// RAII guard restoring the previous GDI object selected into a memory `HDC`
+/// before the selected bitmap is destroyed.
+struct SelectedGdiObject<'a> {
+    dc: &'a OwnedDc,
+    prev: HGDIOBJ,
+}
+
+impl Drop for SelectedGdiObject<'_> {
+    fn drop(&mut self) {
+        if !self.prev.is_invalid() {
+            // SAFETY: `self.dc.0` outlives this guard (`'a`), and `self.prev` was returned by `SelectObject`.
+            unsafe {
+                let _ = SelectObject(self.dc.0, self.prev);
+            }
+        }
+    }
+}
 
 /// Tracks the currently visible HUD window so rapid consecutive toasts replace
 /// cleanly instead of overlapping and strobing at the same screen coordinates.
@@ -231,10 +278,12 @@ fn run_hud_window(text: &str, dark: bool) -> Result<(), String> {
 
     // Render the entire capsule + soft shadow + crisp grayscale text into an
     // offscreen 32-bit premultiplied BGRA DIB BEFORE creating or showing the window.
-    let mem_dc = unsafe { CreateCompatibleDC(None) };
-    if mem_dc.is_invalid() {
+    // Drop order (reverse declaration): `_selected` -> `_dib` -> `mem_dc`.
+    let raw_dc = unsafe { CreateCompatibleDC(None) };
+    if raw_dc.is_invalid() {
         return Err("CreateCompatibleDC failed".to_string());
     }
+    let mem_dc = OwnedDc(raw_dc);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -248,40 +297,29 @@ fn run_hud_window(text: &str, dark: bool) -> Result<(), String> {
         ..Default::default()
     };
     let mut bits: *mut c_void = std::ptr::null_mut();
-    let dib =
-        match unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
-            Ok(bmp) => bmp,
-            Err(err) => {
-                unsafe {
-                    let _ = DeleteDC(mem_dc);
-                }
-                return Err(format!("CreateDIBSection failed: {err}"));
-            }
-        };
-    let old_obj = unsafe { SelectObject(mem_dc, dib.into()) };
+    let dib = OwnedBitmap(
+        unsafe { CreateDIBSection(Some(mem_dc.0), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .map_err(|err| format!("CreateDIBSection failed: {err}"))?,
+    );
+    let selected = SelectedGdiObject {
+        dc: &mem_dc,
+        prev: unsafe { SelectObject(mem_dc.0, dib.0.into()) },
+    };
 
-    let render_res = unsafe {
+    unsafe {
         render_hud_to_dc(
             &d2d_factory,
             &dwrite,
             &fmt,
             &wide,
-            mem_dc,
+            mem_dc.0,
             total_w_px,
             total_h_px,
             dpi,
             pill_w_dip,
             pill_h_dip,
             dark,
-        )
-    };
-    if let Err(err) = render_res {
-        unsafe {
-            let _ = SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(dib.into());
-            let _ = DeleteDC(mem_dc);
-        }
-        return Err(err);
+        )?;
     }
 
     // Close any previous HUD before presenting the new one so toasts never stack.
@@ -312,9 +350,6 @@ fn run_hud_window(text: &str, dark: bool) -> Result<(), String> {
         Ok(hwnd) => hwnd,
         Err(err) => {
             unsafe {
-                let _ = SelectObject(mem_dc, old_obj);
-                let _ = DeleteObject(dib.into());
-                let _ = DeleteDC(mem_dc);
                 drop(Box::from_raw(state_ptr));
             }
             return Err(err.to_string());
@@ -349,17 +384,17 @@ fn run_hud_window(text: &str, dark: bool) -> Result<(), String> {
             None,
             Some(&pt_dst),
             Some(&size),
-            Some(mem_dc),
+            Some(mem_dc.0),
             Some(&pt_src),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
         );
 
-        // Bitmap is now committed to DWM; release GDI resources immediately.
-        let _ = SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mem_dc);
+        // Bitmap is now committed to DWM; release GDI resources cleanly via RAII before the message loop.
+        drop(selected);
+        drop(dib);
+        drop(mem_dc);
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetTimer(Some(hwnd), HUD_TIMER_ANIM, HUD_ANIM_INTERVAL_MS, None);
