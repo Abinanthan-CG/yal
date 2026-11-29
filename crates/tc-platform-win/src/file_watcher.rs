@@ -1,21 +1,20 @@
-//! Pure Win32 overlapped directory watcher (`ReadDirectoryChangesW`).
+//! Pure Win32 single-thread multiplexed overlapped directory watcher (`ReadDirectoryChangesW`).
 //!
-//! Runs one lightweight thread per watched root using overlapped I/O plus a
-//! shared manual-reset stop event (0% idle CPU, instant cancellation on drop)
-//! and coalesces bursts of file-system events on a single blocking debouncer
-//! thread.
+//! Multiplexes up to 63 watched directory roots plus an inline 500ms debounce
+//! deadline onto a **single** lightweight OS thread using `WaitForMultipleObjects`
+//! (0% idle CPU, instant cancellation on drop, zero extra debouncer or per-root
+//! threads).
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_EVENT, WAIT_OBJECT_0,
+    ERROR_IO_PENDING, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
@@ -28,57 +27,109 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
+use crate::handle::{OwnedHandle, SharedHandle};
+
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(500);
 const CHANGE_BUFFER_DWORDS: usize = 4096;
+/// `MAXIMUM_WAIT_OBJECTS` (64) minus 1 slot reserved for the private stop event.
+const MAX_WATCHED_ROOTS: usize = 63;
 
-/// RAII wrapper for a Win32 kernel `HANDLE` that guarantees `CloseHandle` on drop.
-#[derive(Debug)]
-struct OwnedHandle(HANDLE);
-
-// SAFETY: Win32 kernel event and file handles are process-wide kernel object
-// references safe to transfer between threads.
-unsafe impl Send for OwnedHandle {}
-
-// SAFETY: Concurrent Win32 wait/signal calls (`WaitForMultipleObjects`, `SetEvent`)
-// on a shared kernel handle are thread-safe.
-unsafe impl Sync for OwnedHandle {}
-
-impl OwnedHandle {
-    fn raw(&self) -> HANDLE {
-        self.0
-    }
+struct WatchSlot {
+    dir_handle: OwnedHandle,
+    io_event: OwnedHandle,
+    /// Heap-boxed buffer & overlapped control block keep stable memory addresses
+    /// even if unrelated slots are removed via `swap_remove`.
+    buf: Box<[u32; CHANGE_BUFFER_DWORDS]>,
+    overlapped: Box<OVERLAPPED>,
+    pending: bool,
 }
 
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: `self.0` is an owned valid kernel handle not closed elsewhere.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
+impl WatchSlot {
+    fn new(dir_handle: OwnedHandle, io_event: OwnedHandle) -> Self {
+        Self {
+            dir_handle,
+            io_event,
+            buf: vec![0u32; CHANGE_BUFFER_DWORDS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact CHANGE_BUFFER_DWORDS length"),
+            overlapped: Box::new(OVERLAPPED::default()),
+            pending: false,
         }
     }
-}
 
-enum DebounceMsg {
-    Changed,
-    Stop,
+    /// Arm one asynchronous `ReadDirectoryChangesW` on this slot.
+    fn arm(&mut self) -> bool {
+        // SAFETY: `io_event` is an owned valid manual-reset event.
+        if unsafe { ResetEvent(self.io_event.raw()) }.is_err() {
+            return false;
+        }
+        *self.overlapped = OVERLAPPED {
+            hEvent: self.io_event.raw(),
+            ..Default::default()
+        };
+        let notify_filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        let buf_byte_len = (self.buf.len() * std::mem::size_of::<u32>()) as u32;
+
+        // SAFETY: `dir_handle` was opened with `FILE_FLAG_OVERLAPPED`; `buf` and
+        // `overlapped` live at stable heap addresses until `GetOverlappedResult`
+        // completes or cancels and awaits below.
+        let issue_result = unsafe {
+            ReadDirectoryChangesW(
+                self.dir_handle.raw(),
+                self.buf.as_mut_ptr() as *mut c_void,
+                buf_byte_len,
+                true,
+                notify_filter,
+                None,
+                Some(&mut *self.overlapped),
+                None,
+            )
+        };
+        let queued = match issue_result {
+            Ok(()) => true,
+            Err(error) => error.code() == ERROR_IO_PENDING.to_hresult(),
+        };
+        self.pending = queued;
+        queued
+    }
+
+    /// Cancel any in-flight overlapped read and wait until the kernel releases
+    /// references to `buf` and `overlapped`.
+    fn cancel_and_wait(&mut self) {
+        if !self.pending {
+            return;
+        }
+        let mut transferred = 0u32;
+        // SAFETY: `dir_handle`, `overlapped`, and `buf` remain alive until
+        // `GetOverlappedResult(..., true)` returns, preventing any kernel use-after-free.
+        unsafe {
+            let _ = CancelIoEx(self.dir_handle.raw(), Some(&*self.overlapped));
+            let _ = GetOverlappedResult(
+                self.dir_handle.raw(),
+                &*self.overlapped,
+                &mut transferred,
+                true,
+            );
+        }
+        self.pending = false;
+    }
 }
 
 /// Watches one or more directory trees for changes and invokes a debounced callback.
 pub struct FileWatcher {
-    stop_event: Arc<OwnedHandle>,
-    debounce_tx: Option<Sender<DebounceMsg>>,
-    watcher_threads: Vec<JoinHandle<()>>,
-    debounce_thread: Option<JoinHandle<()>>,
+    stop_event: OwnedHandle,
+    watcher_thread: Option<JoinHandle<()>>,
 }
 
 impl FileWatcher {
-    /// Start watching each existing directory in `roots` recursively.
+    /// Start watching each existing directory in `roots` recursively on a single
+    /// multiplexed overlapped I/O thread.
     ///
-    /// `on_changed` is called on a background debouncer thread after a quiet
-    /// window of 500 ms following file/directory creations, renames, deletions,
-    /// or writes.
+    /// `on_changed` is called after a quiet window of 500 ms following file or
+    /// directory creations, renames, deletions, or writes.
     pub fn start(
         roots: Vec<PathBuf>,
         on_changed: impl Fn() + Send + Sync + 'static,
@@ -89,71 +140,65 @@ impl FileWatcher {
         if raw_stop.is_invalid() {
             return Err("file watcher stop event handle was invalid".to_string());
         }
-        let stop_event = Arc::new(OwnedHandle(raw_stop));
+        let stop_event = OwnedHandle(raw_stop);
 
-        let (debounce_tx, debounce_rx) = mpsc::channel::<DebounceMsg>();
-        let debounce_thread = std::thread::Builder::new()
-            .name("yal-file-watcher-debounce".to_string())
-            .spawn(move || run_debouncer(&debounce_rx, on_changed))
-            .map_err(|error| format!("file watcher debouncer thread could not start: {error}"))?;
-
-        let mut watcher_threads = Vec::new();
-        for (index, root) in roots.into_iter().enumerate() {
+        let mut handles = Vec::new();
+        for root in roots.into_iter().take(MAX_WATCHED_ROOTS) {
             if !root.is_dir() {
                 continue;
             }
-            let dir_handle = match open_directory_overlapped(&root) {
-                Ok(handle) => handle,
-                Err(_) => continue,
+            let Ok(dir_handle) = open_directory_overlapped(&root) else {
+                continue;
             };
-            // SAFETY: Creating a per-thread unnamed manual-reset Win32 event for overlapped I/O.
+            // SAFETY: Creating a per-slot unnamed manual-reset Win32 event for overlapped I/O.
             let raw_io = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
                 Ok(handle) if !handle.is_invalid() => handle,
                 _ => continue,
             };
-            let io_event = OwnedHandle(raw_io);
-            let stop_clone = Arc::clone(&stop_event);
-            let tx_clone = debounce_tx.clone();
-            let (ready_tx, ready_rx) = mpsc::channel::<()>();
-
-            match std::thread::Builder::new()
-                .name(format!("yal-file-watcher-{index}"))
-                .spawn(move || {
-                    run_directory_watcher(&dir_handle, &io_event, &stop_clone, &tx_clone, ready_tx);
-                }) {
-                Ok(handle) => {
-                    let _ = ready_rx.recv();
-                    watcher_threads.push(handle);
-                }
-                Err(_) => continue,
-            }
+            handles.push((dir_handle, OwnedHandle(raw_io)));
         }
+
+        if handles.is_empty() {
+            return Ok(Self {
+                stop_event,
+                watcher_thread: None,
+            });
+        }
+
+        let stop_shared = SharedHandle(stop_event.raw());
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+
+        let watcher_thread = std::thread::Builder::new()
+            .name("yal-file-watcher".to_string())
+            .spawn(move || {
+                let slots: Vec<WatchSlot> = handles
+                    .into_iter()
+                    .map(|(dir, io)| WatchSlot::new(dir, io))
+                    .collect();
+                run_multiplexed_watcher(slots, stop_shared, on_changed, &ready_tx);
+            })
+            .map_err(|error| format!("file watcher thread could not start: {error}"))?;
+
+        let _ = ready_rx.recv();
 
         Ok(Self {
             stop_event,
-            debounce_tx: Some(debounce_tx),
-            watcher_threads,
-            debounce_thread: Some(debounce_thread),
+            watcher_thread: Some(watcher_thread),
         })
     }
 
-    /// Stop all directory watcher threads and the debouncer thread cleanly.
+    /// Stop the directory watcher thread cleanly.
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
-        // SAFETY: `self.stop_event` is a valid manual-reset event kept alive via `Arc`.
+        // SAFETY: `self.stop_event` is a valid manual-reset event kept alive until
+        // after `self.watcher_thread` joins below.
         unsafe {
             let _ = SetEvent(self.stop_event.raw());
         }
-        if let Some(tx) = self.debounce_tx.take() {
-            let _ = tx.send(DebounceMsg::Stop);
-        }
-        for handle in self.watcher_threads.drain(..) {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.debounce_thread.take() {
+        if let Some(handle) = self.watcher_thread.take() {
             let _ = handle.join();
         }
     }
@@ -200,110 +245,82 @@ fn open_directory_overlapped(path: &Path) -> Result<OwnedHandle, String> {
     Ok(OwnedHandle(handle))
 }
 
-fn run_directory_watcher(
-    dir_handle: &OwnedHandle,
-    io_event: &OwnedHandle,
-    stop_event: &OwnedHandle,
-    debounce_tx: &Sender<DebounceMsg>,
-    ready_tx: Sender<()>,
+fn run_multiplexed_watcher(
+    mut slots: Vec<WatchSlot>,
+    stop_event: SharedHandle,
+    on_changed: impl Fn() + Send + Sync + 'static,
+    ready_tx: &mpsc::Sender<()>,
 ) {
-    // DWORD-aligned 16 KB buffer required by `ReadDirectoryChangesW`.
-    let mut buf = vec![0u32; CHANGE_BUFFER_DWORDS];
-    let buf_byte_len = (buf.len() * std::mem::size_of::<u32>()) as u32;
-    let notify_filter =
-        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
-    let wait_handles = [stop_event.raw(), io_event.raw()];
-    let io_signaled = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
-    let mut ready_tx = Some(ready_tx);
+    slots.retain_mut(WatchSlot::arm);
+    let _ = ready_tx.send(());
 
-    loop {
-        // SAFETY: `io_event` is an owned valid manual-reset event.
-        if unsafe { ResetEvent(io_event.raw()) }.is_err() {
+    let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(slots.len() + 1);
+    let mut debounce_deadline: Option<Instant> = None;
+
+    while !slots.is_empty() {
+        wait_handles.clear();
+        wait_handles.push(stop_event.raw());
+        for slot in &slots {
+            wait_handles.push(slot.io_event.raw());
+        }
+
+        let timeout_ms = match debounce_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                remaining.as_millis().min(u32::MAX as u128) as u32
+            }
+            None => INFINITE,
+        };
+
+        // SAFETY: Every handle in `wait_handles` is a valid kernel event alive for
+        // the full duration of `WaitForMultipleObjects`; `stop_event` stays open
+        // until `FileWatcher::shutdown` joins this thread.
+        let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, timeout_ms) };
+
+        if wait == WAIT_OBJECT_0 {
             break;
         }
-
-        let mut overlapped = OVERLAPPED {
-            hEvent: io_event.raw(),
-            ..Default::default()
-        };
-
-        // SAFETY: `dir_handle` was opened with `FILE_FLAG_OVERLAPPED`, `buf` is
-        // DWORD-aligned and lives until after `GetOverlappedResult` completes or
-        // cancels, and `overlapped` stays pinned at the same stack address until
-        // the pending I/O finishes or is cancelled and awaited below.
-        let issue_result = unsafe {
-            ReadDirectoryChangesW(
-                dir_handle.raw(),
-                buf.as_mut_ptr() as *mut c_void,
-                buf_byte_len,
-                true,
-                notify_filter,
-                None,
-                Some(&mut overlapped),
-                None,
-            )
-        };
-
-        let queued = match issue_result {
-            Ok(()) => true,
-            Err(error) => error.code() == ERROR_IO_PENDING.to_hresult(),
-        };
-
-        if let Some(tx) = ready_tx.take() {
-            let _ = tx.send(());
+        if wait == WAIT_TIMEOUT {
+            debounce_deadline = None;
+            on_changed();
+            continue;
         }
 
-        if !queued {
-            break;
-        }
-
-        // SAFETY: Both handles in `wait_handles` are valid kernel events kept alive
-        // for the full duration of `WaitForMultipleObjects`.
-        let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
-        if wait == io_signaled {
+        let first_slot = WAIT_OBJECT_0.0 + 1;
+        let last_slot = first_slot + slots.len() as u32;
+        if wait.0 >= first_slot && wait.0 < last_slot {
+            let idx = (wait.0 - first_slot) as usize;
             let mut transferred = 0u32;
-            // SAFETY: `io_event` was signaled so the overlapped operation has completed;
-            // `overlapped` and `buf` are still alive.
-            let res = unsafe {
-                GetOverlappedResult(dir_handle.raw(), &overlapped, &mut transferred, false)
+            // SAFETY: `slots[idx].io_event` was signaled so the overlapped read
+            // completed while `overlapped` and `buf` are still alive.
+            let completed = unsafe {
+                GetOverlappedResult(
+                    slots[idx].dir_handle.raw(),
+                    &*slots[idx].overlapped,
+                    &mut transferred,
+                    false,
+                )
             };
-            if res.is_err() {
-                break;
-            }
-            if debounce_tx.send(DebounceMsg::Changed).is_err() {
-                break;
-            }
-        } else {
-            // Stop requested (`WAIT_OBJECT_0`) or unexpected wait failure.
-            // Cancel the pending overlapped read and ALWAYS wait for the kernel
-            // to finish touching `buf` and `overlapped` before dropping them.
-            let mut transferred = 0u32;
-            // SAFETY: `dir_handle` and `overlapped` remain valid until `GetOverlappedResult`
-            // returns with `bwait = true`, preventing any use-after-free by the kernel.
-            unsafe {
-                let _ = CancelIoEx(dir_handle.raw(), Some(&overlapped));
-                let _ = GetOverlappedResult(dir_handle.raw(), &overlapped, &mut transferred, true);
-            }
-            break;
-        }
-    }
-}
+            slots[idx].pending = false;
 
-fn run_debouncer(rx: &mpsc::Receiver<DebounceMsg>, on_changed: impl Fn() + Send + Sync + 'static) {
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            DebounceMsg::Stop => return,
-            DebounceMsg::Changed => loop {
-                match rx.recv_timeout(DEBOUNCE_WINDOW) {
-                    Ok(DebounceMsg::Changed) => continue,
-                    Ok(DebounceMsg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => {
-                        on_changed();
-                        break;
-                    }
+            if completed.is_ok() {
+                debounce_deadline = Some(Instant::now() + DEBOUNCE_WINDOW);
+                if !slots[idx].arm() {
+                    slots.swap_remove(idx);
                 }
-            },
+            } else {
+                slots.swap_remove(idx);
+            }
+            continue;
         }
+
+        // Unexpected wait failure (`WAIT_FAILED` / abandoned).
+        let _ = WAIT_EVENT(wait.0);
+        break;
+    }
+
+    for slot in &mut slots {
+        slot.cancel_and_wait();
     }
 }
 
@@ -311,7 +328,7 @@ fn run_debouncer(rx: &mpsc::Receiver<DebounceMsg>, on_changed: impl Fn() + Send 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::sync::Arc;
 
     #[test]
     fn file_watcher_detects_new_file_and_stops_cleanly() {
@@ -347,5 +364,48 @@ mod tests {
 
         watcher.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_watcher_multiplexes_multiple_roots_on_single_thread() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir_a = std::env::temp_dir().join(format!("yal-fw-a-{}-{stamp}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("yal-fw-b-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir_a).expect("create temp dir A");
+        std::fs::create_dir_all(&dir_b).expect("create temp dir B");
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_cb = Arc::clone(&fired);
+        let watcher = FileWatcher::start(vec![dir_a.clone(), dir_b.clone()], move || {
+            fired_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("multi-root file watcher should start");
+
+        // Trigger change in root A, wait for debounced fire.
+        std::fs::write(dir_a.join("a.txt"), b"first").expect("write A");
+        let deadline_a = Instant::now() + Duration::from_secs(3);
+        while fired.load(Ordering::SeqCst) < 1 && Instant::now() < deadline_a {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(fired.load(Ordering::SeqCst) >= 1, "root A should fire");
+
+        // Trigger change in root B, verify second debounced fire.
+        let before_b = fired.load(Ordering::SeqCst);
+        std::fs::write(dir_b.join("b.txt"), b"second").expect("write B");
+        let deadline_b = Instant::now() + Duration::from_secs(3);
+        while fired.load(Ordering::SeqCst) <= before_b && Instant::now() < deadline_b {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            fired.load(Ordering::SeqCst) > before_b,
+            "root B should fire"
+        );
+
+        watcher.stop();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

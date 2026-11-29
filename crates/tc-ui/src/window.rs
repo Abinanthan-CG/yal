@@ -695,9 +695,8 @@ unsafe extern "system" fn window_procedure(
                 state.editor_edit_proc = prev_editor;
             }
 
-            if let Ok(renderer) = Renderer::new(hwnd, dpi as f32) {
-                (*state_ptr).renderer = Some(renderer);
-            }
+            // Defer `Renderer::new` (Direct2D + DXGI + GPU driver DLLs) until first
+            // reveal so `--autostart` stays ultra-lean while hidden in the tray.
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -2518,9 +2517,29 @@ pub(crate) unsafe fn apply_dwm_chrome(hwnd: HWND, theme: &Theme) {
     );
 }
 
+/// Lazily initializes the Direct2D `Renderer` on first reveal or paint, sized
+/// directly to the palette window's current physical client pixels.
+unsafe fn ensure_renderer(state_ptr: *mut State) {
+    if (*state_ptr).renderer.is_some() {
+        return;
+    }
+    let hwnd = (*state_ptr).hwnd;
+    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+    if let Ok(mut renderer) = Renderer::new(hwnd, dpi) {
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_ok() {
+            let w = (client.right - client.left).max(1) as u32;
+            let h = (client.bottom - client.top).max(1) as u32;
+            let _ = renderer.resize(w, h);
+        }
+        (*state_ptr).renderer = Some(renderer);
+    }
+}
+
 /// Renders the current palette model into Direct2D immediately, recreating the
 /// render target seamlessly if Windows reports `D2DERR_RECREATE_TARGET`.
 unsafe fn paint_palette_now(state_ptr: *mut State) {
+    ensure_renderer(state_ptr);
     let hwnd = (*state_ptr).hwnd;
     let (ok, release_capture) = {
         let state = &mut *state_ptr;

@@ -298,6 +298,27 @@ enum Mode {
     Settings,
 }
 
+/// Upper bound for decoded app/shell icon RGBA bitmaps kept resident in RAM.
+const MAX_ICON_CACHE_ENTRIES: usize = 256;
+
+/// Unified bounded cache for asynchronously decoded Windows app/file icons.
+/// Keeping `entries` and `queued` under the same lock guarantees eviction clears
+/// both atomically so neither structure can grow unboundedly over long sessions.
+#[derive(Default)]
+struct IconCache {
+    entries: HashMap<String, Option<Arc<IconBitmap>>>,
+    queued: HashSet<String>,
+}
+
+impl IconCache {
+    fn clear_if_full(&mut self) {
+        if self.entries.len() >= MAX_ICON_CACHE_ENTRIES {
+            self.entries.clear();
+            self.queued.clear();
+        }
+    }
+}
+
 struct Shown {
     mode: Mode,
     visible: bool,
@@ -330,16 +351,12 @@ struct Shown {
     color_entries: Vec<ColorHistoryEntry>,
     ocr_preview: Option<OcrPreviewState>,
     settings_rows: Vec<SettingRow>,
-    icons: Arc<Mutex<HashMap<String, Option<Arc<IconBitmap>>>>>,
-    queued: HashSet<String>,
+    icons: Arc<Mutex<IconCache>>,
     icon_tx: Option<mpsc::Sender<String>>,
 }
 
 impl Shown {
-    fn new(
-        icons: Arc<Mutex<HashMap<String, Option<Arc<IconBitmap>>>>>,
-        icon_tx: mpsc::Sender<String>,
-    ) -> Self {
+    fn new(icons: Arc<Mutex<IconCache>>, icon_tx: mpsc::Sender<String>) -> Self {
         Self {
             mode: Mode::Launcher,
             visible: false,
@@ -373,7 +390,6 @@ impl Shown {
             ocr_preview: None,
             settings_rows: Vec::new(),
             icons,
-            queued: HashSet::new(),
             icon_tx: Some(icon_tx),
         }
     }
@@ -457,12 +473,15 @@ impl Shown {
         if target.trim().is_empty() {
             return None;
         }
-        if let Ok(cache) = self.icons.lock() {
-            if let Some(cached) = cache.get(target) {
+        let should_queue = {
+            let mut cache = lock_or_recover(&self.icons);
+            if let Some(cached) = cache.entries.get(target) {
                 return cached.clone();
             }
-        }
-        if self.queued.insert(target.to_string()) {
+            cache.clear_if_full();
+            cache.queued.insert(target.to_string())
+        };
+        if should_queue {
             if let Some(tx) = self.icon_tx.as_ref() {
                 let _ = tx.send(target.to_string());
             }
@@ -694,7 +713,7 @@ fn lock_shown(lock: &Arc<Mutex<Shown>>) -> std::sync::MutexGuard<'_, Shown> {
 }
 
 fn spawn_icon_worker(
-    icons: Arc<Mutex<HashMap<String, Option<Arc<IconBitmap>>>>>,
+    icons: Arc<Mutex<IconCache>>,
     handle_slot: Arc<Mutex<Option<PaletteHandle>>>,
 ) -> mpsc::Sender<String> {
     let (tx, rx) = mpsc::channel::<String>();
@@ -714,7 +733,7 @@ fn spawn_icon_worker(
                     let already = icons
                         .lock()
                         .ok()
-                        .is_some_and(|map| map.contains_key(&target));
+                        .is_some_and(|cache| cache.entries.contains_key(&target));
                     if already {
                         continue;
                     }
@@ -728,11 +747,9 @@ fn spawn_icon_worker(
                     if extracted.is_some() {
                         decoded_any = true;
                     }
-                    if let Ok(mut map) = icons.lock() {
-                        if map.len() >= 512 {
-                            map.clear();
-                        }
-                        map.insert(target, extracted);
+                    if let Ok(mut cache) = icons.lock() {
+                        cache.clear_if_full();
+                        cache.entries.insert(target, extracted);
                     }
                 }
                 if decoded_any {
@@ -863,8 +880,7 @@ fn build(
     quit_on_close: bool,
     theme: Theme,
 ) -> Result<Palette, String> {
-    let icons: Arc<Mutex<HashMap<String, Option<Arc<IconBitmap>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let icons: Arc<Mutex<IconCache>> = Arc::new(Mutex::new(IconCache::default()));
     let handle_slot: Arc<Mutex<Option<PaletteHandle>>> = Arc::new(Mutex::new(None));
     let icon_tx = spawn_icon_worker(Arc::clone(&icons), Arc::clone(&handle_slot));
     let shown: Arc<Mutex<Shown>> = Arc::new(Mutex::new(Shown::new(icons, icon_tx)));

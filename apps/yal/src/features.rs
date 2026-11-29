@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use jiff::Zoned;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -810,7 +810,7 @@ pub struct FeatureStores {
     pub settings_file: PathBuf,
     pub clipboard: Mutex<Option<ClipboardStore>>,
     pub paste_queue: Mutex<PasteQueue>,
-    pub emoji_index: Arc<EmojiIndex>,
+    emoji_index: OnceLock<EmojiIndex>,
     pub emoji_pins: Mutex<PinnedEmojiStore>,
     pub emoji_freq: Mutex<FrequentEmojiStore>,
     pub snippets: Mutex<SnippetsStore>,
@@ -838,7 +838,6 @@ impl FeatureStores {
             }
         };
 
-        let emoji_index = Arc::new(EmojiIndex::load());
         let emoji_pins = PinnedEmojiStore::open(paths.data_dir.join(EMOJI_PINS_FILE));
         let emoji_freq = FrequentEmojiStore::open(paths.data_dir.join(EMOJI_FREQ_FILE));
 
@@ -859,7 +858,7 @@ impl FeatureStores {
             settings_file: paths.settings_file.clone(),
             clipboard: Mutex::new(clipboard),
             paste_queue: Mutex::new(PasteQueue::new()),
-            emoji_index,
+            emoji_index: OnceLock::new(),
             emoji_pins: Mutex::new(emoji_pins),
             emoji_freq: Mutex::new(emoji_freq),
             snippets: Mutex::new(snippets),
@@ -1101,7 +1100,13 @@ impl FeatureStores {
 
     /// Return ordered emoji cells for the 2D grid (pinned + frequent + catalog,
     /// or fuzzy-ranked matches when `query` is non-empty).
+    /// Lazily load the 2,136-entry emoji catalog on first Emoji Picker open.
+    pub fn emoji_index(&self) -> &EmojiIndex {
+        self.emoji_index.get_or_init(EmojiIndex::load)
+    }
+
     pub fn emoji_cells(&self, query: &str) -> Vec<tc_ui::GridCell> {
+        let index = self.emoji_index();
         let pinned_glyphs: Vec<String> = self
             .emoji_pins
             .lock()
@@ -1114,8 +1119,7 @@ impl FeatureStores {
         if !trimmed.is_empty() {
             let empty_freq = FrequentEmojiStore::in_memory();
             let freq = freq_guard.as_deref().unwrap_or(&empty_freq);
-            return self
-                .emoji_index
+            return index
                 .search(trimmed, freq, 160)
                 .into_iter()
                 .map(|entry| tc_ui::GridCell {
@@ -1132,8 +1136,7 @@ impl FeatureStores {
         // 1. Pinned emojis first.
         for glyph in &pinned_glyphs {
             if seen.insert(glyph.clone()) {
-                let name = self
-                    .emoji_index
+                let name = index
                     .entry(glyph)
                     .map(|e| e.name.clone())
                     .unwrap_or_else(|| "Pinned".to_string());
@@ -1149,7 +1152,7 @@ impl FeatureStores {
         if let Some(freq) = freq_guard.as_deref() {
             for glyph in freq.top(32) {
                 if seen.insert(glyph.clone()) {
-                    if let Some(entry) = self.emoji_index.entry(&glyph) {
+                    if let Some(entry) = index.entry(&glyph) {
                         cells.push(tc_ui::GridCell {
                             glyph: entry.glyph.clone(),
                             name: entry.name.clone(),
@@ -1161,7 +1164,7 @@ impl FeatureStores {
         }
 
         // 3. Popular catalog browse list (capped cleanly for instant rendering).
-        for entry in self.emoji_index.entries().iter().take(240) {
+        for entry in index.entries().iter().take(240) {
             if seen.insert(entry.glyph.clone()) {
                 cells.push(tc_ui::GridCell {
                     glyph: entry.glyph.clone(),

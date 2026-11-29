@@ -11,8 +11,8 @@ use tc_commands::COMMANDS_FILE;
 use tc_core::CommandId;
 use tc_platform::{FileSystem, Settings, SingleInstance};
 use tc_platform_win::{
-    ClipboardUpdate, ClipboardWatcher, FileWatcher, GlobalHotkeyService, OnboardingWatcher,
-    QuitWatcher, ShowWatcher, TrayAction, WindowsSettings, WindowsSingleInstance, WindowsTray,
+    ClipboardUpdate, ClipboardWatcher, FileWatcher, GlobalHotkeyService, InstanceSignals,
+    TrayAction, WindowsSettings, WindowsSingleInstance, WindowsTray,
 };
 use tc_ui::{PaletteHandle, Theme, Tokens};
 
@@ -104,38 +104,36 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     let handle_slot: Arc<Mutex<Option<PaletteHandle>>> = Arc::new(Mutex::new(None));
     let onboarding_bridge = Arc::new(crate::onboarding::OnboardingBridge::new());
 
-    // Create the wake, onboarding, and quit watchers immediately after acquiring the
-    // single-instance lock so neither a second launch nor `--quit-running`
-    // can ever race startup.
+    // Multiplex wake, onboarding, and quit signals onto one single OS thread
+    // immediately after acquiring the single-instance lock so neither a second
+    // launch nor `--quit-running` can ever race startup.
     let show_slot = Arc::clone(&handle_slot);
     let show_onboarding = Arc::clone(&onboarding_bridge);
-    let show_watcher = ShowWatcher::spawn(move || {
-        if let Some(handle) = *lock_or_recover(&show_slot) {
-            if show_onboarding.is_active() {
-                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
-            } else {
-                toggle_palette(handle);
-            }
-        }
-    })
-    .ok();
-
     let onboarding_slot = Arc::clone(&handle_slot);
     let onboarding_watcher_bridge = Arc::clone(&onboarding_bridge);
-    let onboarding_watcher = OnboardingWatcher::spawn(move || {
-        onboarding_watcher_bridge.request_replay(true);
-        if let Some(handle) = *lock_or_recover(&onboarding_slot) {
-            tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
-        }
-    })
-    .ok();
-
     let quit_watcher_slot = Arc::clone(&handle_slot);
-    let quit_watcher = QuitWatcher::spawn(move || {
-        if let Some(handle) = *lock_or_recover(&quit_watcher_slot) {
-            tc_ui::post_quit(handle);
-        }
-    })
+    let instance_signals = InstanceSignals::spawn(
+        move || {
+            if let Some(handle) = *lock_or_recover(&quit_watcher_slot) {
+                tc_ui::post_quit(handle);
+            }
+        },
+        move || {
+            if let Some(handle) = *lock_or_recover(&show_slot) {
+                if show_onboarding.is_active() {
+                    tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
+                } else {
+                    toggle_palette(handle);
+                }
+            }
+        },
+        move || {
+            onboarding_watcher_bridge.request_replay(true);
+            if let Some(handle) = *lock_or_recover(&onboarding_slot) {
+                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
+            }
+        },
+    )
     .ok();
 
     let autostart = arguments.iter().any(|a| a == "--autostart");
@@ -372,9 +370,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     drop(native);
     drop(file_watcher);
     drop(clipboard_watcher);
-    drop(show_watcher);
-    drop(onboarding_watcher);
-    drop(quit_watcher);
+    drop(instance_signals);
     drop(tray);
     drop(hotkeys.detach());
     single_instance.release();

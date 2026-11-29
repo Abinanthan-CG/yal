@@ -10,6 +10,7 @@ mod clipboard;
 pub mod clipboard_watcher;
 pub mod dialog;
 pub mod file_watcher;
+mod handle;
 pub mod hotkey;
 pub mod http;
 pub mod icons;
@@ -85,7 +86,8 @@ pub use paste::{
 pub use paths::{is_portable, resolve_paths, windows_paths};
 pub use programs::programs;
 pub use quit::{
-    signal_onboarding, signal_quit, signal_show, OnboardingWatcher, QuitWatcher, ShowWatcher,
+    signal_onboarding, signal_quit, signal_show, InstanceSignals, OnboardingWatcher, QuitWatcher,
+    ShowWatcher,
 };
 pub use single_instance::{another_instance_is_running, WindowsSingleInstance};
 pub use system_actions::{
