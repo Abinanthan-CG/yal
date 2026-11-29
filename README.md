@@ -69,7 +69,7 @@ Ctrl + Alt + X    Pixel-magnifier Color Picker
 
 ---
 
-## Features (v1.1.0)
+## Features (v1.1.1)
 
 - **Native Win32 + Direct2D UI & First-Run Onboarding:** Hardware-accelerated rendering with Windows 11 rounded corners, native shadows, per-monitor DPI scaling, automatic Dark & Light themes, **Compact** (single search pill) or **Expanded** window mode, and an interactive 5-step Direct2D First-Run Onboarding Wizard (`Show Welcome Guide` / `--onboarding`).
 - **Native Screen OCR & QR Decoder (`Ctrl+Alt+T`):** Built-in WinRT OCR + pure-Rust QR decoding directly from any screen region or clipboard image (`Ctrl+Shift+O`) with Smart reflow vs. Raw mode (`Tab`), small-crop upscaling, and configurable OCR language.
@@ -91,7 +91,7 @@ Ctrl + Alt + X    Pixel-magnifier Color Picker
 
 ### Per-user installer (recommended)
 
-Download `yal-setup-1.1.0-x64.exe` (or `-arm64.exe`) from the
+Download `yal-setup-1.1.1-x64.exe` (or `-arm64.exe`) from the
 [Releases page](https://github.com/Abinanthan-CG/yal/releases) and run it.
 
 - Installs **per user** (`%LOCALAPPDATA%\Programs\yal`) — never asks for administrator rights.
@@ -102,7 +102,7 @@ Download `yal-setup-1.1.0-x64.exe` (or `-arm64.exe`) from the
 Verify any release installer against `SHA256SUMS.txt`:
 
 ```powershell
-Get-FileHash .\yal-setup-1.1.0-x64.exe -Algorithm SHA256
+Get-FileHash .\yal-setup-1.1.1-x64.exe -Algorithm SHA256
 ```
 
 ### Scoop
@@ -117,7 +117,7 @@ scoop install yal/yal
 ### WinGet manifest
 
 Validated multi-file WinGet manifests (`Abinanthan-CG.YAL`, schema `1.12.0`) live under
-[`packaging/winget/manifests/a/Abinanthan-CG/YAL/1.1.0/`](packaging/winget/manifests/a/Abinanthan-CG/YAL/1.1.0/)
+[`packaging/winget/manifests/a/Abinanthan-CG/YAL/1.1.1/`](packaging/winget/manifests/a/Abinanthan-CG/YAL/1.1.1/)
 for local manifest testing (`winget install --manifest ...`) and submission to `microsoft/winget-pkgs`.
 
 ---

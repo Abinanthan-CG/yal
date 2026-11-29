@@ -9,6 +9,17 @@ and YAL uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.1.1] - 2026-11-29
+
+Bug-fix & rendering polish release for **YAL** eliminating UI/toast flicker and fixing Emoji Picker arrow navigation while searching.
+
+### Fixed
+- **Emoji Picker `←` / `→` navigation while searching:** Plain Left and Right arrows now always navigate across the 2D Emoji Grid even while a search query is typed (matching Up/Down arrows), while `Shift+←/→` (text selection), `Ctrl+←/→` (word jump), `Home`/`End`, and `Alt+←` (back) keep native search-bar behavior. Keyboard grid movement also clears stale mouse hover so the footer updates immediately to the newly selected emoji.
+- **Zero-flicker compact floating HUD toast:** Rebuilt the floating toast notification on an offscreen 32-bit premultiplied BGRA DIB painted once via Direct2D `ID2D1DCRenderTarget` (`D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`) and presented atomically via `UpdateLayeredWindow` before showing, with GPU-composited fade-in/fade-out and single-active toast replacement so consecutive toasts never overlap or flicker. Compacted height from `44` → `32 DIP` with exact DirectWrite text-width sizing (`84–290 DIP`) inside a sleek rounded capsule with a soft drop shadow.
+- **Zero-flicker main palette, capture overlays & onboarding:** Removed `CS_HREDRAW | CS_VREDRAW`, cached cue-banner placeholder, child `EDIT` rects, and D2D target pixel size to stop unconditional `SetWindowPos` / `EM_SETCUEBANNER` churn on every keystroke, painted synchronously inside `WM_SIZE` on visible height changes, eliminated double-repaints on selection changes, added `D2DERR_RECREATE_TARGET` recovery, and pre-rendered the first frame before `ShowWindow` across the palette, OCR/Color Picker overlay, and Onboarding Wizard.
+
+---
+
 ## [1.1.0] - 2026-11-29
 
 Feature release for **YAL** adding native **Screen OCR & QR decoding**, a native **Color Picker & Inspector**, a **Raycast-inspired First-Run Onboarding Wizard**, and upgraded **Clipboard History preview & multi-line editing**.
