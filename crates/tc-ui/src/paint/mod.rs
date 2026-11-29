@@ -1,0 +1,1400 @@
+//! The palette's paint: Direct2D shapes, GPU-cached Windows app icons, and
+//! DirectWrite typography in pure 1:1 DIP coordinates.
+
+mod detail;
+mod grid;
+mod overlay;
+mod rows;
+#[cfg(test)]
+mod tests;
+
+pub use detail::{
+    detail_preview_text, detail_text_fingerprint, utf16_slice, word_bounds_utf16, DetailTextState,
+};
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::{
+    Common::{
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+        D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    },
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::model::{IconBitmap, IconKind, Model, MASTER_SPLIT_RATIO};
+use crate::theme::{Appearance, Color, Theme};
+
+/// Primary UI font (DirectWrite cleanly resolves Segoe UI Variable on Windows 11
+/// and falls back gracefully on Windows 10).
+pub(crate) const FONT_FAMILY: &str = "Segoe UI";
+/// Windows color emoji font for the 2D Emoji & Symbol grid.
+pub(crate) const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
+
+/// Maximum GPU-cached application icon bitmaps to keep RAM strictly bounded.
+const MAX_CACHED_BITMAPS: usize = 128;
+
+/// `D2DERR_RECREATE_TARGET` (`0x8899000C`) — signals the caller to rebuild the render target.
+const D2DERR_RECREATE_TARGET_HRESULT: windows::core::HRESULT =
+    windows::core::HRESULT(0x8899_000C_u32 as i32);
+
+/// Draws the palette onto a window in crisp 1:1 DIPs.
+pub struct Renderer {
+    target: ID2D1HwndRenderTarget,
+    dwrite: IDWriteFactory,
+    name_format: IDWriteTextFormat,
+    detail_format: IDWriteTextFormat,
+    accessory_format: IDWriteTextFormat,
+    section_format: IDWriteTextFormat,
+    pill_format: IDWriteTextFormat,
+    footer_format: IDWriteTextFormat,
+    footer_primary_format: IDWriteTextFormat,
+    keycap_format: IDWriteTextFormat,
+    icon_format: IDWriteTextFormat,
+    calc_expr_format: IDWriteTextFormat,
+    calc_expr_med_format: IDWriteTextFormat,
+    calc_expr_sm_format: IDWriteTextFormat,
+    calc_answer_format: IDWriteTextFormat,
+    calc_answer_med_format: IDWriteTextFormat,
+    calc_answer_sm_format: IDWriteTextFormat,
+    calc_arrow_format: IDWriteTextFormat,
+    emoji_glyph_format: IDWriteTextFormat,
+    emoji_label_format: IDWriteTextFormat,
+    detail_body_format: IDWriteTextFormat,
+    meta_label_format: IDWriteTextFormat,
+    meta_value_format: IDWriteTextFormat,
+    ramp_label_format: IDWriteTextFormat,
+    action_title_format: IDWriteTextFormat,
+    editor_title_format: IDWriteTextFormat,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    logo_ring: Option<ID2D1PathGeometry>,
+    logo_arrow: Option<ID2D1PathGeometry>,
+    solid_brush: ID2D1SolidColorBrush,
+    effect_brush: ID2D1SolidColorBrush,
+    bitmaps: HashMap<String, ID2D1Bitmap>,
+    last_pixel_size: (u32, u32),
+}
+
+impl Renderer {
+    /// Binds a renderer to a window at the given monitor DPI.
+    pub fn new(hwnd: HWND, dpi: f32) -> Result<Self, String> {
+        let factory: ID2D1Factory = unsafe {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .map_err(|error| format!("Direct2D could not start: {error}"))?
+        };
+        let dwrite: IDWriteFactory = unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|error| format!("DirectWrite could not start: {error}"))?
+        };
+
+        let dpi = dpi.max(96.0);
+        let properties = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: 1,
+                height: 1,
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let target = unsafe {
+            factory
+                .CreateHwndRenderTarget(&properties, &hwnd_properties)
+                .map_err(|error| format!("the palette could not be bound to its window: {error}"))?
+        };
+
+        let name_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            13.5,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let detail_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            13.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let accessory_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            13.0,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+        let section_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            11.5,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let pill_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            11.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let footer_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            12.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let footer_primary_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            12.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let keycap_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            10.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let icon_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            12.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let calc_expr_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            24.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let calc_expr_med_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            19.5,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let calc_expr_sm_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            15.5,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let calc_answer_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            24.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let calc_answer_med_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            19.5,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let calc_answer_sm_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            16.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let calc_arrow_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            16.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let emoji_glyph_format = dwrite_format(
+            &dwrite,
+            EMOJI_FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            24.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let emoji_label_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            10.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let detail_body_format = dwrite_format_wrapped(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            13.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let meta_label_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            11.5,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let meta_value_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            11.5,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+        let ramp_label_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            9.5,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let action_title_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            13.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let editor_title_format = dwrite_format(
+            &dwrite,
+            FONT_FAMILY,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            15.5,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+
+        let round_stroke = unsafe {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                ..Default::default()
+            };
+            factory.CreateStrokeStyle(&props, None).ok()
+        };
+        let (logo_ring, logo_arrow) = build_launch_ring_geometry(&factory);
+        let transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let solid_brush = unsafe {
+            target
+                .CreateSolidColorBrush(&transparent, None)
+                .map_err(|error| format!("solid brush could not be created: {error}"))?
+        };
+        let effect_brush = unsafe {
+            target
+                .CreateSolidColorBrush(&transparent, None)
+                .map_err(|error| format!("effect brush could not be created: {error}"))?
+        };
+
+        let renderer = Self {
+            target,
+            dwrite,
+            name_format,
+            detail_format,
+            accessory_format,
+            section_format,
+            pill_format,
+            footer_format,
+            footer_primary_format,
+            keycap_format,
+            icon_format,
+            calc_expr_format,
+            calc_expr_med_format,
+            calc_expr_sm_format,
+            calc_answer_format,
+            calc_answer_med_format,
+            calc_answer_sm_format,
+            calc_arrow_format,
+            emoji_glyph_format,
+            emoji_label_format,
+            detail_body_format,
+            meta_label_format,
+            meta_value_format,
+            ramp_label_format,
+            action_title_format,
+            editor_title_format,
+            round_stroke,
+            logo_ring,
+            logo_arrow,
+            solid_brush,
+            effect_brush,
+            bitmaps: HashMap::new(),
+            last_pixel_size: (1, 1),
+        };
+        renderer.trim_ellipsis()?;
+        Ok(renderer)
+    }
+
+    fn trim_ellipsis(&self) -> Result<(), String> {
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        for format in [
+            &self.name_format,
+            &self.detail_format,
+            &self.accessory_format,
+            &self.section_format,
+            &self.footer_format,
+            &self.footer_primary_format,
+            &self.calc_expr_format,
+            &self.calc_expr_med_format,
+            &self.calc_expr_sm_format,
+            &self.calc_answer_format,
+            &self.calc_answer_med_format,
+            &self.calc_answer_sm_format,
+            &self.emoji_label_format,
+            &self.meta_label_format,
+            &self.meta_value_format,
+            &self.ramp_label_format,
+            &self.action_title_format,
+            &self.editor_title_format,
+        ] {
+            unsafe {
+                let sign = self
+                    .dwrite
+                    .CreateEllipsisTrimmingSign(format)
+                    .map_err(|error| format!("the ellipsis could not be prepared: {error}"))?;
+                format
+                    .SetTrimming(&trimming, &sign)
+                    .map_err(|error| format!("the text could not be trimmed: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Synchronize the render target DPI with the monitor hosting the window.
+    pub fn set_dpi(&self, dpi: f32) {
+        let dpi = dpi.max(96.0);
+        unsafe {
+            self.target.SetDpi(dpi, dpi);
+        }
+    }
+
+    /// The target's size in device-independent pixels.
+    pub fn size(&self) -> (f32, f32) {
+        let size = unsafe { self.target.GetSize() };
+        (size.width, size.height)
+    }
+
+    /// Tells the target that the window changed size (in physical pixels).
+    /// Returns `true` when the underlying render target was actually resized.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+        let clamped = (width.max(1), height.max(1));
+        if self.last_pixel_size == clamped {
+            return false;
+        }
+        let size = D2D_SIZE_U {
+            width: clamped.0,
+            height: clamped.1,
+        };
+        unsafe {
+            if self.target.Resize(&size).is_ok() {
+                self.last_pixel_size = clamped;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// O(1) reusable solid color brush (updates color in place, zero GPU/heap churn).
+    fn brush(&mut self, color: Color) -> Option<ID2D1SolidColorBrush> {
+        unsafe {
+            self.solid_brush.SetColor(&to_d2d(color));
+        }
+        Some(self.solid_brush.clone())
+    }
+
+    /// Secondary reusable solid brush for DirectWrite `SetDrawingEffect` spans
+    /// so inline text effects never alias `solid_brush` during `DrawTextLayout`.
+    fn effect_brush(&mut self, color: Color) -> Option<ID2D1SolidColorBrush> {
+        unsafe {
+            self.effect_brush.SetColor(&to_d2d(color));
+        }
+        Some(self.effect_brush.clone())
+    }
+
+    fn cached_bitmap(&mut self, key: &str, image: &IconBitmap) -> Option<ID2D1Bitmap> {
+        if let Some(existing) = self.bitmaps.get(key) {
+            return Some(existing.clone());
+        }
+        if self.bitmaps.len() >= MAX_CACHED_BITMAPS {
+            self.bitmaps.clear();
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U {
+            width: image.width,
+            height: image.height,
+        };
+        let pitch = image.width.saturating_mul(4);
+        let bitmap = unsafe {
+            self.target
+                .CreateBitmap(
+                    size,
+                    Some(image.premultiplied_rgba.as_ptr() as *const c_void),
+                    pitch,
+                    &props,
+                )
+                .ok()?
+        };
+        self.bitmaps.insert(key.to_string(), bitmap.clone());
+        Some(bitmap)
+    }
+
+    /// Draws the complete Raycast/Tinycast-inspired palette in pure 1:1 DIPs.
+    /// Returns `false` if the Direct2D render target was lost and must be recreated.
+    pub fn draw(
+        &mut self,
+        model: &Model,
+        theme: &Theme,
+        detail_state: &mut DetailTextState,
+    ) -> bool {
+        let metrics = theme.metrics;
+        let size = unsafe { self.target.GetSize() };
+        let width = size.width;
+        let height = size.height;
+        let layout = model.layout(metrics);
+        let pad = metrics.padding;
+
+        unsafe {
+            self.target.BeginDraw();
+            self.target.Clear(Some(&to_d2d(theme.background)));
+        }
+
+        // Native multi-line text editor surface (e.g. Edit Clipboard Entry).
+        if let Some(editor) = model.editor.as_ref() {
+            detail_state.reset();
+            self.draw_back_button(theme, 12.0, (metrics.field_height - 26.0) / 2.0);
+            let title = if editor.title.is_empty() {
+                "Edit Text"
+            } else {
+                editor.title.as_str()
+            };
+            let title_max_w = (width
+                - metrics.field_inset
+                - if model.header_badge.is_some() {
+                    136.0
+                } else {
+                    20.0
+                })
+            .max(40.0);
+            if let Some(title_layout) =
+                self.layout(title, &self.editor_title_format, title_max_w, 22.0)
+            {
+                if let Some(brush) = self.brush(theme.text) {
+                    unsafe {
+                        self.target.DrawTextLayout(
+                            Vector2 {
+                                X: metrics.field_inset,
+                                Y: (metrics.field_height - 22.0) / 2.0,
+                            },
+                            &title_layout,
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
+            }
+            self.draw_header_badge(model, theme, width);
+
+            // Full-width subtle header divider hairline.
+            self.fill_rect(
+                1.0,
+                metrics.field_height,
+                (width - 1.0).max(1.0),
+                metrics.field_height + 1.0,
+                theme.border,
+            );
+
+            // Sleek rounded surface card framing the native multi-line `editor_edit` control.
+            let card = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: pad + 4.0,
+                    top: layout.list_top + 4.0,
+                    right: (width - pad - 4.0).max(pad + 12.0),
+                    bottom: (layout.list_bottom - 4.0).max(layout.list_top + 12.0),
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            if let Some(bg) = self.brush(theme.field) {
+                unsafe {
+                    self.target.FillRoundedRectangle(&card, &bg);
+                }
+            }
+            if let Some(border) = self.brush(theme.border) {
+                unsafe {
+                    self.target.DrawRoundedRectangle(&card, &border, 1.0, None);
+                }
+            }
+
+            // Footer bar.
+            let footer_top = height - metrics.footer_height;
+            self.fill_rect(0.0, footer_top, width, height, theme.background_secondary);
+            self.fill_rect(
+                1.0,
+                footer_top,
+                (width - 1.0).max(1.0),
+                footer_top + 1.0,
+                theme.border,
+            );
+            self.draw_footer(model, theme, footer_top, width, metrics.footer_height);
+
+            if let Some(menu) = model.action_menu.as_ref() {
+                self.draw_action_menu(menu, theme, width, height);
+            }
+
+            return unsafe {
+                match self.target.EndDraw(None, None) {
+                    Ok(()) => true,
+                    Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT => false,
+                    Err(_) => true,
+                }
+            };
+        }
+
+        // 1. Header leading control: clickable `←` back button on sub-screens,
+        // or magnifying glass icon at root.
+        if model.back_button {
+            self.draw_back_button(theme, 12.0, (metrics.field_height - 26.0) / 2.0);
+        } else {
+            self.draw_search_glyph(theme, 16.0, metrics.field_height / 2.0);
+        }
+
+        // Optional active inline `Tab` argument pill (e.g. `GitHub Search ▸`) right beside icon.
+        if let Some(arg) = model.inline_arg.as_ref() {
+            let label = format!("{} ▸", arg.command_name);
+            let pill_x = metrics.field_inset;
+            let pill_mid_y = metrics.field_height / 2.0;
+            self.draw_pill_left(
+                &label,
+                pill_x,
+                pill_mid_y,
+                theme.accent.with_alpha(0.18),
+                theme.accent.with_alpha(0.42),
+                theme.accent,
+            );
+        }
+
+        // Optional header mode/filter pill on the right (e.g., "Settings", "● Recording…").
+        self.draw_header_badge(model, theme, width);
+
+        // Compact single-bar mode: render only the borderless search bar (no divider, list, or footer).
+        if model.compact
+            && model.action_menu.is_none()
+            && model.detail.is_none()
+            && model.grid.is_none()
+        {
+            detail_state.reset();
+            return unsafe {
+                match self.target.EndDraw(None, None) {
+                    Ok(()) => true,
+                    Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT => false,
+                    Err(_) => true,
+                }
+            };
+        }
+
+        // Full-width subtle header divider hairline (inset 1px from native window border).
+        self.fill_rect(
+            1.0,
+            metrics.field_height,
+            (width - 1.0).max(1.0),
+            metrics.field_height + 1.0,
+            theme.border,
+        );
+
+        // Compute left list bounds (full width normally, or 38% master column in split mode).
+        let split_x = if model.detail.is_some() && model.grid.is_none() {
+            (width * MASTER_SPLIT_RATIO).round()
+        } else {
+            width
+        };
+
+        // 2. Scrollable list viewport (clipped cleanly between list_top and list_bottom).
+        let viewport_clip = D2D_RECT_F {
+            left: 0.0,
+            top: layout.list_top,
+            right: split_x,
+            bottom: layout.list_bottom,
+        };
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&viewport_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        if let Some(grid) = model.grid.as_ref() {
+            if grid.cells.is_empty() {
+                if let Some(text_layout) = self.layout(
+                    "No matching emoji or symbols",
+                    &self.footer_format,
+                    width - pad * 4.0,
+                    20.0,
+                ) {
+                    if let Some(brush) = self.brush(theme.text_dim) {
+                        unsafe {
+                            self.target.DrawTextLayout(
+                                Vector2 {
+                                    X: pad + 12.0,
+                                    Y: layout.list_top + 18.0,
+                                },
+                                &text_layout,
+                                &brush,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                        }
+                    }
+                }
+            } else {
+                let show_scrollbar = layout.max_scroll() > 1.0;
+                let right_margin = if show_scrollbar { pad + 8.0 } else { pad };
+                self.draw_emoji_grid(
+                    grid,
+                    theme,
+                    pad,
+                    layout.list_top,
+                    width - right_margin,
+                    layout.list_bottom,
+                    model.scroll_offset,
+                );
+                if show_scrollbar {
+                    self.draw_scrollbar(&layout, model.scroll_offset, width, theme);
+                }
+            }
+        } else if model.rows.is_empty() {
+            let empty_text = if model.query.trim().is_empty() {
+                "Start typing to search apps, commands, or calculate…"
+            } else {
+                "No matching results"
+            };
+            if let Some(text_layout) =
+                self.layout(empty_text, &self.footer_format, split_x - pad * 3.0, 20.0)
+            {
+                if let Some(brush) = self.brush(theme.text_dim) {
+                    unsafe {
+                        self.target.DrawTextLayout(
+                            Vector2 {
+                                X: pad + 12.0,
+                                Y: layout.list_top + 18.0,
+                            },
+                            &text_layout,
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
+            }
+        } else {
+            let scroll = model.scroll_offset;
+
+            // Section headers (16px left inset matching list_padding_x + item_padding_x).
+            for section in &layout.sections {
+                let top = layout.list_top + section.y - scroll;
+                if top + section.height < layout.list_top || top > layout.list_bottom {
+                    continue;
+                }
+                if let Some(text_layout) = self.layout(
+                    &section.title,
+                    &self.section_format,
+                    (split_x - pad * 2.0 - 16.0).max(40.0),
+                    section.height,
+                ) {
+                    if let Some(brush) = self.brush(theme.text_dim) {
+                        unsafe {
+                            self.target.DrawTextLayout(
+                                Vector2 {
+                                    X: pad + 8.0,
+                                    Y: top + 4.0,
+                                },
+                                &text_layout,
+                                &brush,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Rows (standard rows and Calculator hero cards).
+            let show_scrollbar = layout.max_scroll() > 1.0;
+            let right_margin = if show_scrollbar { pad + 8.0 } else { pad };
+
+            for item in &layout.rows {
+                let top = layout.list_top + item.y - scroll;
+                if top + item.height < layout.list_top || top > layout.list_bottom {
+                    continue;
+                }
+                let Some(row) = model.rows.get(item.index) else {
+                    continue;
+                };
+                let is_selected = item.index == model.selected;
+                let is_hovered = model.hovered == Some(item.index) && !is_selected;
+
+                if item.is_calculator {
+                    self.draw_calculator_card(
+                        row,
+                        theme,
+                        pad,
+                        top,
+                        split_x - right_margin,
+                        item.height,
+                        is_selected,
+                    );
+                } else {
+                    self.draw_standard_row(
+                        row,
+                        theme,
+                        pad,
+                        top,
+                        split_x - right_margin,
+                        item.height,
+                        is_selected,
+                        is_hovered,
+                        model.detail.is_some(),
+                    );
+                }
+            }
+
+            // Slim rounded scrollbar when content overflows.
+            if show_scrollbar {
+                self.draw_scrollbar(&layout, scroll, split_x, theme);
+            }
+        }
+
+        unsafe {
+            self.target.PopAxisAlignedClip();
+        }
+
+        // 2b. Optional Master-Detail Split Preview & Metadata Pane on the right (465 DIPs).
+        if let Some(detail) = model.detail.as_ref() {
+            if model.grid.is_none() {
+                let pane_top = metrics.field_height + 1.0;
+                let pane_bottom = height - metrics.footer_height;
+                self.fill_rect(split_x, pane_top, split_x + 1.0, pane_bottom, theme.border);
+                self.draw_detail_pane(
+                    detail,
+                    theme,
+                    detail_state,
+                    split_x + 1.0,
+                    pane_top,
+                    width,
+                    pane_bottom,
+                );
+            } else {
+                detail_state.reset();
+            }
+        } else {
+            detail_state.reset();
+        }
+
+        // 3. Seamless Footer Bar with minimal brand mark + Primary Action [↵] | Actions [Ctrl] [K].
+        let footer_top = height - metrics.footer_height;
+        self.fill_rect(0.0, footer_top, width, height, theme.background_secondary);
+        self.fill_rect(
+            1.0,
+            footer_top,
+            (width - 1.0).max(1.0),
+            footer_top + 1.0,
+            theme.border,
+        );
+        self.draw_footer(model, theme, footer_top, width, metrics.footer_height);
+
+        // 3b. Floating bottom-right `Ctrl+K` Action Panel Popover overlay.
+        if let Some(menu) = model.action_menu.as_ref() {
+            self.draw_action_menu(menu, theme, width, height);
+        }
+
+        // Note: Windows 11 DWM (`DWMWCP_ROUND` + `DWMWA_BORDER_COLOR`) draws the
+        // hardware-antialiased rounded 1px outer frame cleanly; drawing a square
+        // Direct2D rectangle here would cause a double-border/corner artifact.
+        unsafe {
+            match self.target.EndDraw(None, None) {
+                Ok(()) => true,
+                Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT => false,
+                Err(_) => true,
+            }
+        }
+    }
+
+    fn fill_rect(&mut self, left: f32, top: f32, right: f32, bottom: f32, color: Color) {
+        let rect = D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        if let Some(brush) = self.brush(color) {
+            unsafe {
+                self.target.FillRectangle(&rect, &brush);
+            }
+        }
+    }
+
+    /// YAL's Launch Ring monochrome mark in the left searchbar slot
+    /// (250° open reticle ring + 45° launch vector, optically centered at 1:1 DIPs).
+    fn draw_search_glyph(&mut self, theme: &Theme, left: f32, middle: f32) {
+        let cx = left + 9.2;
+        let cy = middle;
+        let ring_col = match theme.appearance {
+            Appearance::Dark => Color::rgba(0xff, 0xff, 0xff, 0x6c),
+            Appearance::Light => Color::rgba(0x00, 0x00, 0x00, 0x62),
+        };
+        let arrow_col = match theme.appearance {
+            Appearance::Dark => Color::rgba(0xff, 0xff, 0xff, 0x98),
+            Appearance::Light => Color::rgba(0x00, 0x00, 0x00, 0x8a),
+        };
+        let stroke = self.round_stroke.clone();
+        let ring_geo = self.logo_ring.clone();
+        let arrow_geo = self.logo_arrow.clone();
+
+        unsafe {
+            let translate = Matrix3x2::translation(cx, cy);
+            self.target.SetTransform(&translate);
+            if let (Some(geo), Some(brush)) = (ring_geo.as_ref(), self.brush(ring_col)) {
+                self.target.DrawGeometry(geo, &brush, 1.8, stroke.as_ref());
+            }
+            if let (Some(geo), Some(brush)) = (arrow_geo.as_ref(), self.brush(arrow_col)) {
+                self.target.DrawGeometry(geo, &brush, 1.8, stroke.as_ref());
+            }
+            self.target.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
+    /// Crisp 1:1 DIP Direct2D vector icon drawn centered inside a row's leading tile.
+    fn draw_vector_icon(&mut self, kind: IconKind, left: f32, top: f32, size: f32, color: Color) {
+        let Some(brush) = self.brush(color) else {
+            return;
+        };
+        let stroke = self.round_stroke.clone();
+        let cx = left + size * 0.5;
+        let cy = top + size * 0.5;
+        let sw = 1.45_f32;
+
+        unsafe {
+            match kind {
+                IconKind::Text => {
+                    // Clean 3-line document glyph
+                    let x0 = cx - 5.0;
+                    let x1 = cx + 5.0;
+                    let x_short = cx + 1.5;
+                    self.target.DrawLine(
+                        Vector2 { X: x0, Y: cy - 3.6 },
+                        Vector2 { X: x1, Y: cy - 3.6 },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 { X: x0, Y: cy },
+                        Vector2 { X: x1, Y: cy },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 { X: x0, Y: cy + 3.6 },
+                        Vector2 {
+                            X: x_short,
+                            Y: cy + 3.6,
+                        },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                }
+                IconKind::Link => {
+                    // Interlocked diagonal link capsules rotated -45° around (cx, cy)
+                    let left_link = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: -5.6,
+                            top: -2.3,
+                            right: 1.0,
+                            bottom: 2.3,
+                        },
+                        radiusX: 2.3,
+                        radiusY: 2.3,
+                    };
+                    let right_link = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: -1.0,
+                            top: -2.3,
+                            right: 5.6,
+                            bottom: 2.3,
+                        },
+                        radiusX: 2.3,
+                        radiusY: 2.3,
+                    };
+                    let s = std::f32::consts::FRAC_1_SQRT_2;
+                    let transform = Matrix3x2 {
+                        M11: s,
+                        M12: -s,
+                        M21: s,
+                        M22: s,
+                        M31: cx,
+                        M32: cy,
+                    };
+                    self.target.SetTransform(&transform);
+                    self.target
+                        .DrawRoundedRectangle(&left_link, &brush, sw, stroke.as_ref());
+                    self.target
+                        .DrawRoundedRectangle(&right_link, &brush, sw, stroke.as_ref());
+                    self.target.SetTransform(&Matrix3x2::identity());
+                }
+                IconKind::Email => {
+                    // Rounded envelope + V flap
+                    let env = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 5.6,
+                            top: cy - 4.0,
+                            right: cx + 5.6,
+                            bottom: cy + 4.0,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    };
+                    self.target
+                        .DrawRoundedRectangle(&env, &brush, sw, stroke.as_ref());
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx - 4.8,
+                            Y: cy - 3.0,
+                        },
+                        Vector2 { X: cx, Y: cy + 0.6 },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 { X: cx, Y: cy + 0.6 },
+                        Vector2 {
+                            X: cx + 4.8,
+                            Y: cy - 3.0,
+                        },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                }
+                IconKind::Image => {
+                    // Framed landscape photo + sun dot
+                    let frame = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 5.5,
+                            top: cy - 4.8,
+                            right: cx + 5.5,
+                            bottom: cy + 4.8,
+                        },
+                        radiusX: 1.6,
+                        radiusY: 1.6,
+                    };
+                    self.target
+                        .DrawRoundedRectangle(&frame, &brush, sw, stroke.as_ref());
+                    let sun = D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: cx - 2.3,
+                            Y: cy - 1.8,
+                        },
+                        radiusX: 1.15,
+                        radiusY: 1.15,
+                    };
+                    self.target.FillEllipse(&sun, &brush);
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx - 4.2,
+                            Y: cy + 3.4,
+                        },
+                        Vector2 {
+                            X: cx - 0.6,
+                            Y: cy - 0.2,
+                        },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx - 0.6,
+                            Y: cy - 0.2,
+                        },
+                        Vector2 {
+                            X: cx + 1.5,
+                            Y: cy + 1.8,
+                        },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx + 1.5,
+                            Y: cy + 1.8,
+                        },
+                        Vector2 {
+                            X: cx + 4.2,
+                            Y: cy - 0.8,
+                        },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                }
+                IconKind::File => {
+                    // Clean page outline with top-right corner fold
+                    let page = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 4.5,
+                            top: cy - 5.5,
+                            right: cx + 4.5,
+                            bottom: cy + 5.5,
+                        },
+                        radiusX: 1.3,
+                        radiusY: 1.3,
+                    };
+                    self.target
+                        .DrawRoundedRectangle(&page, &brush, sw, stroke.as_ref());
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx - 2.2,
+                            Y: cy - 1.2,
+                        },
+                        Vector2 {
+                            X: cx + 2.2,
+                            Y: cy - 1.2,
+                        },
+                        &brush,
+                        1.2,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx - 2.2,
+                            Y: cy + 2.0,
+                        },
+                        Vector2 {
+                            X: cx + 1.2,
+                            Y: cy + 2.0,
+                        },
+                        &brush,
+                        1.2,
+                        stroke.as_ref(),
+                    );
+                }
+                IconKind::Code => {
+                    // Crisp < > brackets
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx - 2.0,
+                            Y: cy - 3.6,
+                        },
+                        Vector2 { X: cx - 5.2, Y: cy },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 { X: cx - 5.2, Y: cy },
+                        Vector2 {
+                            X: cx - 2.0,
+                            Y: cy + 3.6,
+                        },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx + 2.0,
+                            Y: cy - 3.6,
+                        },
+                        Vector2 { X: cx + 5.2, Y: cy },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                    self.target.DrawLine(
+                        Vector2 { X: cx + 5.2, Y: cy },
+                        Vector2 {
+                            X: cx + 2.0,
+                            Y: cy + 3.6,
+                        },
+                        &brush,
+                        sw,
+                        stroke.as_ref(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn layout(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        width: f32,
+        height: f32,
+    ) -> Option<IDWriteTextLayout> {
+        if text.is_empty() || width <= 0.0 {
+            return None;
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            self.dwrite
+                .CreateTextLayout(&wide, format, width, height)
+                .ok()
+        }
+    }
+}
+
+pub(crate) fn measure_width(layout: &IDWriteTextLayout) -> f32 {
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe {
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.widthIncludingTrailingWhitespace
+        } else {
+            0.0
+        }
+    }
+}
+
+pub(crate) fn measure_height(layout: &IDWriteTextLayout) -> f32 {
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe {
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.height
+        } else {
+            0.0
+        }
+    }
+}
+
+pub(crate) fn dwrite_format_wrapped(
+    dwrite: &IDWriteFactory,
+    family: &str,
+    weight: DWRITE_FONT_WEIGHT,
+    size: f32,
+    alignment: DWRITE_TEXT_ALIGNMENT,
+) -> Result<IDWriteTextFormat, String> {
+    let family_wide: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+    let locale: Vec<u16> = "en-us".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let format = dwrite
+            .CreateTextFormat(
+                PCWSTR(family_wide.as_ptr()),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                PCWSTR(locale.as_ptr()),
+            )
+            .map_err(|error| format!("the text format could not be created: {error}"))?;
+        let _ = format.SetTextAlignment(alignment);
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        Ok(format)
+    }
+}
+
+pub(crate) fn dwrite_format(
+    dwrite: &IDWriteFactory,
+    family: &str,
+    weight: DWRITE_FONT_WEIGHT,
+    size: f32,
+    alignment: DWRITE_TEXT_ALIGNMENT,
+) -> Result<IDWriteTextFormat, String> {
+    let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_locale: Vec<u16> = "en-us".encode_utf16().chain(std::iter::once(0)).collect();
+    let format = unsafe {
+        dwrite
+            .CreateTextFormat(
+                PCWSTR(wide_family.as_ptr()),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                PCWSTR(wide_locale.as_ptr()),
+            )
+            .map_err(|error| format!("the font {family} could not be prepared: {error}"))?
+    };
+    unsafe {
+        format
+            .SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)
+            .map_err(|error| format!("the text could not be set to not wrap: {error}"))?;
+        format
+            .SetTextAlignment(alignment)
+            .map_err(|error| format!("the text could not be aligned: {error}"))?;
+    }
+    Ok(format)
+}
+
+pub(crate) fn to_d2d(color: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: color.red,
+        g: color.green,
+        b: color.blue,
+        a: color.alpha,
+    }
+}
+
+/// Splits standard `+`-joined shortcut chords (`"Ctrl+Alt+T"` -> `["Ctrl", "Alt", "T"]`)
+/// while preserving single modifier-tap or status phrases intact (`"Double-Tap Ctrl"`,
+/// `"Double Alt"`, `"Disabled"`).
+pub(crate) fn shortcut_keycap_tokens(shortcut: &str) -> Vec<String> {
+    let trimmed = shortcut.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains('+') {
+        let tokens: Vec<String> = trimmed
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !tokens.is_empty() {
+            return tokens;
+        }
+    }
+    vec![trimmed.to_string()]
+}
+
+/// Pre-builds YAL's Launch Ring vector mark (centered at `(0, 0)` in DIPs, matching
+/// `assets/yal-mark.svg`) once per `Renderer` so painting allocates zero COM objects.
+pub(crate) fn build_launch_ring_geometry(
+    factory: &ID2D1Factory,
+) -> (Option<ID2D1PathGeometry>, Option<ID2D1PathGeometry>) {
+    build_launch_ring_geometry_scaled(factory, 0.85_f32)
+}
+
+/// Pre-builds YAL's Launch Ring vector mark scaled by `scale` around `(0, 0)` in DIPs.
+pub(crate) fn build_launch_ring_geometry_scaled(
+    factory: &ID2D1Factory,
+    scale: f32,
+) -> (Option<ID2D1PathGeometry>, Option<ID2D1PathGeometry>) {
+    let r = 7.2 * scale;
+    let a_start = 10.0_f32.to_radians();
+    let a_end = (-100.0_f32).to_radians();
+    let start = Vector2 {
+        X: r * a_start.cos(),
+        Y: r * a_start.sin(),
+    };
+    let end = Vector2 {
+        X: r * a_end.cos(),
+        Y: r * a_end.sin(),
+    };
+
+    let ring = unsafe {
+        factory.CreatePathGeometry().ok().and_then(|geo| {
+            let sink = geo.Open().ok()?;
+            sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: end,
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_LARGE,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close().ok()?;
+            Some(geo)
+        })
+    };
+
+    let arrow = unsafe {
+        factory.CreatePathGeometry().ok().and_then(|geo| {
+            let sink = geo.Open().ok()?;
+            // 45° launch shaft from (-1.6, +1.6) to (+6.4, -6.4) scaled by `scale`.
+            sink.BeginFigure(
+                Vector2 {
+                    X: -1.6 * scale,
+                    Y: 1.6 * scale,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            sink.AddLine(Vector2 {
+                X: 6.4 * scale,
+                Y: -6.4 * scale,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+            // Crisp 90° launch arrowhead pointing top-right.
+            sink.BeginFigure(
+                Vector2 {
+                    X: 1.8 * scale,
+                    Y: -6.4 * scale,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            sink.AddLine(Vector2 {
+                X: 6.4 * scale,
+                Y: -6.4 * scale,
+            });
+            sink.AddLine(Vector2 {
+                X: 6.4 * scale,
+                Y: -1.8 * scale,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink.Close().ok()?;
+            Some(geo)
+        })
+    };
+
+    (ring, arrow)
+}
