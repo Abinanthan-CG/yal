@@ -252,6 +252,7 @@ impl IndexStore {
         let mut batched = ChunkedBacking::new(&self.connection);
         let report = walk_once(&mut batched, roots, rules, home);
         batched.finish();
+        let _ = self.connection.execute_batch("PRAGMA shrink_memory;");
         report
     }
 

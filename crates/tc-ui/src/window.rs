@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
     InvalidateRect, MonitorFromPoint, MonitorFromRect, ScreenToClient, SetBkColor, SetTextColor,
-    UpdateWindow, ValidateRect, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTONULL, PAINTSTRUCT,
+    UpdateWindow, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -512,8 +512,9 @@ impl Palette {
             let hidden = !IsWindowVisible(hwnd).as_bool();
             sync_editor_control(self.state, hwnd, metrics, hidden);
             let resized = resize_window_rect(hwnd, metrics, target_h);
-            if !resized || hidden {
-                self.repaint();
+            self.repaint();
+            if resized && !hidden {
+                let _ = UpdateWindow(hwnd);
             }
         }
     }
@@ -807,23 +808,12 @@ unsafe extern "system" fn window_procedure(
             let width = (lparam.0 & 0xffff) as u32;
             let height = ((lparam.0 >> 16) & 0xffff) as u32;
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-            let (
-                edit,
-                editor_edit,
-                metrics,
-                has_badge,
-                inline_pill_w,
-                list_top,
-                list_bottom,
-                target_resized,
-            ) = {
+            let (edit, editor_edit, metrics, has_badge, inline_pill_w, list_top, list_bottom) = {
                 let state = &mut *state_ptr;
-                let resized = if let Some(renderer) = state.renderer.as_mut() {
+                if let Some(renderer) = state.renderer.as_mut() {
                     renderer.set_dpi(dpi);
-                    renderer.resize(width, height)
-                } else {
-                    false
-                };
+                    let _ = renderer.resize(width, height);
+                }
                 let m = state.theme.metrics;
                 let layout = state.model.layout(m);
                 (
@@ -834,7 +824,6 @@ unsafe extern "system" fn window_procedure(
                     inline_arg_pill_width(&state.model),
                     layout.list_top,
                     layout.list_bottom,
-                    resized,
                 )
             };
             place_field_rect(
@@ -855,12 +844,6 @@ unsafe extern "system" fn window_procedure(
                 list_top,
                 list_bottom,
             );
-            // Repaint synchronously inside WM_SIZE when visible so DWM never
-            // composites a cleared/unpainted backbuffer right after resize().
-            if target_resized && width > 0 && height > 0 && IsWindowVisible(hwnd).as_bool() {
-                paint_palette_now(state_ptr);
-                let _ = ValidateRect(Some(hwnd), None);
-            }
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -1274,8 +1257,9 @@ unsafe extern "system" fn window_procedure(
                         state.model.layout(metrics).window_height
                     };
                     let resized = resize_window_rect(hwnd, metrics, target_h);
-                    if !resized {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    if resized && IsWindowVisible(hwnd).as_bool() {
+                        let _ = UpdateWindow(hwnd);
                     }
                     let _ = dispatch(state_ptr, PaletteEvent::ActionMenuDismissed);
                 }
@@ -1596,8 +1580,9 @@ unsafe extern "system" fn window_procedure(
             };
             if let Some((metrics, target_h)) = resize_target {
                 let resized = resize_window_rect(hwnd, metrics, target_h);
-                if !resized {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                if resized && IsWindowVisible(hwnd).as_bool() {
+                    let _ = UpdateWindow(hwnd);
                 }
             }
             LRESULT(0)
@@ -1614,8 +1599,9 @@ unsafe extern "system" fn window_procedure(
             };
             if let Some((metrics, target_h)) = dismissed_menu {
                 let resized = resize_window_rect(hwnd, metrics, target_h);
-                if !resized {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                if resized && IsWindowVisible(hwnd).as_bool() {
+                    let _ = UpdateWindow(hwnd);
                 }
                 let _ = dispatch(state_ptr, PaletteEvent::ActionMenuDismissed);
             } else if (*state_ptr).model.editor.is_some() {
@@ -2192,11 +2178,12 @@ unsafe fn present_palette_window(state_ptr: *mut State, reset_caret: bool) {
         inline_pill_w,
     );
     sync_editor_control(state_ptr, hwnd, metrics, true);
-    // Paint the exact fresh model into the Direct2D backbuffer BEFORE revealing
-    // the window so DWM never flashes a blank or stale frame on open.
-    paint_palette_now(state_ptr);
-    let _ = ValidateRect(Some(hwnd), None);
+    // Reveal the window first so Windows 11 DWM allocates the live redirection
+    // surface, then immediately paint synchronously (`UpdateWindow`) on the
+    // exact same tick so frame 0 has the fresh model with zero blank flash.
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    let _ = UpdateWindow(hwnd);
     let in_editor = (*state_ptr).model.editor.is_some();
     let active_focus_hwnd = if in_editor {
         (*state_ptr).editor_edit
@@ -2205,7 +2192,6 @@ unsafe fn present_palette_window(state_ptr: *mut State, reset_caret: bool) {
     };
     bring_to_foreground_and_focus(hwnd, active_focus_hwnd, reset_caret && !in_editor);
     install_outside_click_hook(hwnd);
-    let _ = UpdateWindow(hwnd);
 }
 
 /// Hide the palette window cleanly without triggering `ShowWindow(SW_HIDE)`'s
@@ -2710,8 +2696,9 @@ unsafe fn dispatch_refresh(state_ptr: *mut State) {
         cancel_detail_drag_if_needed(state_ptr);
         sync_editor_control(state_ptr, hwnd, metrics, false);
         let resized = resize_window_rect(hwnd, metrics, target_h);
-        if !resized || !IsWindowVisible(hwnd).as_bool() {
-            let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        if resized && IsWindowVisible(hwnd).as_bool() {
+            let _ = UpdateWindow(hwnd);
         }
     }
 }
@@ -2766,10 +2753,11 @@ unsafe fn apply_model_update(state_ptr: *mut State, hwnd: HWND, edit: HWND, mut 
     );
     sync_editor_control(state_ptr, hwnd, metrics, false);
     let resized = resize_window_rect(hwnd, metrics, target_h);
-    // When `resize_window_rect` actually changed the visible window height,
-    // `WM_SIZE` already painted the final model synchronously.
-    if !resized || !IsWindowVisible(hwnd).as_bool() {
-        let _ = InvalidateRect(Some(hwnd), None, false);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    // When `SetWindowPos` changed the visible window height, paint synchronously
+    // right after `SetWindowPos` finishes resizing the DWM redirection surface.
+    if resized && IsWindowVisible(hwnd).as_bool() {
+        let _ = UpdateWindow(hwnd);
     }
 }
 
