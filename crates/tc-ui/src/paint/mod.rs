@@ -49,7 +49,7 @@ use crate::theme::{Appearance, Color, Theme};
 /// and falls back gracefully on Windows 10).
 pub(crate) const FONT_FAMILY: &str = "Segoe UI";
 /// Windows color emoji font for the 2D Emoji & Symbol grid.
-pub(crate) const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
+const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
 
 /// Maximum GPU-cached application icon bitmaps to keep RAM strictly bounded.
 const MAX_CACHED_BITMAPS: usize = 128;
@@ -1313,7 +1313,7 @@ pub(crate) fn shortcut_keycap_tokens(shortcut: &str) -> Vec<String> {
 
 /// Pre-builds YAL's Launch Ring vector mark (centered at `(0, 0)` in DIPs, matching
 /// `assets/yal-mark.svg`) once per `Renderer` so painting allocates zero COM objects.
-pub(crate) fn build_launch_ring_geometry(
+fn build_launch_ring_geometry(
     factory: &ID2D1Factory,
 ) -> (Option<ID2D1PathGeometry>, Option<ID2D1PathGeometry>) {
     build_launch_ring_geometry_scaled(factory, 0.85_f32)

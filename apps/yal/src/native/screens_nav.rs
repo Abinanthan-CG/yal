@@ -8,7 +8,7 @@ use tc_platform_win::window_control::WindowInfo;
 use tc_ui::{Color, Icon, PaletteHandle, PaletteReply, Row};
 
 use crate::features::{ClipboardViewFilter, Quicklink};
-use crate::hotkeys::{self};
+use crate::hotkeys;
 use crate::launcher::{parse_numeric_answer, LauncherState, ResultRow};
 use crate::screens::{
     calc_history_model, color_history_model, create_note_model, create_quicklink_model,
@@ -17,12 +17,14 @@ use crate::screens::{
     NoteDraft, QuicklinkDraft, SnippetDraft,
 };
 use crate::shell::{FILE_SEARCH_ENABLED, FILE_SEARCH_SHOW};
-use crate::tools::{self};
-use crate::win_settings::{self};
+use crate::tools;
+use crate::win_settings;
 
 use super::render_model::{build_clipboard_screen_model, model_for_with_icons};
 use super::settings::{collect_settings_rows, settings_model_for};
-use super::state::*;
+use super::state::{
+    Mode, NativeContext, Shown, COMMAND_SHOW_STATUS, KEY_WINDOW_MANAGEMENT_ENABLED,
+};
 
 pub(super) fn enter_launcher(
     launcher: &LauncherState,

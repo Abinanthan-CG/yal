@@ -1,6 +1,6 @@
 //! The native palette: the Direct2D window the user types into.
 //!
-//! Pure Win32 + Direct2D + DirectWrite ? no WebView2, no browser runtime.
+//! Pure Win32 + Direct2D + DirectWrite — no WebView2, no browser runtime.
 //! Routes every native screen cleanly inside one always-ready window:
 //! Launcher (with Calculator `ans`, Quicklinks, Snippets, Windows Settings),
 //! Clipboard History, 2D Color Emoji Grid, Snippets Browser & Wizard, Quick
@@ -70,7 +70,10 @@ use screens_nav::{
     spawn_import_backup_dialog, spawn_import_raycast_dialog, suggestions_with_favorites,
 };
 use settings::{collect_settings_rows, settings_model_for, theme_from_settings};
-use state::*;
+use state::{
+    lock_or_recover, lock_shown, pop_to_root_policy, spawn_icon_worker, CapturedHotkeyEvent,
+    IconCache, Mode, RecordingTarget, Shown, COMMAND_SHOW_STATUS, KEY_POSITION_X, KEY_POSITION_Y,
+};
 
 /// The native palette window.
 pub struct NativePalette {

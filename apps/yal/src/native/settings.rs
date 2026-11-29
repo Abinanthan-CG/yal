@@ -14,7 +14,11 @@ use crate::palette::SettingRow;
 use crate::shell::{FILE_SEARCH_ENABLED, FILE_SEARCH_SHOW};
 use crate::tools::{self, KEY_COLOR_PICKER_FORMAT, KEY_OCR_LANGUAGE, KEY_OCR_MODE};
 
-use super::state::*;
+use super::state::{
+    pop_to_root_policy, NativeContext, HOTKEY_PRESETS, KEY_LAUNCHER_HOTKEY, KEY_POP_TO_ROOT_SECS,
+    KEY_POSITION_X, KEY_POSITION_Y, KEY_RECORD_CMD_HOTKEY_PREFIX, KEY_RECORD_LAUNCHER_HOTKEY,
+    KEY_RESET_WINDOW_POSITION, KEY_WINDOW_MANAGEMENT_ENABLED,
+};
 
 pub(super) fn theme_from_settings(settings: &WindowsSettings) -> Theme {
     let appearance = settings

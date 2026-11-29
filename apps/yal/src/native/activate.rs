@@ -13,7 +13,7 @@ use tc_platform_win::WindowsClipboard;
 use tc_ui::{PaletteHandle, PaletteReply, ToastKind, ToastModel};
 
 use crate::features::{ClipboardViewFilter, FeatureStores, PasteNext};
-use crate::hotkeys::{self};
+use crate::hotkeys;
 use crate::launcher::{
     is_power_tool_command, parse_numeric_answer, LauncherState, CALCULATOR_PREFIX,
     CALCULATOR_SECTION, CMD_COLOR_HISTORY, CMD_COLOR_PICKER, CMD_SCREEN_OCR, CMD_WELCOME_GUIDE,
@@ -28,9 +28,10 @@ use crate::screens::{
     NoteDraftStep, QuicklinkDraftStep, SnippetDraftStep, FALLBACK_CMD_PREFIX, FALLBACK_URL_PREFIX,
 };
 use crate::shell::FILE_SEARCH_ENABLED;
-use crate::tools::{self};
+use crate::tools;
 use crate::win_settings::{self, WIN_SETTING_PREFIX, WIN_SETTING_SECTION};
 
+use super::actions::start_hotkey_capture;
 use super::render_model::{
     apply_recording_overlay, build_clipboard_screen_model, build_root_search_rows,
     is_compact_window_mode, model_for_with_icons, rebuild_current_model,
@@ -45,7 +46,11 @@ use super::screens_nav::{
 use super::settings::{
     advance_native_setting, collect_settings_rows, settings_model_for, theme_from_settings,
 };
-use super::state::*;
+use super::state::{
+    lock_or_recover, lock_shown, Mode, NativeContext, RecordingTarget, Shown, APPLICATIONS,
+    INLINE_SNIPPET_PREFIX, KEY_RECORD_CMD_HOTKEY_PREFIX, KEY_RECORD_LAUNCHER_HOTKEY,
+    KEY_RESET_WINDOW_POSITION, QUICKLINK_SECTION, ROOT_QUICKLINK_PREFIX, SNIPPET_SECTION,
+};
 
 pub(super) fn execute_clipboard_item(
     ctx: &NativeContext,

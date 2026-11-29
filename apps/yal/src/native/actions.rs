@@ -10,7 +10,7 @@ use tc_platform::Clipboard;
 use tc_ui::{ActionKey, ActionMenuModel, PaletteHandle, PaletteReply, ToastKind, ToastModel};
 
 use crate::actions::{self, LauncherActionMeta};
-use crate::hotkeys::{self};
+use crate::hotkeys;
 use crate::launcher::{parse_numeric_answer, LauncherState, CALCULATOR_SECTION, FILE_SECTION};
 use crate::open::Runner;
 use crate::screens::{
@@ -18,7 +18,7 @@ use crate::screens::{
     ocr_preview_model, quicklinks_model, set_alias_model, snippets_model,
 };
 use crate::shell::{spawn_rates_refresh, RATES_FILE};
-use crate::tools::{self};
+use crate::tools;
 
 use super::activate::{
     enter_edit_clipboard, handle_activate, handle_copy_chord, handle_escape_or_back,
@@ -34,7 +34,54 @@ use super::screens_nav::{
     suggestions_with_favorites,
 };
 use super::settings::{collect_settings_rows, settings_model_for};
-use super::state::*;
+use super::state::{
+    lock_or_recover, lock_shown, CapturedHotkeyEvent, Mode, NativeContext, RecordingTarget, Shown,
+    APPLICATIONS, COMMAND_HOTKEY_CAPTURED, INLINE_SNIPPET_PREFIX, KEY_RECORD_CMD_HOTKEY_PREFIX,
+    ROOT_QUICKLINK_PREFIX,
+};
+
+pub(super) fn start_hotkey_capture(
+    ctx: &NativeContext,
+    handle_slot: &Arc<Mutex<Option<PaletteHandle>>>,
+    shown: &mut Shown,
+    target: RecordingTarget,
+) -> PaletteReply {
+    let label = match &target {
+        RecordingTarget::Launcher => "Launcher Hotkey".to_string(),
+        RecordingTarget::Command { title, .. } => title.clone(),
+    };
+    let slot = Arc::clone(&shown.captured_hotkey);
+    let h_slot = Arc::clone(handle_slot);
+    let started = ctx.hotkeys.begin_capture(move |result| {
+        let event = match result {
+            Some(trigger) => CapturedHotkeyEvent::Trigger(trigger),
+            None => CapturedHotkeyEvent::Cancelled,
+        };
+        *lock_or_recover(&slot) = Some(event);
+        if let Some(handle) = *lock_or_recover(&h_slot) {
+            tc_ui::post_command(handle, COMMAND_HOTKEY_CAPTURED);
+        }
+    });
+    if !started {
+        let toast = ToastModel {
+            kind: ToastKind::Error,
+            message: "Global hotkey hook is not active".to_string(),
+        };
+        return match rebuild_current_model(Some(ctx), shown, Some(toast)) {
+            Some(model) => PaletteReply::Update(model),
+            None => PaletteReply::Keep,
+        };
+    }
+    shown.recording_hotkey = Some(target);
+    let toast = ToastModel {
+        kind: ToastKind::Info,
+        message: format!("Press shortcut for {label} (Esc to cancel)"),
+    };
+    match rebuild_current_model(Some(ctx), shown, Some(toast)) {
+        Some(model) => PaletteReply::Update(model),
+        None => PaletteReply::Keep,
+    }
+}
 
 pub(super) fn handle_action(
     action: ActionKey,

@@ -589,7 +589,7 @@ impl Renderer {
 
 /// Connector words, prepositions, and prose fillers rendered in Raycast's dimmed
 /// tertiary color (`rgba(255,255,255,0.40)`) inside the Calculator expression card.
-pub(super) fn is_dimmed_calc_word(word: &str) -> bool {
+fn is_dimmed_calc_word(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
         "till"

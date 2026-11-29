@@ -11,7 +11,7 @@ use tc_snippets::StoredSnippet;
 use tc_ui::{Color, Icon, IconBitmap, Model, Row, ToastModel};
 
 use crate::features::{ClipboardViewFilter, Quicklink};
-use crate::hotkeys::{self};
+use crate::hotkeys;
 use crate::launcher::{
     LauncherState, ResultRow, CALCULATOR_SECTION, COMMAND_SECTION, CUSTOM_COMMAND_SECTION,
     FILE_SECTION, SYSTEM_ACTION_SECTION, WINDOW_COMMAND_SECTION,
@@ -23,11 +23,15 @@ use crate::screens::{
     quicklinks_model, run_shell_model, set_alias_model, shorten_home_path, snippets_model,
     windows_model, FALLBACK_CMD_PREFIX, FALLBACK_URL_PREFIX,
 };
-use crate::tools::{self};
+use crate::tools;
 use crate::win_settings::{self, WIN_SETTING_SECTION};
 
 use super::settings::settings_model_for;
-use super::state::*;
+use super::state::{
+    lookup_clipboard_thumb_in, lookup_or_queue_icon_in, ClipboardThumbMap, IconCache, Mode,
+    NativeContext, Shown, APPLICATIONS, INLINE_SNIPPET_PREFIX, QUICKLINK_SECTION,
+    RECORDING_HOTKEY_BADGE, ROOT_QUICKLINK_PREFIX, SNIPPET_SECTION,
+};
 
 pub(super) fn apply_recording_overlay(model: &mut Model, shown: &Shown) {
     if shown.recording_hotkey.is_some() {

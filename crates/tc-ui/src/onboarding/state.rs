@@ -1,4 +1,4 @@
-//! Pure onboarding state machine, public config/event types, and 1040?640 DIP hit-test geometry.
+//! Pure onboarding state machine, public config/event types, and 1040×640 DIP hit-test geometry.
 
 use windows::Win32::Graphics::Direct2D::{Common::D2D_RECT_F, D2D1_ROUNDED_RECT};
 

@@ -1,5 +1,5 @@
 //! Shared native palette constants, runtime state (`Shown`, `Mode`), bounded `IconCache`,
-//! clipboard thumbnail lookup, and hotkey capture helpers.
+//! and clipboard thumbnail lookup.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ use tc_platform::Settings;
 use tc_platform_win::window_control::WindowInfo;
 use tc_platform_win::{HotkeyTrigger, WindowsSettings};
 use tc_snippets::StoredSnippet;
-use tc_ui::{GridCell, IconBitmap, PaletteHandle, PaletteReply, ToastKind, ToastModel};
+use tc_ui::{GridCell, IconBitmap, PaletteHandle};
 
 use crate::features::{
     CalcHistoryEntry, ClipboardViewFilter, ColorHistoryEntry, FeatureStores, NoteItem, Quicklink,
@@ -27,8 +27,6 @@ use crate::screens::{
 };
 use crate::tools::{OcrPreviewState, ToolsBridge};
 
-use super::render_model::rebuild_current_model;
-
 /// Cross-thread command code asking the native palette to open Settings.
 pub const COMMAND_OPEN_SETTINGS: u32 = 1;
 /// Cross-thread command code asking the palette to re-show with a pending status banner.
@@ -39,7 +37,7 @@ pub const COMMAND_HOTKEY_CAPTURED: u32 = 3;
 pub const COMMAND_DISPATCH_HOTKEY: u32 = 4;
 
 /// Setting key storing the launcher's legacy global hotkey in `settings.json`.
-pub const KEY_LAUNCHER_HOTKEY: &str = hotkeys::KEY_LEGACY_LAUNCHER_HOTKEY;
+pub(super) const KEY_LAUNCHER_HOTKEY: &str = hotkeys::KEY_LEGACY_LAUNCHER_HOTKEY;
 /// Virtual action key in Settings for launching live hotkey recording.
 pub(super) const KEY_RECORD_LAUNCHER_HOTKEY: &str = "hotkey.launcher.record";
 /// Prefix for virtual action keys in Settings that record a built-in command hotkey.
@@ -51,9 +49,9 @@ pub(super) const KEY_POSITION_Y: &str = "palette.positionY";
 /// Virtual action key in Settings to reset custom dragged position back to center.
 pub(super) const KEY_RESET_WINDOW_POSITION: &str = "palette.resetPosition";
 /// Setting key toggling Window Management commands in the launcher (default: ON).
-pub const KEY_WINDOW_MANAGEMENT_ENABLED: &str = "windowManagement.enabled";
+pub(super) const KEY_WINDOW_MANAGEMENT_ENABLED: &str = "windowManagement.enabled";
 /// Setting key storing the Pop-to-Root timer policy (`0`, `30`, `60`, `300`, `never`).
-pub const KEY_POP_TO_ROOT_SECS: &str = "palette.popToRootSecs";
+pub(super) const KEY_POP_TO_ROOT_SECS: &str = "palette.popToRootSecs";
 
 /// Header badge displayed while recording a global hotkey.
 pub(super) const RECORDING_HOTKEY_BADGE: &str = "● Recording…";
@@ -430,49 +428,6 @@ pub(super) fn lookup_clipboard_thumb_in(
 
 pub(super) fn lock_or_recover<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-pub(super) fn start_hotkey_capture(
-    ctx: &NativeContext,
-    handle_slot: &Arc<Mutex<Option<PaletteHandle>>>,
-    shown: &mut Shown,
-    target: RecordingTarget,
-) -> PaletteReply {
-    let label = match &target {
-        RecordingTarget::Launcher => "Launcher Hotkey".to_string(),
-        RecordingTarget::Command { title, .. } => title.clone(),
-    };
-    let slot = Arc::clone(&shown.captured_hotkey);
-    let h_slot = Arc::clone(handle_slot);
-    let started = ctx.hotkeys.begin_capture(move |result| {
-        let event = match result {
-            Some(trigger) => CapturedHotkeyEvent::Trigger(trigger),
-            None => CapturedHotkeyEvent::Cancelled,
-        };
-        *lock_or_recover(&slot) = Some(event);
-        if let Some(handle) = *lock_or_recover(&h_slot) {
-            tc_ui::post_command(handle, COMMAND_HOTKEY_CAPTURED);
-        }
-    });
-    if !started {
-        let toast = ToastModel {
-            kind: ToastKind::Error,
-            message: "Global hotkey hook is not active".to_string(),
-        };
-        return match rebuild_current_model(Some(ctx), shown, Some(toast)) {
-            Some(model) => PaletteReply::Update(model),
-            None => PaletteReply::Keep,
-        };
-    }
-    shown.recording_hotkey = Some(target);
-    let toast = ToastModel {
-        kind: ToastKind::Info,
-        message: format!("Press shortcut for {label} (Esc to cancel)"),
-    };
-    match rebuild_current_model(Some(ctx), shown, Some(toast)) {
-        Some(model) => PaletteReply::Update(model),
-        None => PaletteReply::Keep,
-    }
 }
 
 pub(super) fn lock_shown(lock: &Arc<Mutex<Shown>>) -> std::sync::MutexGuard<'_, Shown> {
