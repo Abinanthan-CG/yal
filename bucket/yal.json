@@ -1,16 +1,16 @@
 {
-    "version": "1.1.1",
+    "version": "1.2.0",
     "description": "YAL — a fast, pure-Rust Win32 + Direct2D keyboard launcher for Windows 10 and 11",
     "homepage": "https://github.com/Abinanthan-CG/yal",
     "license": "AGPL-3.0-only",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Abinanthan-CG/yal/releases/download/v1.1.1/yal-setup-1.1.1-x64.exe#/dl.7z",
-            "hash": "99ed3f349a067e329e7cba6fd3517c5e9bbeb97519e6b5a30b93c3c109ffb0d1"
+            "url": "https://github.com/Abinanthan-CG/yal/releases/download/v1.2.0/yal-setup-1.2.0-x64.exe#/dl.7z",
+            "hash": "9b9f60f7f6d07a1435a02872cfea81091facc81b6d8f57ebce3dac5ee1015a1d"
         },
         "arm64": {
-            "url": "https://github.com/Abinanthan-CG/yal/releases/download/v1.1.1/yal-setup-1.1.1-arm64.exe#/dl.7z",
-            "hash": "679254f5894cf47dcfe0033388d1a0481e0ae27b0cbfeb804712405ab5fae70b"
+            "url": "https://github.com/Abinanthan-CG/yal/releases/download/v1.2.0/yal-setup-1.2.0-arm64.exe#/dl.7z",
+            "hash": "c014546e658419ac721f3f7f1050f504b37cb8b112b2716b2ef2497d31d4245c"
         }
     },
     "pre_install": "Get-ChildItem \"$dir\" -Filter '$*' | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue",
