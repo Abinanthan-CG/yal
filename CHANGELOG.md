@@ -9,6 +9,25 @@ and YAL uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.2.0] - 2026-11-30
+
+Major runtime efficiency, reliability, and architecture release for **YAL** — cutting idle tray RAM by **~84%** (~68 MiB → ~11 MiB private), halving idle threads & kernel handles, eliminating Direct2D brush & keystroke allocation overhead, removing legacy `chrono` dependencies, and modularizing the core UI and launcher codebase.
+
+### Performance & Memory
+- **Lazy Direct2D & Emoji Catalog Initialization:** Deferred Direct2D `Renderer` creation until first palette reveal (avoiding GPU/DXGI driver DLL initialization while idle in the tray) and switched `EmojiIndex` to lazy `OnceLock` loading on first Emoji Picker open.
+- **Single-Thread IPC & File Watcher Multiplexing:** Consolidated `Local\YAL-quit`, `Local\YAL-show`, and `Local\YAL-onboarding` event listeners into a single `WaitForMultipleObjects` `InstanceSignals` thread, and rewrote `FileWatcher` to multiplex up to 63 overlapped `ReadDirectoryChangesW` roots with inline 500ms debouncing onto one OS thread (cutting idle threads from 35 → 15 and kernel handles from 900 → 505).
+- **O(1) Direct2D Brush Reuse & Zero-Copy Rebuilds:** Replaced linear brush lookup caches in both the palette renderer and onboarding wizard with reusable `SetColor` solid brushes (`solid_brush` + `effect_brush`), unified bounded `IconCache` (256 entries), trimmed SQLite heap memory after incremental file walks (`PRAGMA shrink_memory;`), and removed redundant per-keystroke clones in `rebuild_current_model`.
+
+### Fixed & Hardened
+- **Synchronous Post-Resize DWM Repaint:** Fixed Compact → Expanded palette height transitions on Windows 11 DWM by invalidating and calling `UpdateWindow` immediately after `SetWindowPos` completes rather than validating prematurely inside `WM_SIZE`.
+- **Deterministic Silent Upgrades (`--quit-running`):** `yal.exe --quit-running` now waits up to 3 seconds for the single-instance lock to clear before returning so NSIS silent upgrades never race a shutting-down instance.
+- **Win32/GDI RAII Guards & Zero Ignored Advisories:** Added RAII drop guards for Win32 kernel handles (`OwnedHandle`, `SharedHandle`) and GDI resources (`OwnedDc`, `OwnedBitmap`, `SelectedGdiObject`, `OwnedFont`, `OwnedBrush`), migrated all remaining date/time code from `chrono` to `jiff`, removed `chrono` from the dependency graph (`cargo deny check` now passes with zero ignored advisories), and enabled workspace-wide Clippy performance lints (`perf`, `redundant_clone`, `needless_pass_by_value`, `inefficient_to_string`, `trivially_copy_pass_by_ref`).
+
+### Architecture
+- **Modularized Core Subsystems:** Split the three largest source files into focused, zero-cycle submodules with strict visibility and explicit imports: `crates/tc-ui/src/paint/` (6 modules), `crates/tc-ui/src/onboarding/` (6 modules), and `apps/yal/src/native/` (8 modules).
+
+---
+
 ## [1.1.1] - 2026-11-29
 
 Bug-fix & rendering polish release for **YAL** eliminating UI/toast flicker and fixing Emoji Picker arrow navigation while searching.
