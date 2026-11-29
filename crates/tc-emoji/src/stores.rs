@@ -76,8 +76,8 @@ impl PinnedEmojiStore {
 
     /// Restores authored pins from a backup, keeping the order and dropping the
     /// invalid duplicates.
-    pub fn replace(&mut self, imported: Vec<String>) {
-        self.glyphs = normalized(&imported);
+    pub fn replace(&mut self, imported: &[String]) {
+        self.glyphs = normalized(imported);
         self.did_change();
     }
 
@@ -213,9 +213,9 @@ impl FrequentEmojiStore {
     }
 
     /// Restores a history from a backup.
-    pub fn replace(&mut self, imported: Vec<FrequentEmoji>) {
+    pub fn replace(&mut self, imported: &[FrequentEmoji]) {
         self.revision = self.revision.wrapping_add(1);
-        self.records = history(&imported);
+        self.records = history(imported);
         self.persist();
     }
 

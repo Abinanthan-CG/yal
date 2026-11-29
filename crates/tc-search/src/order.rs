@@ -565,7 +565,7 @@ fn first<const N: usize>(orders: [i32; N]) -> Option<i32> {
 }
 
 /// The higher value first.
-fn descending<Value: PartialOrd>(left: Value, right: Value) -> i32 {
+fn descending<Value: PartialOrd + Copy>(left: Value, right: Value) -> i32 {
     if left == right {
         0
     } else if left > right {

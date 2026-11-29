@@ -15,3 +15,6 @@ path = "src/main.rs"
 
 [dependencies]
 tc-ui = { path = "../../crates/tc-ui" }
+
+[lints]
+workspace = true

@@ -92,7 +92,7 @@ impl CustomCommandStore {
     }
 
     /// Adds a command, after checking it against the ones already there.
-    pub fn add(&mut self, draft: CustomCommand) -> Result<CustomCommand, ValidationError> {
+    pub fn add(&mut self, draft: &CustomCommand) -> Result<CustomCommand, ValidationError> {
         let value = draft.validated(&self.commands)?;
         self.commands.push(value.clone());
         self.persist();
@@ -129,7 +129,7 @@ impl CustomCommandStore {
     }
 
     /// Replaces a command, keeping its identity.
-    pub fn update(&mut self, draft: CustomCommand) -> Result<(), ValidationError> {
+    pub fn update(&mut self, draft: &CustomCommand) -> Result<(), ValidationError> {
         let Some(index) = self
             .commands
             .iter()
@@ -190,8 +190,8 @@ impl CustomCommandStore {
     ///
     /// "Replaces the whole set on backup import, dropping invalid and duplicate
     /// records."
-    pub fn replace_with(&mut self, commands: Vec<CustomCommand>) -> usize {
-        self.commands = Self::sanitized(&commands);
+    pub fn replace_with(&mut self, commands: &[CustomCommand]) -> usize {
+        self.commands = Self::sanitized(commands);
         self.persist();
         self.commands.len()
     }

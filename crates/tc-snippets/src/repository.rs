@@ -218,7 +218,7 @@ impl SnippetRepository {
         let actual = self.revision_at(&file)?;
         if &actual != expected_revision {
             return Err(RepositoryError::Conflict {
-                file: file.clone(),
+                file,
                 expected: expected_revision.clone(),
                 actual: Some(actual),
             });
@@ -243,7 +243,7 @@ impl SnippetRepository {
         let actual = self.revision_at(&file)?;
         if &actual != expected_revision {
             return Err(RepositoryError::Conflict {
-                file: file.clone(),
+                file,
                 expected: expected_revision.clone(),
                 actual: Some(actual),
             });

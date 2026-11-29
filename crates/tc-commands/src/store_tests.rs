@@ -7,10 +7,10 @@ use crate::store::CustomCommandStore;
 fn a_command_is_found_by_its_name() {
     let mut store = CustomCommandStore::in_memory();
     store
-        .add(CustomCommand::new("Sleep", "Start-Sleep 5"))
+        .add(&CustomCommand::new("Sleep", "Start-Sleep 5"))
         .expect("the command is added");
     store
-        .add(CustomCommand::new("Disk usage", "Get-PSDrive"))
+        .add(&CustomCommand::new("Disk usage", "Get-PSDrive"))
         .expect("the command is added");
 
     let found = store.matching("sleep");
@@ -24,7 +24,7 @@ fn a_command_is_found_by_its_name() {
 fn only_the_name_is_searchable_not_the_command() {
     let mut store = CustomCommandStore::in_memory();
     store
-        .add(CustomCommand::new("Sleep", "Start-Sleep 5"))
+        .add(&CustomCommand::new("Sleep", "Start-Sleep 5"))
         .expect("the command is added");
     assert!(
         store.matching("Start-Sleep").is_empty(),
@@ -36,7 +36,7 @@ fn only_the_name_is_searchable_not_the_command() {
 fn a_command_that_is_not_enabled_is_never_offered() {
     let mut store = CustomCommandStore::in_memory();
     let command = store
-        .add(CustomCommand::new("Sleep", "Start-Sleep 5"))
+        .add(&CustomCommand::new("Sleep", "Start-Sleep 5"))
         .expect("the command is added");
     assert_eq!(store.matching("sleep").len(), 1);
     store.set_enabled(command.id, false);
@@ -48,7 +48,7 @@ fn a_command_that_is_not_enabled_is_never_offered() {
 fn a_command_can_be_taken_out_of_the_main_search_but_keep_its_shortcut() {
     let mut store = CustomCommandStore::in_memory();
     let command = store
-        .add(CustomCommand::new("Sleep", "Start-Sleep 5"))
+        .add(&CustomCommand::new("Sleep", "Start-Sleep 5"))
         .expect("the command is added");
     store.set_shows_in_root_search(command.id, false);
     assert!(!store.command(command.id).unwrap().shows_in_root_search);
@@ -64,11 +64,11 @@ fn a_command_can_be_taken_out_of_the_main_search_but_keep_its_shortcut() {
 fn a_command_is_kept_when_it_is_edited() {
     let mut store = CustomCommandStore::in_memory();
     let mut command = store
-        .add(CustomCommand::new("Sleep", "Start-Sleep 5"))
+        .add(&CustomCommand::new("Sleep", "Start-Sleep 5"))
         .expect("the command is added");
     command.name = "Sleep for a while".to_string();
     command.command = "Start-Sleep 60".to_string();
-    store.update(command.clone()).expect("the edit is accepted");
+    store.update(&command).expect("the edit is accepted");
     assert_eq!(store.command(command.id).unwrap().name, "Sleep for a while");
     assert_eq!(store.commands().len(), 1);
 }
@@ -77,7 +77,7 @@ fn a_command_is_kept_when_it_is_edited() {
 fn a_deleted_command_is_gone() {
     let mut store = CustomCommandStore::in_memory();
     let command = store
-        .add(CustomCommand::new("Sleep", "Start-Sleep 5"))
+        .add(&CustomCommand::new("Sleep", "Start-Sleep 5"))
         .expect("the command is added");
     let removed = store.remove(command.id).expect("the command is removed");
     assert_eq!(removed.id, command.id);
@@ -92,7 +92,7 @@ fn the_commands_survive_a_restart() {
     {
         let mut store = CustomCommandStore::open(&path).expect("the store opens");
         store
-            .add(CustomCommand::new("Sleep", "Start-Sleep 5"))
+            .add(&CustomCommand::new("Sleep", "Start-Sleep 5"))
             .expect("the command is added");
     }
     let store = CustomCommandStore::open(&path).expect("the store opens");
@@ -131,13 +131,13 @@ fn importing_the_same_folder_again_only_adds_new_scripts() {
 fn a_backup_replaces_the_whole_set_and_drops_what_does_not_fit() {
     let mut store = CustomCommandStore::in_memory();
     store
-        .add(CustomCommand::new("Old", "echo old"))
+        .add(&CustomCommand::new("Old", "echo old"))
         .expect("the command is added");
 
     let mut broken = CustomCommand::new("  ", "echo broken");
     broken.id = store.commands()[0].id;
     let good = CustomCommand::new("New", "echo new");
-    assert_eq!(store.replace_with(vec![broken, good]), 1);
+    assert_eq!(store.replace_with(&[broken, good]), 1);
     assert_eq!(store.commands().len(), 1);
     assert_eq!(store.commands()[0].name, "New");
 }

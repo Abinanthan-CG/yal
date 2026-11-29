@@ -872,7 +872,7 @@ mod tests {
         let settings = PaletteSettings::default();
         let next = settings.next_value(KEY_ANIMATIONS).expect("a next value");
         assert_eq!(next, "false");
-        let mut changed = settings.clone();
+        let mut changed = settings;
         assert!(changed.set_animations(&next));
         assert!(!changed.animations);
         let back = changed.next_value(KEY_ANIMATIONS).expect("a next value");

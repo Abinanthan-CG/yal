@@ -605,7 +605,7 @@ fn execute_clipboard_item(
             };
             ctx.hotkeys.suppress_clipboard_for_ms(700);
             if should_paste {
-                let _ = tc_platform_win::paste_image_async(w, h, rgba);
+                let _ = tc_platform_win::paste_image_async(w, h, &rgba);
                 close_with_hud("Pasted Image".to_string())
             } else {
                 let _ = WindowsClipboard::new().write_dib_rgba(w, h, &rgba);
@@ -620,7 +620,7 @@ fn execute_clipboard_item(
             let count = paths.len();
             ctx.hotkeys.suppress_clipboard_for_ms(700);
             if should_paste {
-                let _ = tc_platform_win::paste_files_async(paths);
+                let _ = tc_platform_win::paste_files_async(&paths);
                 if count == 1 {
                     close_with_hud("Pasted File".to_string())
                 } else {
@@ -636,7 +636,7 @@ fn execute_clipboard_item(
             }
         }
         ItemKind::Text => {
-            let Some(text) = item.text.clone() else {
+            let Some(text) = item.text.as_deref() else {
                 return PaletteReply::Keep;
             };
             ctx.hotkeys.suppress_clipboard_for_ms(700);
@@ -644,7 +644,7 @@ fn execute_clipboard_item(
                 let _ = tc_platform_win::copy_and_paste_async(text);
                 close_with_hud("Pasted".to_string())
             } else {
-                let _ = tc_platform_win::clipboard().write_text(&text);
+                let _ = tc_platform_win::clipboard().write_text(text);
                 close_with_hud("Copied to Clipboard".to_string())
             }
         }
@@ -669,18 +669,18 @@ fn paste_next_from_queue(
         ItemKind::Image => {
             if let Some((w, h, rgba)) = ctx.features.load_clipboard_image_rgba(&item) {
                 ctx.hotkeys.suppress_clipboard_for_ms(700);
-                let _ = tc_platform_win::paste_image_async(w, h, rgba);
+                let _ = tc_platform_win::paste_image_async(w, h, &rgba);
             }
         }
         ItemKind::File => {
             let paths = parse_clipboard_file_paths(&item);
             if !paths.is_empty() {
                 ctx.hotkeys.suppress_clipboard_for_ms(700);
-                let _ = tc_platform_win::paste_files_async(paths);
+                let _ = tc_platform_win::paste_files_async(&paths);
             }
         }
         ItemKind::Text => {
-            if let Some(text) = item.text.clone() {
+            if let Some(text) = item.text.as_deref() {
                 ctx.hotkeys.suppress_clipboard_for_ms(700);
                 let _ = tc_platform_win::copy_and_paste_async(text);
             }
@@ -873,9 +873,16 @@ fn build(
     let onboarding_hotkey_label: Rc<RefCell<String>> =
         Rc::new(RefCell::new(HotkeyTrigger::default_launcher().format()));
 
+    let rows = suggestions_with_favorites(&launcher, context.as_deref());
+    let initial_model = {
+        let mut guard = lock_shown(&shown);
+        guard.rows = rows.clone();
+        model_for_with_icons("", &rows, true, 0, context.as_deref(), &mut guard)
+    };
+
     let handler_shown = Arc::clone(&shown);
-    let handler_launcher = Arc::clone(&launcher);
-    let handler_runner = Arc::clone(&runner);
+    let handler_launcher = launcher;
+    let handler_runner = runner;
     let handler_context = context.clone();
     let handler_handle = Arc::clone(&handle_slot);
     let handler_onboarding = Rc::clone(&onboarding_window);
@@ -1419,7 +1426,7 @@ fn build(
                     match captured {
                         Some(trigger) => {
                             let (result, warning) =
-                                onboarding::validate_onboarding_hotkey(&trigger, &*ctx.settings);
+                                onboarding::validate_onboarding_hotkey(trigger, &*ctx.settings);
                             if let Some(win) = handler_onboarding.borrow().as_ref() {
                                 win.deliver_captured_hotkey(result, warning);
                             }
@@ -1728,7 +1735,7 @@ fn build(
                     PaletteReply::Keep
                 }
                 PaletteEvent::EditorSubmit { text, as_new } => {
-                    handle_editor_submit(text, as_new, &handler_shown, handler_context.as_deref())
+                    handle_editor_submit(&text, as_new, &handler_shown, handler_context.as_deref())
                 }
                 PaletteEvent::Action(action, selected) => handle_action(
                     action,
@@ -1833,13 +1840,6 @@ fn build(
             }
         }
         reply
-    };
-
-    let rows = suggestions_with_favorites(&launcher, context.as_deref());
-    let initial_model = {
-        let mut guard = lock_shown(&shown);
-        guard.rows = rows.clone();
-        model_for_with_icons("", &rows, true, 0, context.as_deref(), &mut guard)
     };
 
     let palette = Palette::with_handler(theme, initial_model, Box::new(handler))?;
@@ -2061,14 +2061,14 @@ fn handle_activate(
                         .and_then(|g| g.record(snippet_id).cloned());
                     if let Some(record) = record {
                         let expanded = ctx.features.expand_snippet(&record);
-                        let name = record.snippet.name.clone();
+                        let name = record.snippet.name;
                         shown.last_dismissed_at = Some(Instant::now());
                         drop(shown);
                         if secondary {
                             let _ = tc_platform_win::clipboard().write_text(&expanded);
                             return close_with_hud(format!("Copied {name}"));
                         }
-                        let _ = tc_platform_win::copy_and_paste_async(expanded);
+                        let _ = tc_platform_win::copy_and_paste_async(&expanded);
                         return close_with_hud(format!("Pasted {name}"));
                     }
                 }
@@ -2324,7 +2324,7 @@ fn handle_activate(
             // 3. Calculator answer -> remember in persistent Calculator History AND update `ans`!
             if row.id.starts_with(CALCULATOR_PREFIX) {
                 if secondary {
-                    let expr = row.detail.clone();
+                    let expr = row.detail;
                     shown.last_dismissed_at = Some(Instant::now());
                     drop(shown);
                     let _ = tc_platform_win::clipboard().write_text(&expr);
@@ -2339,7 +2339,7 @@ fn handle_activate(
                     launcher.set_last_calc_answer(Some(val));
                 }
                 let answer = row.target.clone();
-                let display = row.name.clone();
+                let display = row.name;
                 shown.last_dismissed_at = Some(Instant::now());
                 drop(shown);
                 let _ = tc_platform_win::clipboard().write_text(&answer);
@@ -2359,7 +2359,7 @@ fn handle_activate(
 
             let is_window_cmd = LauncherState::window_command_of(&row.id).is_some();
             let id = row.id.clone();
-            let name = row.name.clone();
+            let name = row.name;
             let query = shown.query.clone();
             shown.last_dismissed_at = Some(Instant::now());
             drop(shown);
@@ -2389,14 +2389,14 @@ fn handle_activate(
                 return PaletteReply::Keep;
             };
             ctx.features.record_emoji_use(&cell.glyph);
-            let glyph = cell.glyph.clone();
+            let glyph = cell.glyph;
             shown.last_dismissed_at = Some(Instant::now());
             drop(shown);
             if secondary {
                 let _ = tc_platform_win::clipboard().write_text(&glyph);
                 close_with_hud(format!("Copied {glyph}"))
             } else {
-                let _ = tc_platform_win::copy_and_paste_async(glyph.clone());
+                let _ = tc_platform_win::copy_and_paste_async(&glyph);
                 close_with_hud(format!("Pasted {glyph}"))
             }
         }
@@ -2411,14 +2411,14 @@ fn handle_activate(
                 return PaletteReply::Keep;
             };
             let expanded = ctx.features.expand_snippet(&record);
-            let name = record.snippet.name.clone();
+            let name = record.snippet.name;
             shown.last_dismissed_at = Some(Instant::now());
             drop(shown);
             if secondary {
                 let _ = tc_platform_win::clipboard().write_text(&expanded);
                 close_with_hud(format!("Copied {name}"))
             } else {
-                let _ = tc_platform_win::copy_and_paste_async(expanded);
+                let _ = tc_platform_win::copy_and_paste_async(&expanded);
                 close_with_hud(format!("Pasted {name}"))
             }
         }
@@ -2461,7 +2461,7 @@ fn handle_activate(
                     } else {
                         Some(next_draft.keyword.clone())
                     };
-                    let _ = ctx.features.create_snippet(next_draft.name, kw, body);
+                    let _ = ctx.features.create_snippet(&next_draft.name, kw, body);
                     ctx.hotkeys
                         .sync_snippet_keywords(&ctx.settings, Arc::clone(&ctx.features));
                     enter_snippets(ctx, &mut shown)
@@ -2595,8 +2595,7 @@ fn handle_activate(
                     if trimmed.is_empty() {
                         return PaletteReply::Keep;
                     }
-                    ctx.features
-                        .add_quicklink(next_draft.name, trimmed.to_string());
+                    ctx.features.add_quicklink(&next_draft.name, trimmed);
                     enter_quicklinks(ctx, &mut shown)
                 }
             }
@@ -2639,7 +2638,7 @@ fn handle_activate(
             let Some(row) = shown.file_rows.get(index).cloned() else {
                 return PaletteReply::Keep;
             };
-            let path = row.target.clone();
+            let path = row.target;
             shown.last_dismissed_at = Some(Instant::now());
             drop(shown);
             if secondary {
@@ -2674,7 +2673,7 @@ fn handle_activate(
                     shown.last_dismissed_at = Some(Instant::now());
                     drop(shown);
                     if secondary {
-                        let _ = tc_platform_win::copy_and_paste_async(live.target);
+                        let _ = tc_platform_win::copy_and_paste_async(&live.target);
                         return close_with_hud(format!("Pasted {}", live.name));
                     }
                     let _ = tc_platform_win::clipboard().write_text(&live.target);
@@ -2695,7 +2694,7 @@ fn handle_activate(
             shown.last_dismissed_at = Some(Instant::now());
             drop(shown);
             if secondary {
-                let _ = tc_platform_win::copy_and_paste_async(entry.copy_text);
+                let _ = tc_platform_win::copy_and_paste_async(&entry.copy_text);
                 close_with_hud(format!("Pasted {}", entry.display))
             } else {
                 let _ = tc_platform_win::clipboard().write_text(&entry.copy_text);
@@ -3145,7 +3144,7 @@ fn enter_edit_clipboard(
 }
 
 fn handle_editor_submit(
-    text: String,
+    text: &str,
     as_new: bool,
     shown_lock: &Arc<Mutex<Shown>>,
     ctx: Option<&NativeContext>,
@@ -3178,7 +3177,7 @@ fn handle_editor_submit(
         return PaletteReply::Keep;
     };
     if !as_new {
-        match ctx.features.update_clipboard_text(&item, &text) {
+        match ctx.features.update_clipboard_text(&item, text) {
             Ok(Some(updated)) => {
                 let items = ctx.features.search_clipboard_view(&previous_query, filter);
                 let idx = items
@@ -3224,10 +3223,10 @@ fn handle_editor_submit(
             }
         }
     } else {
-        match ctx.features.add_clipboard_text(&text) {
+        match ctx.features.add_clipboard_text(text) {
             Ok(Some(created)) => {
                 ctx.hotkeys.suppress_clipboard_for_ms(600);
-                let copied = tc_platform_win::clipboard().write_text(&text).is_ok();
+                let copied = tc_platform_win::clipboard().write_text(text).is_ok();
                 let mut active_filter = filter;
                 let mut items = ctx.features.search_clipboard_view("", active_filter);
                 if !items.iter().any(|c| c.id == created.id) {
@@ -5021,15 +5020,16 @@ fn enter_quicklink_arg(
     previous_query: String,
     shown: &mut Shown,
 ) -> PaletteReply {
+    let model = quicklink_arg_model(&link, "");
     shown.mode = Mode::QuicklinkArg {
-        link: link.clone(),
+        link,
         from_launcher,
         previous_query,
     };
     shown.query.clear();
     shown.selected = 0;
     shown.action_menu_open = false;
-    PaletteReply::UpdateWithEdit(String::new(), quicklink_arg_model(&link, ""))
+    PaletteReply::UpdateWithEdit(String::new(), model)
 }
 
 fn suggestions_with_favorites(
@@ -5468,7 +5468,7 @@ fn inline_snippet_row(record: &StoredSnippet) -> ResultRow {
         name,
         detail: preview,
         kind: SNIPPET_SECTION.to_string(),
-        target: record.id().to_string(),
+        target: record.id(),
         ..ResultRow::default()
     }
 }

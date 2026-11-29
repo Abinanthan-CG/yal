@@ -396,7 +396,7 @@ mod tests {
             "temp file should not remain after batch"
         );
 
-        let reloaded = WindowsSettings::load(file.clone());
+        let reloaded = WindowsSettings::load(file);
         assert_eq!(reloaded.get("theme").as_deref(), Some("dark"));
         assert_eq!(reloaded.get("hotkey").as_deref(), Some("Alt+Space"));
         assert_eq!(reloaded.get("density").as_deref(), Some("compact"));
@@ -428,7 +428,7 @@ mod tests {
         assert!(stale.all().is_empty());
         let live = WindowsSettings {
             values: Mutex::new(BTreeMap::new()),
-            file: file.clone(),
+            file,
         };
         live.reload();
         assert_eq!(live.get("alpha").as_deref(), Some("1"));

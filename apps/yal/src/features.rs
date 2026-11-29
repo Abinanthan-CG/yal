@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chrono::Local;
+use jiff::Zoned;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use tc_clipboard::{
@@ -704,9 +704,9 @@ impl QuicklinksStore {
             .collect()
     }
 
-    pub fn add(&mut self, name: String, url_template: String) {
+    pub fn add(&mut self, name: &str, url_template: &str) {
         let clean_name = name.trim().to_string();
-        let clean_url = normalize_quicklink_url(&url_template);
+        let clean_url = normalize_quicklink_url(url_template);
         if clean_name.is_empty() || clean_url.is_empty() {
             return;
         }
@@ -1302,10 +1302,14 @@ impl FeatureStores {
             }
         }
 
-        let local_now = Local::now();
-        let offset = *local_now.offset();
-        let fixed_now = local_now.fixed_offset();
-        let ctx = ExpansionContext::new(clip_history, "", fixed_now, "en_US", offset);
+        let local_now = Zoned::now();
+        let ctx = ExpansionContext::new(
+            clip_history,
+            "",
+            local_now.timestamp(),
+            "en_US",
+            local_now.offset(),
+        );
         let result = SnippetTemplateEngine::expand(record, &all_snippets, &ctx, &BTreeMap::new());
         result.text
     }
@@ -1313,7 +1317,7 @@ impl FeatureStores {
     /// Create and persist a new snippet Markdown file.
     pub fn create_snippet(
         &self,
-        name: String,
+        name: &str,
         keyword: Option<String>,
         text: String,
     ) -> Result<StoredSnippet, String> {
@@ -1443,7 +1447,7 @@ impl FeatureStores {
     }
 
     /// Add a custom quicklink.
-    pub fn add_quicklink(&self, name: String, url_template: String) {
+    pub fn add_quicklink(&self, name: &str, url_template: &str) {
         if let Ok(mut guard) = self.quicklinks.lock() {
             guard.add(name, url_template);
         }
@@ -1489,7 +1493,13 @@ impl FeatureStores {
                 let _ = std::fs::copy(&self.settings_file, &mirror);
             }
         }
-        let date = Local::now().format("%Y-%m-%d");
+        let today = Zoned::now().date();
+        let date = format!(
+            "{:04}-{:02}-{:02}",
+            today.year(),
+            today.month(),
+            today.day()
+        );
         let target_dir = {
             let desktop = self.home_dir.join("Desktop");
             if desktop.is_dir() {
@@ -1864,7 +1874,7 @@ mod tests {
         assert_eq!(queue.len(), 0);
 
         // When explicit queue is empty, walks history newest-first via PasteSequence.
-        let history = vec![third.clone(), second.clone(), first.clone()];
+        let history = vec![third, second, first];
         match queue.pop_next(&history, 10_000) {
             PasteNext::Item { item, remaining } => {
                 assert_eq!(item.plain_text(), Some("third"));
@@ -1935,7 +1945,7 @@ mod tests {
         stores.record_clipboard_text("clip-payload", None);
         stores
             .create_snippet(
-                "Meta".to_string(),
+                "Meta",
                 Some("meta".to_string()),
                 "d={date}|t={time}|dt={datetime}|u={uuid}|c={clipboard}".to_string(),
             )
@@ -2082,7 +2092,7 @@ mod tests {
 
         // Reload picks up persisted state from disk.
         let mut reloaded = ColorHistoryStore::open(dir.join("other.json"));
-        reloaded.path = path.clone();
+        reloaded.path = path;
         reloaded.reload();
         assert_eq!(reloaded.search("").len(), MAX_COLOR_HISTORY);
         assert_eq!(reloaded.search("")[0].hex, "#FF5733");

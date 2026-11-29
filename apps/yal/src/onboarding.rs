@@ -303,16 +303,16 @@ pub fn resolve_theme_for_appearance(appearance: OnboardingAppearance) -> Theme {
 /// `(Err(conflict_reason), None)` when the trigger conflicts with a reserved
 /// system shortcut or an existing per-command hotkey.
 pub fn validate_onboarding_hotkey(
-    trigger: &HotkeyTrigger,
+    trigger: HotkeyTrigger,
     settings: &impl Settings,
 ) -> (Result<String, String>, Option<String>) {
     if let Some(conflict) =
-        hotkeys::check_hotkey_conflict(settings, *trigger, Some(BINDING_LAUNCHER_TOGGLE))
+        hotkeys::check_hotkey_conflict(settings, trigger, Some(BINDING_LAUNCHER_TOGGLE))
     {
         return (Err(hotkeys::conflict_message(conflict)), None);
     }
 
-    let warning = match *trigger {
+    let warning = match trigger {
         HotkeyTrigger::Chord { modifiers, vk } => {
             if tc_platform_win::is_chord_available_in_os(modifiers, vk) {
                 None
@@ -591,24 +591,24 @@ mod tests {
         let settings = FakeSettings::new();
 
         let alt_tab = HotkeyTrigger::parse("Alt+Tab").expect("parse Alt+Tab");
-        let (res, warn) = validate_onboarding_hotkey(&alt_tab, &settings);
+        let (res, warn) = validate_onboarding_hotkey(alt_tab, &settings);
         assert_eq!(res, Err("Alt+Tab is reserved by Windows".to_string()));
         assert!(warn.is_none());
 
         let copy = HotkeyTrigger::parse("Ctrl+C").expect("parse Ctrl+C");
-        let (res, _) = validate_onboarding_hotkey(&copy, &settings);
+        let (res, _) = validate_onboarding_hotkey(copy, &settings);
         assert!(res.is_err());
 
         // Built-in command hotkey (`Ctrl+Alt+V` for Clipboard History) is rejected as duplicate.
         let clip_default = HotkeyTrigger::parse("Ctrl+Alt+V").expect("parse Ctrl+Alt+V");
-        let (res, _) = validate_onboarding_hotkey(&clip_default, &settings);
+        let (res, _) = validate_onboarding_hotkey(clip_default, &settings);
         assert!(res
             .expect_err("duplicate command hotkey")
             .contains("command:clipboard-history"));
 
         // Launcher's own current hotkey is allowed (ignores self binding).
         let alt_space = HotkeyTrigger::default_launcher();
-        let (res, _) = validate_onboarding_hotkey(&alt_space, &settings);
+        let (res, _) = validate_onboarding_hotkey(alt_space, &settings);
         assert_eq!(res, Ok("Alt+Space".to_string()));
     }
 
@@ -625,7 +625,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let settings_file = dir.join("settings.json");
 
-        let settings = WindowsSettings::load(settings_file.clone());
+        let settings = WindowsSettings::load(settings_file);
         settings
             .set_batch(&[
                 (KEY_HOTKEY_LAUNCHER, "Alt+Space"),

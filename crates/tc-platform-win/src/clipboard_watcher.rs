@@ -130,7 +130,7 @@ impl ClipboardWatcher {
         let thread = std::thread::Builder::new()
             .name("yal-clipboard-watcher".to_string())
             .spawn(move || {
-                run_watcher_thread(state, ready_tx);
+                run_watcher_thread(state, &ready_tx);
             })
             .map_err(|error| format!("the clipboard watcher thread could not start: {error}"))?;
 
@@ -254,7 +254,7 @@ fn fingerprint_update(update: &ClipboardUpdate) -> u64 {
     hash
 }
 
-fn run_watcher_thread(state: WatcherState, ready_tx: mpsc::Sender<Result<isize, String>>) {
+fn run_watcher_thread(state: WatcherState, ready_tx: &mpsc::Sender<Result<isize, String>>) {
     // SAFETY: Passing `None` queries the handle of the current executable module.
     let instance = match unsafe { GetModuleHandleW(None) } {
         Ok(h) => HINSTANCE(h.0),

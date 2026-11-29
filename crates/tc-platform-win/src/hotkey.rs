@@ -492,7 +492,7 @@ impl PhysicalModifiers {
         .count()
     }
 
-    fn get(&self, key: ModifierKey, side: ModifierSide) -> bool {
+    fn get(self, key: ModifierKey, side: ModifierSide) -> bool {
         match (key, side) {
             (ModifierKey::Ctrl, ModifierSide::Left) => self.lctrl,
             (ModifierKey::Ctrl, ModifierSide::Right) => self.rctrl,

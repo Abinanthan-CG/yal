@@ -320,7 +320,8 @@ fn write_packaging_manifests(
 
 /// Today's date, for the manifests' release date.
 fn release_date() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    let d = jiff::Zoned::now().date();
+    format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
 }
 
 fn copy_if_present(dir: &Path, stage: &Path) -> Result<()> {

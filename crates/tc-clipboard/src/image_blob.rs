@@ -91,7 +91,7 @@ pub fn decode_png_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let crc_bytes = png.get(data_end..crc_end)?;
         let expected_crc =
             u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
-        if crc32(&chunk_type, data) != expected_crc {
+        if crc32(chunk_type, data) != expected_crc {
             return None;
         }
         pos = crc_end;
@@ -203,7 +203,7 @@ fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Option<()
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&chunk_type);
     out.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&chunk_type, data).to_be_bytes());
+    out.extend_from_slice(&crc32(chunk_type, data).to_be_bytes());
     Some(())
 }
 
@@ -225,7 +225,7 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
 }
 
 /// Standard IEEE 802.3 CRC-32 over a PNG chunk type and payload.
-fn crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+fn crc32(chunk_type: [u8; 4], data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     for &byte in chunk_type.iter().chain(data.iter()) {
         crc ^= u32::from(byte);

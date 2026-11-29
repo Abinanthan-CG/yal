@@ -94,7 +94,7 @@ impl FileWatcher {
         let (debounce_tx, debounce_rx) = mpsc::channel::<DebounceMsg>();
         let debounce_thread = std::thread::Builder::new()
             .name("yal-file-watcher-debounce".to_string())
-            .spawn(move || run_debouncer(debounce_rx, on_changed))
+            .spawn(move || run_debouncer(&debounce_rx, on_changed))
             .map_err(|error| format!("file watcher debouncer thread could not start: {error}"))?;
 
         let mut watcher_threads = Vec::new();
@@ -119,7 +119,7 @@ impl FileWatcher {
             match std::thread::Builder::new()
                 .name(format!("yal-file-watcher-{index}"))
                 .spawn(move || {
-                    run_directory_watcher(dir_handle, io_event, stop_clone, tx_clone, ready_tx);
+                    run_directory_watcher(&dir_handle, &io_event, &stop_clone, &tx_clone, ready_tx);
                 }) {
                 Ok(handle) => {
                     let _ = ready_rx.recv();
@@ -201,10 +201,10 @@ fn open_directory_overlapped(path: &Path) -> Result<OwnedHandle, String> {
 }
 
 fn run_directory_watcher(
-    dir_handle: OwnedHandle,
-    io_event: OwnedHandle,
-    stop_event: Arc<OwnedHandle>,
-    debounce_tx: Sender<DebounceMsg>,
+    dir_handle: &OwnedHandle,
+    io_event: &OwnedHandle,
+    stop_event: &OwnedHandle,
+    debounce_tx: &Sender<DebounceMsg>,
     ready_tx: Sender<()>,
 ) {
     // DWORD-aligned 16 KB buffer required by `ReadDirectoryChangesW`.
@@ -289,7 +289,7 @@ fn run_directory_watcher(
     }
 }
 
-fn run_debouncer(rx: mpsc::Receiver<DebounceMsg>, on_changed: impl Fn() + Send + Sync + 'static) {
+fn run_debouncer(rx: &mpsc::Receiver<DebounceMsg>, on_changed: impl Fn() + Send + Sync + 'static) {
     while let Ok(msg) = rx.recv() {
         match msg {
             DebounceMsg::Stop => return,

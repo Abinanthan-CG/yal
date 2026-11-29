@@ -11,3 +11,6 @@ publish = false
 
 [dependencies]
 tc-core = { path = "../tc-core" }
+
+[lints]
+workspace = true

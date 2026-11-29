@@ -413,7 +413,7 @@ impl DeepLink {
     fn link(host: &str, path: &str, input: DeepLinkInput) -> Option<DeepLink> {
         match (host, path.is_empty()) {
             ("", true) | (Self::SEARCH_HOST, true) => Some(DeepLink::Launcher {
-                fallback_text: input.fallback_text.clone(),
+                fallback_text: input.fallback_text,
             }),
             ("settings", false) => {
                 if path.contains('/') {

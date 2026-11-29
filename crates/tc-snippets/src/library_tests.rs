@@ -147,7 +147,7 @@ fn a_save_refuses_to_overwrite_a_file_that_changed() {
     // Somebody else edits the file.
     std::fs::write(created.file_url.clone(), "---\nname: \"Stale\"\n---\nOther")
         .expect("the file is written");
-    let edited = created.clone();
+    let edited = created;
     let result = repository.save(
         &Snippet::new("Stale", "New body"),
         &edited.file_url,

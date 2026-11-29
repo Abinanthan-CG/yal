@@ -323,7 +323,7 @@ fn a_command_that_cannot_start_is_reported() {
     let plan = Shell::Cmd
         .plan("echo hi", &[], false, None)
         .expect("the plan is made");
-    let mut broken = plan.clone();
+    let mut broken = plan;
     broken.program = Path::new("this-program-does-not-exist.exe").to_path_buf();
     assert!(ShellRunner::spawn(&broken).is_err());
 }

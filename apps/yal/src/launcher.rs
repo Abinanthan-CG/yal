@@ -1011,9 +1011,9 @@ mod tests {
     }
 
     /// An index over a handful of files, in memory.
-    fn file_search(entries: Vec<FileEntry>) -> FileSearch {
+    fn file_search(entries: &[FileEntry]) -> FileSearch {
         let mut store = tc_files::store::IndexStore::open_in_memory().expect("an in-memory index");
-        tc_files::index::Backing::rewrite_entries(&mut store, "C:\\Users\\dabin", &entries);
+        tc_files::index::Backing::rewrite_entries(&mut store, "C:\\Users\\dabin", entries);
         FileSearch::new(store, PathBuf::from("C:\\Users\\dabin"), Vec::new())
     }
 
@@ -1067,7 +1067,7 @@ mod tests {
     #[test]
     fn the_files_are_listed_under_their_own_section() {
         let launcher = launcher(vec![]);
-        launcher.set_file_search(file_search(sample_files()));
+        launcher.set_file_search(file_search(&sample_files()));
         launcher.set_show_files(true);
         let rows = launcher.search("annual");
         let files: Vec<&ResultRow> = rows.iter().filter(|row| row.kind == FILE_SECTION).collect();
@@ -1078,7 +1078,7 @@ mod tests {
     #[test]
     fn the_files_sit_below_the_programs() {
         let launcher = launcher(vec![program("Annual")]);
-        launcher.set_file_search(file_search(sample_files()));
+        launcher.set_file_search(file_search(&sample_files()));
         launcher.set_show_files(true);
         let rows = launcher.search("annual");
         assert_eq!(rows[0].kind, "Applications");
@@ -1088,7 +1088,7 @@ mod tests {
     #[test]
     fn the_files_can_be_kept_out_of_the_launcher() {
         let launcher = launcher(vec![]);
-        launcher.set_file_search(file_search(sample_files()));
+        launcher.set_file_search(file_search(&sample_files()));
         launcher.set_show_files(false);
         let rows = launcher.search("annual");
         assert!(rows.iter().all(|row| row.kind != FILE_SECTION));
@@ -1097,7 +1097,7 @@ mod tests {
     #[test]
     fn the_file_screen_shows_the_recent_files_with_nothing_typed() {
         let launcher = launcher(vec![]);
-        launcher.set_file_search(file_search(sample_files()));
+        launcher.set_file_search(file_search(&sample_files()));
         let rows = launcher.file_screen_rows("", FileType::All);
         assert_eq!(rows[0].name, "notes.txt", "the newest own file");
     }
@@ -1105,7 +1105,7 @@ mod tests {
     #[test]
     fn the_file_screen_shows_the_results_with_something_typed() {
         let launcher = launcher(vec![]);
-        launcher.set_file_search(file_search(sample_files()));
+        launcher.set_file_search(file_search(&sample_files()));
         let rows = launcher.file_screen_rows("annual", FileType::All);
         assert_eq!(rows.len(), 2);
     }
@@ -1113,7 +1113,7 @@ mod tests {
     #[test]
     fn the_file_screen_narrows_to_the_folders() {
         let launcher = launcher(vec![]);
-        launcher.set_file_search(file_search(sample_files()));
+        launcher.set_file_search(file_search(&sample_files()));
         let rows = launcher.file_screen_rows("annual", FileType::Folders);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "annual report");
@@ -1123,7 +1123,7 @@ mod tests {
     #[test]
     fn a_file_row_says_where_the_file_is() {
         let launcher = launcher(vec![]);
-        launcher.set_file_search(file_search(sample_files()));
+        launcher.set_file_search(file_search(&sample_files()));
         let rows = launcher.file_screen_rows("notes", FileType::All);
         assert_eq!(rows[0].detail, "C:\\Users\\dabin\\Documents");
         assert_eq!(rows[0].is_dir, Some(false));

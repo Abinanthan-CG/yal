@@ -142,8 +142,7 @@ fn first_image_path(representations: &[&Value]) -> Option<String> {
 /// Upstream tries the fractional-seconds formatter first and the plain one
 /// second; both spellings of a valid timestamp are accepted here.
 fn parse_iso8601(text: &str) -> Option<Timestamp> {
-    match chrono::DateTime::parse_from_rfc3339(text) {
-        Ok(parsed) => Some(parsed.timestamp_millis()),
-        Err(_) => None,
-    }
+    text.parse::<jiff::Timestamp>()
+        .ok()
+        .map(jiff::Timestamp::as_millisecond)
 }

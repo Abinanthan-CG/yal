@@ -930,7 +930,7 @@ fn conversion_card(parse: ConversionParse, query: &str) -> CalcResult {
 }
 
 /// The card of a bare conversion, as upstream's `CalcEngine` shows it.
-fn bare_card(conversion: BareConversion) -> CalcResult {
+fn bare_card(conversion: &BareConversion) -> CalcResult {
     let payload = if conversion.compound {
         let text = Formatter::compound_feet_inches(conversion.output);
         Payload::Value {
@@ -1031,7 +1031,7 @@ pub fn evaluate(tokens: &[Token], query: &str, catalog: &dyn Catalog) -> Option<
     if let Some(parse) = parse_unit_pair_conversion(tokens, catalog) {
         return Some(conversion_card(parse, query));
     }
-    parse_bare_conversion(tokens, catalog).map(bare_card)
+    parse_bare_conversion(tokens, catalog).map(|c| bare_card(&c))
 }
 
 /// The catalog of the calculator, with the units in it.

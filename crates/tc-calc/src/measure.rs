@@ -57,9 +57,9 @@ impl Measurement {
     }
 
     /// A unit made of other units, as upstream's `CalcUnitExpression.combine`.
-    pub fn compound(symbol: String, factor: f64, dimension: Option<Dimension>) -> Self {
+    pub fn compound(symbol: &str, factor: f64, dimension: Option<Dimension>) -> Self {
         Self {
-            symbol: intern(&symbol),
+            symbol: intern(symbol),
             name: "Compound Units",
             category: UnitCategory::Compound,
             factor,
@@ -216,7 +216,7 @@ pub fn combine(left: &Measurement, right: &Measurement, dividing: bool) -> Optio
         if dividing { "/" } else { "·" },
         right_symbol
     );
-    Some(Measurement::compound(symbol, factor, Some(dimension)))
+    Some(Measurement::compound(&symbol, factor, Some(dimension)))
 }
 
 /// A measurement raised to a power, as upstream's `CalcUnitExpression.power`.
@@ -243,7 +243,7 @@ pub fn power(unit: &Measurement, exponent: f64) -> Option<Measurement> {
         format!("^{}", Formatter::copy_text(exponent))
     };
     Some(Measurement::compound(
-        format!("{symbol}{suffix}"),
+        &format!("{symbol}{suffix}"),
         factor,
         Some(raised),
     ))

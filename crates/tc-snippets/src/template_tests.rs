@@ -7,18 +7,19 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, FixedOffset, TimeZone};
+use jiff::tz::Offset;
+use jiff::Timestamp;
 
 use crate::snippet::{Snippet, StoredSnippet};
 use crate::template::{ExpansionContext, SnippetTemplateEngine, ValueEncoding};
 
 /// The moment upstream's tests expand at: 24 July 2026, 13:05 UTC.
-fn now() -> DateTime<FixedOffset> {
-    FixedOffset::east_opt(0)
-        .expect("UTC is a fixed offset")
-        .with_ymd_and_hms(2026, 7, 24, 13, 5, 0)
-        .single()
+fn now() -> Timestamp {
+    jiff::civil::date(2026, 7, 24)
+        .at(13, 5, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::UTC)
         .expect("the moment is a real one")
+        .timestamp()
 }
 
 /// The context upstream's dynamic-placeholder tests use.
@@ -33,7 +34,7 @@ fn context() -> ExpansionContext {
         "picked",
         now(),
         "en_US_POSIX",
-        FixedOffset::east_opt(0).expect("UTC is a fixed offset"),
+        Offset::UTC,
     )
     .with_uuid_factory(move || {
         let number = uuids.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -184,7 +185,7 @@ fn an_encoded_value_is_not_encoded_twice() {
         "a b&c",
         now(),
         "en_US_POSIX",
-        FixedOffset::east_opt(0).expect("UTC is a fixed offset"),
+        Offset::UTC,
     );
     let encoded = SnippetTemplateEngine::expand_text(
         "{clipboard}",
@@ -340,7 +341,7 @@ fn another_locale_renders_the_date_in_that_locale() {
         "picked",
         now(),
         "fr-FR",
-        FixedOffset::east_opt(0).expect("UTC is a fixed offset"),
+        Offset::UTC,
     );
     let result = SnippetTemplateEngine::expand_text(
         "{date}",

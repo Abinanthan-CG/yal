@@ -114,8 +114,8 @@ unsafe fn is_pasteable_window(hwnd: HWND) -> bool {
 /// Write `text` to the clipboard immediately, then asynchronously restore the
 /// previous foreground window and send `Ctrl+V` (or `Ctrl+Shift+V` for
 /// terminals) only if focus genuinely returned to that window.
-pub fn copy_and_paste_async(text: String) -> Result<(), String> {
-    WindowsClipboard::new().write_text(&text)?;
+pub fn copy_and_paste_async(text: &str) -> Result<(), String> {
+    WindowsClipboard::new().write_text(text)?;
     let Some(handle) = window_control::last_foreground() else {
         return Ok(());
     };
@@ -185,8 +185,8 @@ pub fn erase_and_paste_async(backspaces: usize, text: String) -> Result<(), Stri
 /// Write an RGBA image to the Windows clipboard as a DIB immediately, then
 /// asynchronously restore focus to the previous foreground window and paste
 /// with `Ctrl+V`.
-pub fn paste_image_async(width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
-    WindowsClipboard::new().write_dib_rgba(width, height, &rgba)?;
+pub fn paste_image_async(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    WindowsClipboard::new().write_dib_rgba(width, height, rgba)?;
     let Some(handle) = window_control::last_foreground() else {
         return Ok(());
     };
@@ -221,8 +221,8 @@ pub fn paste_image_async(width: u32, height: u32, rgba: Vec<u8>) -> Result<(), S
 /// Write a list of file paths to the Windows clipboard as `CF_HDROP` immediately,
 /// then asynchronously restore focus to the previous foreground window and paste
 /// with `Ctrl+V`.
-pub fn paste_files_async(paths: Vec<String>) -> Result<(), String> {
-    WindowsClipboard::new().write_files(&paths)?;
+pub fn paste_files_async(paths: &[String]) -> Result<(), String> {
+    WindowsClipboard::new().write_files(paths)?;
     let Some(handle) = window_control::last_foreground() else {
         return Ok(());
     };

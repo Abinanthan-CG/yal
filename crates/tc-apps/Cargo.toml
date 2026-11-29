@@ -11,3 +11,6 @@ publish = false
 
 [dependencies]
 tc-search = { path = "../tc-search" }
+
+[lints]
+workspace = true

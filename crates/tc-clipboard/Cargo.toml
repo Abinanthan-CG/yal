@@ -12,7 +12,7 @@ publish = false
 [dependencies]
 tc-core = { path = "../tc-core" }
 tc-platform = { path = "../tc-platform" }
-chrono = { workspace = true }
+jiff = { workspace = true }
 flate2 = { workspace = true }
 rqrr = { workspace = true }
 rusqlite = { workspace = true }
@@ -23,3 +23,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 qrcode = { version = "0.15", default-features = false }
 tempfile = "3"
+
+[lints]
+workspace = true

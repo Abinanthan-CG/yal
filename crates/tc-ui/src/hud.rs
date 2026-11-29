@@ -116,7 +116,7 @@ pub fn show_hud(message: impl Into<String>, dark: bool) {
     let _ = std::thread::Builder::new()
         .name("yal-hud".to_string())
         .spawn(move || {
-            let _ = run_hud_window(text, dark);
+            let _ = run_hud_window(&text, dark);
         });
 }
 
@@ -132,7 +132,7 @@ fn dismiss_previous_hud(except_raw: isize) {
     }
 }
 
-fn run_hud_window(text: String, dark: bool) -> Result<(), String> {
+fn run_hud_window(text: &str, dark: bool) -> Result<(), String> {
     let instance = unsafe { HINSTANCE(GetModuleHandleW(None).map_err(|e| e.to_string())?.0) };
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,

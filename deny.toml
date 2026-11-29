@@ -12,13 +12,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [advisories]
-ignore = [
-    # RUSTSEC-2026-0543: `chrono` is unmaintained; every version is affected and RustSec
-    # records no safe upgrade. It is a maintenance risk, not a vulnerability.
-    # Used in three call sites (tc-snippets template tokens, tc-clipboard RFC 3339 parsing,
-    # xtask release date). Migrating to `jiff` or `time` is planned for 1.1.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no safe upgrade. Three call sites only (tc-snippets template tokens, tc-clipboard RFC 3339 parsing, xtask release date). Migrating to jiff/time is planned for 1.1." },
-]
+ignore = []
 
 [sources]
 unknown-registry = "deny"

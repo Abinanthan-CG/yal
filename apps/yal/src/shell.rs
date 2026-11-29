@@ -418,20 +418,20 @@ fn dispatch_global_command_hotkey(
             tc_clipboard::ItemKind::Image => {
                 if let Some((w, h, rgba)) = features.load_clipboard_image_rgba(&item) {
                     hotkeys.suppress_clipboard_for_ms(700);
-                    let _ = tc_platform_win::paste_image_async(w, h, rgba);
+                    let _ = tc_platform_win::paste_image_async(w, h, &rgba);
                 }
             }
             tc_clipboard::ItemKind::File => {
                 let paths = crate::screens::parse_clipboard_file_paths(&item);
                 if !paths.is_empty() {
                     hotkeys.suppress_clipboard_for_ms(700);
-                    let _ = tc_platform_win::paste_files_async(paths);
+                    let _ = tc_platform_win::paste_files_async(&paths);
                 }
             }
             tc_clipboard::ItemKind::Text => {
-                if let Some(text) = item.text.clone() {
+                if let Some(text) = item.text {
                     hotkeys.suppress_clipboard_for_ms(700);
-                    let _ = tc_platform_win::copy_and_paste_async(text);
+                    let _ = tc_platform_win::copy_and_paste_async(&text);
                 }
             }
         }
@@ -484,7 +484,7 @@ fn dispatch_global_command_hotkey(
         {
             let expanded = features.expand_snippet(&snippet);
             hotkeys.suppress_clipboard_for_ms(700);
-            if tc_platform_win::copy_and_paste_async(expanded).is_ok() {
+            if tc_platform_win::copy_and_paste_async(&expanded).is_ok() {
                 tc_ui::show_hud(format!("Pasted {}", snippet.snippet.name), dark_hud);
             }
         }
@@ -502,7 +502,7 @@ fn dispatch_global_command_hotkey(
                 tc_ui::post_command(handle, COMMAND_DISPATCH_HOTKEY);
             } else {
                 let url = link.expand_url("");
-                let name = link.name.clone();
+                let name = link.name;
                 std::thread::spawn(move || {
                     if tc_platform_win::open(&url).is_ok() {
                         tc_ui::show_hud(format!("Opened {name}"), dark_hud);
@@ -711,6 +711,13 @@ fn resolve_theme(arguments: &[String], settings: &WindowsSettings) -> Result<The
 
 fn quit_running() -> Result<(), String> {
     if tc_platform_win::signal_quit() {
+        // Wait briefly for the running instance to release its single-instance
+        // mutex and executable lock so silent NSIS upgrades never race replacement.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tc_platform_win::another_instance_is_running() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         println!("yal: a running instance was asked to quit");
     } else {
         println!("yal: no running instance");

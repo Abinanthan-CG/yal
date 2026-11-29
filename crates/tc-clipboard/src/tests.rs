@@ -795,7 +795,7 @@ fn an_imported_file_arrives_once_per_path() {
 
     assert_eq!(
         store
-            .import_entries(&[one.clone(), two.clone()])
+            .import_entries(&[one.clone(), two])
             .expect("the import runs"),
         2
     );
@@ -1488,7 +1488,7 @@ fn raycast_entry(text: &str, created_at: &str, pinned: Option<bool>) -> serde_js
 }
 
 /// The Raycast export upstream's test builds.
-fn raycast_export(entries: Vec<serde_json::Value>) -> serde_json::Value {
+fn raycast_export(entries: &[serde_json::Value]) -> serde_json::Value {
     serde_json::json!({ "clipboardEntries": entries })
 }
 
@@ -1499,7 +1499,7 @@ const NOW: i64 = 1_700_000_000_000;
 fn a_raycast_text_entry_imports_with_its_pin() {
     // Upstream `clipboardMapping`: text/plain still wins over rich text and
     // images, and a Boolean pin uses the original creation date.
-    let export = raycast_export(vec![raycast_entry(
+    let export = raycast_export(&[raycast_entry(
         "plain text",
         "2001-01-01T00:00:00.123Z",
         Some(true),
@@ -1521,7 +1521,7 @@ fn a_raycast_text_entry_imports_with_its_pin() {
 #[test]
 fn a_raycast_pin_that_is_false_stays_unpinned() {
     // Upstream `clipboardMapping`: an explicit false stays unpinned.
-    let export = raycast_export(vec![raycast_entry(
+    let export = raycast_export(&[raycast_entry(
         "ordinary",
         "2001-01-01T00:00:00.123Z",
         Some(false),
@@ -1547,7 +1547,7 @@ fn a_malformed_raycast_pin_stays_unpinned_and_keeps_the_text() {
     ] {
         let mut entry = raycast_entry("malformed", "2001-01-01T00:00:00.123Z", None);
         entry["pinned"] = value;
-        let export = raycast_export(vec![entry]);
+        let export = raycast_export(&[entry]);
         let result = raycast::parse(&export, || NOW, |_| true);
         assert_eq!(result.items.len(), 1, "the text is not discarded");
         assert!(!result.items[0].is_pinned(), "the pin stays unpinned");
@@ -1558,7 +1558,7 @@ fn a_malformed_raycast_pin_stays_unpinned_and_keeps_the_text() {
 fn a_raycast_entry_with_a_bad_date_uses_the_clock() {
     // Upstream `clipboardPinMetadata`: bad dates still use the clock.
     for date in ["invalid", ""] {
-        let export = raycast_export(vec![raycast_entry("fallback", date, Some(true))]);
+        let export = raycast_export(&[raycast_entry("fallback", date, Some(true))]);
         let result = raycast::parse(&export, || NOW, |_| true);
         assert_eq!(result.items[0].created_at, NOW);
     }
@@ -1575,7 +1575,7 @@ fn a_raycast_image_imports_when_its_file_is_there() {
             {"mimeType": "image/png", "contentType": "url", "content": "/synthetic/pin.png"}
         ]}]
     });
-    let export = raycast_export(vec![entry]);
+    let export = raycast_export(&[entry]);
     let result = raycast::parse(&export, || NOW, |path| path == "/synthetic/pin.png");
 
     assert_eq!(result.items.len(), 1);
@@ -1600,7 +1600,7 @@ fn a_raycast_image_whose_file_is_gone_counts_as_missing() {
             {"mimeType": "image/png", "contentType": "url", "content": "/synthetic/missing.png"}
         ]}]
     });
-    let export = raycast_export(vec![entry]);
+    let export = raycast_export(&[entry]);
     let result = raycast::parse(&export, || NOW, |_| false);
 
     assert_eq!(result.items.len(), 0);
@@ -1618,7 +1618,7 @@ fn an_empty_raycast_text_falls_through_to_the_image() {
             {"mimeType": "image/png", "contentType": "url", "content": "/synthetic/pin.png"}
         ]}]
     });
-    let export = raycast_export(vec![entry]);
+    let export = raycast_export(&[entry]);
     let result = raycast::parse(&export, || NOW, |_| true);
     assert_eq!(result.items.len(), 1);
     assert_eq!(result.items[0].kind, ItemKind::Image);

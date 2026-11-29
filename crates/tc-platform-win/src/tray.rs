@@ -86,7 +86,7 @@ impl WindowsTray {
         let thread = std::thread::Builder::new()
             .name("yal-tray".to_string())
             .spawn(move || {
-                run_tray_thread(on_action, ready_tx);
+                run_tray_thread(on_action, &ready_tx);
             })
             .map_err(|error| format!("the tray thread could not be started: {error}"))?;
 
@@ -133,7 +133,7 @@ impl Drop for WindowsTray {
 
 fn run_tray_thread(
     on_action: Box<dyn Fn(TrayAction) + Send>,
-    ready_tx: mpsc::Sender<Result<isize, String>>,
+    ready_tx: &mpsc::Sender<Result<isize, String>>,
 ) {
     let instance = match unsafe { GetModuleHandleW(None) } {
         Ok(h) => HINSTANCE(h.0),

@@ -683,7 +683,7 @@ impl Half {
 
     /// Bounds covering a fraction of the screen along the axis, pinned to the
     /// edge.
-    fn fractions(&self, fraction: f64) -> Fractions {
+    fn fractions(self, fraction: f64) -> Fractions {
         let leads = self.edge == HalfEdge::Leading;
         let (span0, span1) = if leads {
             (0.0, fraction)

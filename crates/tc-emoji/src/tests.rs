@@ -418,7 +418,7 @@ fn the_pins_keep_their_own_order() {
         "toggling an existing pin removes it"
     );
 
-    pinned.replace(vec![
+    pinned.replace(&[
         "B".to_string(),
         "B".to_string(),
         "D".to_string(),
@@ -476,15 +476,14 @@ fn the_history_keeps_the_newest_use_first() {
 fn a_full_history_evicts_the_oldest() {
     // Upstream `emoji-search-test`.
     let mut history = FrequentEmojiStore::in_memory();
-    history.replace(
-        (0..300)
-            .map(|index| FrequentEmoji {
-                glyph: index.to_string(),
-                count: 100,
-                last_used: index,
-            })
-            .collect(),
-    );
+    let entries: Vec<FrequentEmoji> = (0..300)
+        .map(|index| FrequentEmoji {
+            glyph: index.to_string(),
+            count: 100,
+            last_used: index,
+        })
+        .collect();
+    history.replace(&entries);
     history.record_at("new", 1_000);
     assert_eq!(history.records()[0].glyph, "new", "the new usage leads");
     assert_eq!(history.records().len(), 300, "the history is capped");
@@ -498,7 +497,7 @@ fn a_full_history_evicts_the_oldest() {
 fn an_import_keeps_only_the_newest_tally_of_a_repeated_glyph() {
     // Upstream `emoji-search-test`.
     let mut history = FrequentEmojiStore::in_memory();
-    history.replace(vec![
+    history.replace(&[
         FrequentEmoji {
             glyph: "B".to_string(),
             count: 2,
@@ -679,7 +678,7 @@ fn the_usage_reranks_a_tie() {
     // Upstream `emoji-search-test`.
     let index = EmojiIndex::load_raw("A|alpha|ob|0|red\nB|beta|ob|0|red");
     let mut frequent = FrequentEmojiStore::in_memory();
-    frequent.replace(vec![
+    frequent.replace(&[
         FrequentEmoji {
             glyph: "A".to_string(),
             count: 2,
@@ -696,7 +695,7 @@ fn the_usage_reranks_a_tie() {
         Some("A"),
         "the count breaks the text tie before the recency"
     );
-    frequent.replace(vec![
+    frequent.replace(&[
         FrequentEmoji {
             glyph: "A".to_string(),
             count: 2,
@@ -713,7 +712,7 @@ fn the_usage_reranks_a_tie() {
         Some("B"),
         "the recency breaks the tie between equal counts"
     );
-    frequent.replace(vec![]);
+    frequent.replace(&[]);
     assert_eq!(
         search(&index, "red", &frequent).first().map(String::as_str),
         Some("A"),

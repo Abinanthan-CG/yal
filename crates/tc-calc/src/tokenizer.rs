@@ -593,7 +593,7 @@ fn compound_unit(
         .replace('²', "2")
         .replace('³', "3");
     let name = if catalog.unit(&spelling).is_some() {
-        spelling.clone()
+        spelling
     } else {
         spelling.to_lowercase()
     };

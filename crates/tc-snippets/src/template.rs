@@ -11,7 +11,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Offset as ChronoOffset, Timelike};
+use jiff::civil::{Date as CivilDate, DateTime as CivilDateTime};
+use jiff::tz::Offset as TzOffset;
+use jiff::{SignedDuration, Timestamp};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::locale::{for_identifier, LocaleData};
@@ -31,11 +33,11 @@ pub struct ExpansionContext {
     /// The text the user has selected.
     pub selection: String,
     /// The moment the expansion happens.
-    pub now: DateTime<FixedOffset>,
+    pub now: Timestamp,
     /// The locale the date and time tokens format in.
     pub locale: String,
     /// The time zone the date and time tokens format in.
-    pub time_zone: FixedOffset,
+    pub time_zone: TzOffset,
     /// Where `{uuid}` gets its value; injected so it is reproducible in tests.
     uuid_factory: Box<dyn Fn() -> String + Send + Sync>,
 }
@@ -60,9 +62,9 @@ impl ExpansionContext {
     pub fn new(
         clipboard_history: Vec<String>,
         selection: impl Into<String>,
-        now: DateTime<FixedOffset>,
+        now: Timestamp,
         locale: impl Into<String>,
-        time_zone: FixedOffset,
+        time_zone: TzOffset,
     ) -> Self {
         Self {
             clipboard_history,
@@ -80,9 +82,9 @@ impl ExpansionContext {
     pub fn with_clipboard(
         clipboard: impl Into<String>,
         selection: impl Into<String>,
-        now: DateTime<FixedOffset>,
+        now: Timestamp,
         locale: impl Into<String>,
-        time_zone: FixedOffset,
+        time_zone: TzOffset,
     ) -> Self {
         Self::new(vec![clipboard.into()], selection, now, locale, time_zone)
     }
@@ -569,10 +571,7 @@ fn format_token(token: &DateTimeToken, context: &ExpansionContext) -> String {
             .as_deref()
             .unwrap_or(context.locale.as_str()),
     );
-    let date = apply_offsets(
-        context.now.with_timezone(&context.time_zone),
-        &token.offsets,
-    );
+    let date = apply_offsets(context.time_zone.to_datetime(context.now), &token.offsets);
 
     let pattern = match token.format.as_deref() {
         Some(format) => format,
@@ -583,56 +582,39 @@ fn format_token(token: &DateTimeToken, context: &ExpansionContext) -> String {
             DateTimeKind::Weekday => "EEEE",
         },
     };
-    format_pattern(pattern, &date, locale)
+    format_pattern(pattern, date, locale)
 }
 
 /// Move a date by the offsets a token asks for, in the order they are written.
-fn apply_offsets(date: DateTime<FixedOffset>, offsets: &[Offset]) -> DateTime<FixedOffset> {
-    let mut date = date;
+fn apply_offsets(mut date: CivilDateTime, offsets: &[Offset]) -> CivilDateTime {
     for offset in offsets {
         date = match offset.component {
-            OffsetComponent::Minute => date + chrono::Duration::minutes(offset.value),
-            OffsetComponent::Hour => date + chrono::Duration::hours(offset.value),
-            OffsetComponent::Day => {
-                let naive = date.naive_local();
-                let shifted = naive
-                    .date()
-                    .checked_add_signed(chrono::Duration::days(offset.value));
-                match shifted {
-                    Some(day) => day
-                        .and_time(naive.time())
-                        .and_local_timezone(date.offset().fix())
-                        .single()
-                        .unwrap_or(date),
-                    None => date,
-                }
-            }
-            OffsetComponent::Month | OffsetComponent::Year => {
-                let naive = date.naive_local();
-                let shifted = shift_months(naive.date(), offset);
-                match shifted {
-                    Some(day) => day
-                        .and_time(naive.time())
-                        .and_local_timezone(date.offset().fix())
-                        .single()
-                        .unwrap_or(date),
-                    None => date,
-                }
-            }
+            OffsetComponent::Minute => date
+                .checked_add(SignedDuration::from_mins(offset.value))
+                .unwrap_or(date),
+            OffsetComponent::Hour => date
+                .checked_add(SignedDuration::from_hours(offset.value))
+                .unwrap_or(date),
+            OffsetComponent::Day => date
+                .checked_add(SignedDuration::from_hours(offset.value.saturating_mul(24)))
+                .unwrap_or(date),
+            OffsetComponent::Month | OffsetComponent::Year => shift_months(date.date(), offset)
+                .map(|day| day.to_datetime(date.time()))
+                .unwrap_or(date),
         };
     }
     date
 }
 
 /// Move a date by whole months or years, clamping the day to the month.
-fn shift_months(date: NaiveDate, offset: &Offset) -> Option<NaiveDate> {
+fn shift_months(date: CivilDate, offset: &Offset) -> Option<CivilDate> {
     let (months, years) = match offset.component {
         OffsetComponent::Year => (0, offset.value),
         OffsetComponent::Month => (offset.value, 0),
         _ => return Some(date),
     };
 
-    let total_months = i64::from(date.year()) * 12 + i64::from(date.month0()) + months;
+    let total_months = i64::from(date.year()) * 12 + i64::from(date.month() - 1) + months;
     let year = total_months.div_euclid(12);
     let month = total_months.rem_euclid(12) as u32 + 1;
     let year = year + years;
@@ -640,8 +622,8 @@ fn shift_months(date: NaiveDate, offset: &Offset) -> Option<NaiveDate> {
         return None;
     }
     let year = year as i32;
-    let day = date.day().min(days_in_month(year, month));
-    NaiveDate::from_ymd_opt(year, month, day)
+    let day = (date.day() as u32).min(days_in_month(year, month));
+    CivilDate::new(year as i16, month as i8, day as i8).ok()
 }
 
 /// The number of days in a month.
@@ -665,7 +647,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 /// The pattern is the subset of the Unicode date pattern language the port
 /// supports: the year, month, day, weekday, hour, minute and second fields,
 /// the AM/PM marker, and text in single quotes.
-fn format_pattern(pattern: &str, date: &DateTime<FixedOffset>, locale: &LocaleData) -> String {
+fn format_pattern(pattern: &str, date: CivilDateTime, locale: &LocaleData) -> String {
     let characters: Vec<char> = pattern.chars().collect();
     let mut formatted = String::new();
     let mut index = 0usize;
@@ -707,16 +689,11 @@ fn format_pattern(pattern: &str, date: &DateTime<FixedOffset>, locale: &LocaleDa
 }
 
 /// Format one field of a date pattern.
-fn format_field(
-    field: char,
-    count: usize,
-    date: &DateTime<FixedOffset>,
-    locale: &LocaleData,
-) -> String {
+fn format_field(field: char, count: usize, date: CivilDateTime, locale: &LocaleData) -> String {
     match field {
         'y' => match count {
             1 => date.year().to_string(),
-            2 => format!("{:02}", date.year().rem_euclid(100)),
+            2 => format!("{:02}", i32::from(date.year()).rem_euclid(100)),
             _ => format!("{:04}", date.year()),
         },
         'M' => match count {
@@ -730,7 +707,7 @@ fn format_field(
             _ => format!("{:02}", date.day()),
         },
         'E' => {
-            let weekday = date.weekday().num_days_from_sunday() as usize;
+            let weekday = date.weekday().to_sunday_zero_offset() as usize;
             match count {
                 1..=3 => locale.weekdays_abbreviated[weekday].to_string(),
                 _ => locale.weekdays_full[weekday].to_string(),

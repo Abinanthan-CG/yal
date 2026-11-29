@@ -31,7 +31,7 @@ fn expression(query: &str) -> Option<String> {
 /// The badge a card shows on its right, as upstream's `expectBadges`.
 fn target_badge(query: &str) -> Option<String> {
     match evaluate(query, &UnitCatalog::new()) {
-        CalcOutcome::Card(card) => card.target_badge.clone(),
+        CalcOutcome::Card(card) => card.target_badge,
         _ => None,
     }
 }

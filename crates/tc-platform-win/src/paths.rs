@@ -3,8 +3,8 @@ use tc_platform::Paths;
 /// Resolve YAL's data, cache, and settings paths for either portable or installed mode.
 pub fn resolve_paths(
     portable_root: Option<&std::path::Path>,
-    appdata: std::path::PathBuf,
-    localappdata: std::path::PathBuf,
+    appdata: &std::path::Path,
+    localappdata: &std::path::Path,
     home: std::path::PathBuf,
 ) -> Paths {
     match portable_root {
@@ -45,7 +45,7 @@ pub fn windows_paths() -> Paths {
         None
     };
     let portable_root = portable_exe.as_deref().and_then(std::path::Path::parent);
-    resolve_paths(portable_root, app_data, local_app_data, home)
+    resolve_paths(portable_root, &app_data, &local_app_data, home)
 }
 
 /// Whether the app is running from a portable folder, which keeps its data
@@ -70,7 +70,7 @@ mod tests {
         let localappdata = PathBuf::from(r"C:\Users\alice\AppData\Local");
         let home = PathBuf::from(r"C:\Users\alice");
 
-        let paths = resolve_paths(None, appdata, localappdata, home);
+        let paths = resolve_paths(None, &appdata, &localappdata, home);
         assert_eq!(
             paths.data_dir,
             PathBuf::from(r"C:\Users\alice\AppData\Roaming\yal")
@@ -93,7 +93,7 @@ mod tests {
         let localappdata = PathBuf::from(r"C:\Users\alice\AppData\Local");
         let home = PathBuf::from(r"C:\Users\alice");
 
-        let paths = resolve_paths(Some(root), appdata, localappdata, home);
+        let paths = resolve_paths(Some(root), &appdata, &localappdata, home);
         assert_eq!(paths.data_dir, PathBuf::from(r"D:\Portable\YAL\data"));
         assert_eq!(paths.cache_dir, PathBuf::from(r"D:\Portable\YAL\cache"));
         assert_eq!(

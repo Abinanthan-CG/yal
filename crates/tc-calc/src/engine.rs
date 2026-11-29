@@ -441,10 +441,10 @@ fn base_conversion(
     let literal_text = query.split_whitespace().next().unwrap_or(query).to_string();
 
     let (source, source_badge, source_text) = match value_tokens {
-        [Token::IntLiteral(value, base)] => (*value, base.name().to_string(), literal_text.clone()),
+        [Token::IntLiteral(value, base)] => (*value, base.name().to_string(), literal_text),
         [token] => match decimal_literal(token) {
             Some(value) if is_source_value(value) => {
-                (value as u64, "Decimal".to_string(), literal_text.clone())
+                (value as u64, "Decimal".to_string(), literal_text)
             }
             _ => {
                 let Some((value, text)) = source_expression(value_tokens, catalog)? else {
