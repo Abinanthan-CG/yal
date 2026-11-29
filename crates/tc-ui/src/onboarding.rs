@@ -51,11 +51,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GetClientRect, GetCursorPos, GetWindowLongPtrW, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ASFW_ANY, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION,
-    HTCLIENT, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -4201,7 +4201,7 @@ impl OnboardingWindow {
 
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: Default::default(),
             lpfnWndProc: Some(wizard_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -4305,12 +4305,18 @@ impl OnboardingWindow {
                 height_px,
                 SWP_NOACTIVATE,
             );
+            // Paint the first frame BEFORE revealing the wizard so DWM never flashes blank.
+            {
+                let host = &mut *state_ptr;
+                if let Some(renderer) = host.renderer.as_mut() {
+                    let _ = renderer.draw(&host.state, &host.theme, host.confetti.as_ref());
+                }
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
-            let _ = InvalidateRect(Some(hwnd), None, false);
         }
 
         Ok(Self { hwnd })

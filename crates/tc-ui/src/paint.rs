@@ -227,6 +227,10 @@ pub fn word_bounds_utf16(text: &str, utf16_pos: u32) -> (u32, u32) {
     (spans[left_idx].0, spans[right_idx].1)
 }
 
+/// `D2DERR_RECREATE_TARGET` (`0x8899000C`) — signals the caller to rebuild the render target.
+const D2DERR_RECREATE_TARGET_HRESULT: windows::core::HRESULT =
+    windows::core::HRESULT(0x8899_000C_u32 as i32);
+
 /// Draws the palette onto a window in crisp 1:1 DIPs.
 pub struct Renderer {
     target: ID2D1HwndRenderTarget,
@@ -260,6 +264,7 @@ pub struct Renderer {
     logo_arrow: Option<ID2D1PathGeometry>,
     brushes: Vec<(Color, ID2D1SolidColorBrush)>,
     bitmaps: HashMap<String, ID2D1Bitmap>,
+    last_pixel_size: (u32, u32),
 }
 
 impl Renderer {
@@ -514,6 +519,7 @@ impl Renderer {
             logo_arrow,
             brushes: Vec::new(),
             bitmaps: HashMap::new(),
+            last_pixel_size: (1, 1),
         };
         renderer.trim_ellipsis()?;
         Ok(renderer)
@@ -573,14 +579,23 @@ impl Renderer {
     }
 
     /// Tells the target that the window changed size (in physical pixels).
-    pub fn resize(&self, width: u32, height: u32) {
+    /// Returns `true` when the underlying render target was actually resized.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+        let clamped = (width.max(1), height.max(1));
+        if self.last_pixel_size == clamped {
+            return false;
+        }
         let size = D2D_SIZE_U {
-            width: width.max(1),
-            height: height.max(1),
+            width: clamped.0,
+            height: clamped.1,
         };
         unsafe {
-            let _ = self.target.Resize(&size);
+            if self.target.Resize(&size).is_ok() {
+                self.last_pixel_size = clamped;
+                return true;
+            }
         }
+        false
     }
 
     fn brush(&mut self, color: Color) -> Option<ID2D1SolidColorBrush> {
@@ -634,7 +649,13 @@ impl Renderer {
     }
 
     /// Draws the complete Raycast/Tinycast-inspired palette in pure 1:1 DIPs.
-    pub fn draw(&mut self, model: &Model, theme: &Theme, detail_state: &mut DetailTextState) {
+    /// Returns `false` if the Direct2D render target was lost and must be recreated.
+    pub fn draw(
+        &mut self,
+        model: &Model,
+        theme: &Theme,
+        detail_state: &mut DetailTextState,
+    ) -> bool {
         let metrics = theme.metrics;
         let size = unsafe { self.target.GetSize() };
         let width = size.width;
@@ -730,10 +751,13 @@ impl Renderer {
                 self.draw_action_menu(menu, theme, width, height);
             }
 
-            unsafe {
-                let _ = self.target.EndDraw(None, None);
-            }
-            return;
+            return unsafe {
+                match self.target.EndDraw(None, None) {
+                    Ok(()) => true,
+                    Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT => false,
+                    Err(_) => true,
+                }
+            };
         }
 
         // 1. Header leading control: clickable `←` back button on sub-screens,
@@ -769,10 +793,13 @@ impl Renderer {
             && model.grid.is_none()
         {
             detail_state.reset();
-            unsafe {
-                let _ = self.target.EndDraw(None, None);
-            }
-            return;
+            return unsafe {
+                match self.target.EndDraw(None, None) {
+                    Ok(()) => true,
+                    Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT => false,
+                    Err(_) => true,
+                }
+            };
         }
 
         // Full-width subtle header divider hairline (inset 1px from native window border).
@@ -988,7 +1015,11 @@ impl Renderer {
         // hardware-antialiased rounded 1px outer frame cleanly; drawing a square
         // Direct2D rectangle here would cause a double-border/corner artifact.
         unsafe {
-            let _ = self.target.EndDraw(None, None);
+            match self.target.EndDraw(None, None) {
+                Ok(()) => true,
+                Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT => false,
+                Err(_) => true,
+            }
         }
     }
 

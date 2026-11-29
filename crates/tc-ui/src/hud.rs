@@ -1,65 +1,113 @@
 //! Floating translucent Raycast-style HUD pill (`"Copied to Clipboard"`,
 //! `"Pinned"`, `"Left Half"`, etc.) rendered via pure Win32 + Direct2D.
 //!
-//! Spawns on a short-lived non-blocking worker thread with `WS_EX_NOACTIVATE |
-//! WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` so it never steals
-//! keyboard focus or blocks mouse clicks, then fades away cleanly after 1.25s.
+//! Uses a 32-bit premultiplied BGRA offscreen DIB painted once with Direct2D
+//! (`ID2D1DCRenderTarget`) and presented atomically via `UpdateLayeredWindow`
+//! before the window is ever revealed — eliminating first-frame flashes, DWM
+//! layered-swapchain flicker, and overlapping-toast strobing while animating
+//! opacity smoothly on the GPU compositor.
 
 use std::ffi::c_void;
-use std::time::Duration;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Instant;
 
-use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::{
-    Common::{
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
-    },
-    D2D1CreateFactory, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT,
+    Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F},
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
-};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
+    MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOWNOACTIVATE, WM_CREATE,
-    WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, IsWindow, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW,
+    GWLP_USERDATA, MSG, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_NCCREATE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
-const HUD_TIMER_CLOSE: usize = 1;
-const HUD_LIFETIME_MS: u32 = 1250;
+const HUD_TIMER_ANIM: usize = 1;
+const HUD_ANIM_INTERVAL_MS: u32 = 16;
+
+/// Smooth GPU-composited lifecycle (ms): fast crisp fade-in, readable hold, clean dissolve.
+const HUD_FADE_IN_MS: u64 = 90;
+const HUD_HOLD_MS: u64 = 1050;
+const HUD_FADE_OUT_MS: u64 = 180;
+const HUD_TOTAL_MS: u64 = HUD_FADE_IN_MS + HUD_HOLD_MS + HUD_FADE_OUT_MS;
+
+/// Compact capsule geometry in DIPs (sleeker & smaller than legacy 44 DIP brick).
+const HUD_HEIGHT_DIP: f32 = 32.0;
+const HUD_MIN_WIDTH_DIP: f32 = 84.0;
+const HUD_MAX_WIDTH_DIP: f32 = 290.0;
+const HUD_HORIZONTAL_PAD_DIP: f32 = 14.0;
+const HUD_FONT_SIZE_DIP: f32 = 12.0;
+const HUD_BOTTOM_OFFSET_DIP: f32 = 62.0;
+
+/// Transparent shadow halo margin around the capsule inside the layered DIB (in DIPs).
+const SHADOW_PAD_X_DIP: f32 = 8.0;
+const SHADOW_PAD_TOP_DIP: f32 = 6.0;
+const SHADOW_PAD_BOTTOM_DIP: f32 = 12.0;
+
+/// Tracks the currently visible HUD window so rapid consecutive toasts replace
+/// cleanly instead of overlapping and strobing at the same screen coordinates.
+static ACTIVE_HUD_HWND: AtomicIsize = AtomicIsize::new(0);
 
 struct HudState {
-    text: String,
-    dark: bool,
-    dpi: f32,
-    width_dip: f32,
-    height_dip: f32,
+    started_at: Instant,
+    last_alpha: u8,
+}
+
+/// Compute the compact capsule width in DIPs from the measured DirectWrite text width.
+pub(crate) fn hud_pill_width_dip(measured_text_w: f32) -> f32 {
+    (measured_text_w.ceil() + HUD_HORIZONTAL_PAD_DIP * 2.0)
+        .clamp(HUD_MIN_WIDTH_DIP, HUD_MAX_WIDTH_DIP)
+}
+
+/// Compute global opacity (`0..=255`) for `elapsed_ms`, or `None` once the HUD should close.
+pub(crate) fn hud_alpha_for_elapsed(elapsed_ms: u64) -> Option<u8> {
+    if elapsed_ms >= HUD_TOTAL_MS {
+        return None;
+    }
+    let opacity = if elapsed_ms < HUD_FADE_IN_MS {
+        let t = (elapsed_ms as f32 / HUD_FADE_IN_MS as f32).clamp(0.0, 1.0);
+        // Smooth ease-out cubic fade-in starting from subtle non-zero visibility.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        0.15 + 0.85 * eased
+    } else if elapsed_ms < HUD_FADE_IN_MS + HUD_HOLD_MS {
+        1.0
+    } else {
+        let out_ms = elapsed_ms - (HUD_FADE_IN_MS + HUD_HOLD_MS);
+        let t = (out_ms as f32 / HUD_FADE_OUT_MS as f32).clamp(0.0, 1.0);
+        // Smooth ease-in-out dissolve.
+        1.0 - t * t * (3.0 - 2.0 * t)
+    };
+    Some((opacity * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
 /// Show a brief floating HUD pill near the lower center of the active monitor.
 ///
-/// Non-blocking, focus-safe, and click-through.
+/// Non-blocking, focus-safe, click-through, and zero-flicker.
 pub fn show_hud(message: impl Into<String>, dark: bool) {
     let text = message.into();
     if text.trim().is_empty() {
@@ -72,11 +120,23 @@ pub fn show_hud(message: impl Into<String>, dark: bool) {
         });
 }
 
+fn dismiss_previous_hud(except_raw: isize) {
+    let prev = ACTIVE_HUD_HWND.load(Ordering::SeqCst);
+    if prev != 0 && prev != except_raw {
+        let prev_hwnd = HWND(prev as *mut c_void);
+        unsafe {
+            if IsWindow(Some(prev_hwnd)).as_bool() {
+                let _ = PostMessageW(Some(prev_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 fn run_hud_window(text: String, dark: bool) -> Result<(), String> {
     let instance = unsafe { HINSTANCE(GetModuleHandleW(None).map_err(|e| e.to_string())?.0) };
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: Default::default(),
         lpfnWndProc: Some(hud_wnd_proc),
         hInstance: instance,
         lpszClassName: w!("YalHudPill"),
@@ -102,26 +162,135 @@ fn run_hud_window(text: String, dark: bool) -> Result<(), String> {
     } as f32;
     let scale = dpi / 96.0;
 
-    let char_count = text.chars().count() as f32;
-    let width_dip = (char_count * 7.6 + 52.0).clamp(160.0, 380.0);
-    let height_dip = 44.0_f32;
-    let width_px = (width_dip * scale).round() as i32;
-    let height_px = (height_dip * scale).round() as i32;
+    let d2d_factory: ID2D1Factory = unsafe {
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+            .map_err(|e| format!("D2D factory failed: {e}"))?
+    };
+    let dwrite: IDWriteFactory = unsafe {
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+            .map_err(|e| format!("DWrite factory failed: {e}"))?
+    };
+
+    let fmt = unsafe {
+        dwrite
+            .CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                HUD_FONT_SIZE_DIP,
+                w!("en-us"),
+            )
+            .map_err(|e| format!("DWrite format failed: {e}"))?
+    };
+    unsafe {
+        let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+            let _ = fmt.SetTrimming(&trimming, &sign);
+        }
+    }
+
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let measured_w = unsafe {
+        dwrite
+            .CreateTextLayout(&wide, &fmt, HUD_MAX_WIDTH_DIP * 2.0, HUD_HEIGHT_DIP)
+            .ok()
+            .and_then(|layout| {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                layout
+                    .GetMetrics(&mut m)
+                    .ok()
+                    .map(|()| m.widthIncludingTrailingWhitespace)
+            })
+            .unwrap_or_else(|| text.chars().count() as f32 * 6.8)
+    };
+
+    let pill_w_dip = hud_pill_width_dip(measured_w);
+    let pill_h_dip = HUD_HEIGHT_DIP;
+    let total_w_dip = pill_w_dip + SHADOW_PAD_X_DIP * 2.0;
+    let total_h_dip = pill_h_dip + SHADOW_PAD_TOP_DIP + SHADOW_PAD_BOTTOM_DIP;
+
+    let total_w_px = (total_w_dip * scale).round().max(1.0) as i32;
+    let total_h_px = (total_h_dip * scale).round().max(1.0) as i32;
 
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
-    let x = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width_px) / 2;
-    let y = info.rcWork.bottom - height_px - (72.0 * scale).round() as i32;
+    let x = info.rcWork.left + (info.rcWork.right - info.rcWork.left - total_w_px) / 2;
+    let pill_bottom_y = info.rcWork.bottom - (HUD_BOTTOM_OFFSET_DIP * scale).round() as i32;
+    let y = pill_bottom_y - ((pill_h_dip + SHADOW_PAD_TOP_DIP) * scale).round() as i32;
 
+    // Render the entire capsule + soft shadow + crisp grayscale text into an
+    // offscreen 32-bit premultiplied BGRA DIB BEFORE creating or showing the window.
+    let mem_dc = unsafe { CreateCompatibleDC(None) };
+    if mem_dc.is_invalid() {
+        return Err("CreateCompatibleDC failed".to_string());
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: total_w_px,
+            biHeight: -total_h_px, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let dib =
+        match unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
+            Ok(bmp) => bmp,
+            Err(err) => {
+                unsafe {
+                    let _ = DeleteDC(mem_dc);
+                }
+                return Err(format!("CreateDIBSection failed: {err}"));
+            }
+        };
+    let old_obj = unsafe { SelectObject(mem_dc, dib.into()) };
+
+    let render_res = unsafe {
+        render_hud_to_dc(
+            &d2d_factory,
+            &dwrite,
+            &fmt,
+            &wide,
+            mem_dc,
+            total_w_px,
+            total_h_px,
+            dpi,
+            pill_w_dip,
+            pill_h_dip,
+            dark,
+        )
+    };
+    if let Err(err) = render_res {
+        unsafe {
+            let _ = SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem_dc);
+        }
+        return Err(err);
+    }
+
+    // Close any previous HUD before presenting the new one so toasts never stack.
+    dismiss_previous_hud(0);
+
+    let initial_alpha = hud_alpha_for_elapsed(0).unwrap_or(255);
     let state_ptr = Box::into_raw(Box::new(HudState {
-        text,
-        dark,
-        dpi,
-        width_dip,
-        height_dip,
+        started_at: Instant::now(),
+        last_alpha: initial_alpha,
     }));
 
     let hwnd = match unsafe {
@@ -132,8 +301,8 @@ fn run_hud_window(text: String, dark: bool) -> Result<(), String> {
             WS_POPUP,
             x,
             y,
-            width_px,
-            height_px,
+            total_w_px,
+            total_h_px,
             None,
             None,
             Some(instance),
@@ -143,53 +312,255 @@ fn run_hud_window(text: String, dark: bool) -> Result<(), String> {
         Ok(hwnd) => hwnd,
         Err(err) => {
             unsafe {
+                let _ = SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(dib.into());
+                let _ = DeleteDC(mem_dc);
                 drop(Box::from_raw(state_ptr));
             }
             return Err(err.to_string());
         }
     };
 
+    let prev = ACTIVE_HUD_HWND.swap(hwnd.0 as isize, Ordering::SeqCst);
+    if prev != 0 && prev != hwnd.0 as isize {
+        let prev_hwnd = HWND(prev as *mut c_void);
+        unsafe {
+            if IsWindow(Some(prev_hwnd)).as_bool() {
+                let _ = PostMessageW(Some(prev_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     unsafe {
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
+        let pt_dst = POINT { x, y };
+        let size = SIZE {
+            cx: total_w_px,
+            cy: total_h_px,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: initial_alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
             hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const c_void,
-            std::mem::size_of_val(&corner) as u32,
+            None,
+            Some(&pt_dst),
+            Some(&size),
+            Some(mem_dc),
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
         );
-        let dark_flag = BOOL::from(dark);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_flag as *const _ as *const c_void,
-            std::mem::size_of_val(&dark_flag) as u32,
-        );
-        let _ = SetLayeredWindowAttributes(
-            hwnd,
-            windows::Win32::Foundation::COLORREF(0),
-            238,
-            LWA_ALPHA,
-        );
-        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            width_px,
-            height_px,
-            windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-        );
+
+        // Bitmap is now committed to DWM; release GDI resources immediately.
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetTimer(Some(hwnd), HUD_TIMER_CLOSE, HUD_LIFETIME_MS, None);
+        let _ = SetTimer(Some(hwnd), HUD_TIMER_ANIM, HUD_ANIM_INTERVAL_MS, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = Duration::from_millis(0);
         drop(Box::from_raw(state_ptr));
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_hud_to_dc(
+    factory: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    fmt: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
+    wide_text: &[u16],
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    total_w_px: i32,
+    total_h_px: i32,
+    dpi: f32,
+    pill_w_dip: f32,
+    pill_h_dip: f32,
+    dark: bool,
+) -> Result<(), String> {
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: dpi,
+        dpiY: dpi,
+        usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let target: ID2D1DCRenderTarget = factory
+        .CreateDCRenderTarget(&props)
+        .map_err(|e| format!("CreateDCRenderTarget failed: {e}"))?;
+    let bind_rc = RECT {
+        left: 0,
+        top: 0,
+        right: total_w_px,
+        bottom: total_h_px,
+    };
+    target
+        .BindDC(mem_dc, &bind_rc)
+        .map_err(|e| format!("BindDC failed: {e}"))?;
+
+    target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    // Grayscale antialiasing guarantees crisp, halo-free alpha on premultiplied layered windows.
+    target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+    let left = SHADOW_PAD_X_DIP;
+    let top = SHADOW_PAD_TOP_DIP;
+    let right = left + pill_w_dip;
+    let bottom = top + pill_h_dip;
+    let radius = pill_h_dip * 0.5;
+
+    let clear = D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    let bg = if dark {
+        D2D1_COLOR_F {
+            r: 0.11,
+            g: 0.11,
+            b: 0.125,
+            a: 0.94,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.985,
+            g: 0.985,
+            b: 0.99,
+            a: 0.96,
+        }
+    };
+    let border_col = if dark {
+        D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.15,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.08,
+            b: 0.12,
+            a: 0.12,
+        }
+    };
+    let fg_col = if dark {
+        D2D1_COLOR_F {
+            r: 0.96,
+            g: 0.965,
+            b: 0.985,
+            a: 1.0,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.09,
+            g: 0.10,
+            b: 0.13,
+            a: 1.0,
+        }
+    };
+
+    target.BeginDraw();
+    target.Clear(Some(&clear));
+
+    // Soft 3-layer feathered drop shadow under the capsule.
+    let shadow_layers: [(f32, f32, f32); 3] = if dark {
+        [(5.0, 4.0, 0.06), (3.0, 2.5, 0.10), (1.2, 1.0, 0.16)]
+    } else {
+        [(5.0, 4.0, 0.03), (3.0, 2.5, 0.055), (1.2, 1.0, 0.09)]
+    };
+    for (spread, dy, alpha) in shadow_layers {
+        let shadow_col = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: alpha,
+        };
+        if let Ok(brush) = target.CreateSolidColorBrush(&shadow_col, None) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: left - spread * 0.45,
+                    top: top + dy - spread * 0.25,
+                    right: right + spread * 0.45,
+                    bottom: bottom + dy + spread * 0.55,
+                },
+                radiusX: radius + spread * 0.45,
+                radiusY: radius + spread * 0.45,
+            };
+            target.FillRoundedRectangle(&rr, &brush);
+        }
+    }
+
+    // Crisp translucent capsule fill + hairline rim.
+    if let Ok(bg_brush) = target.CreateSolidColorBrush(&bg, None) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        target.FillRoundedRectangle(&rr, &bg_brush);
+    }
+    if let Ok(border_brush) = target.CreateSolidColorBrush(&border_col, None) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: left + 0.5,
+                top: top + 0.5,
+                right: right - 0.5,
+                bottom: bottom - 0.5,
+            },
+            radiusX: (radius - 0.5).max(1.0),
+            radiusY: (radius - 0.5).max(1.0),
+        };
+        target.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+    }
+
+    // Centered crisp text.
+    let text_box_w = (pill_w_dip - HUD_HORIZONTAL_PAD_DIP * 1.4).max(20.0);
+    if let (Ok(layout), Ok(fg_brush)) = (
+        dwrite.CreateTextLayout(wide_text, fmt, text_box_w, pill_h_dip),
+        target.CreateSolidColorBrush(&fg_col, None),
+    ) {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let text_h = if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.height
+        } else {
+            16.0
+        };
+        let text_x = left + (pill_w_dip - text_box_w) * 0.5;
+        let text_y = top + (pill_h_dip - text_h) * 0.5 - 0.5;
+        target.DrawTextLayout(
+            Vector2 {
+                X: text_x,
+                Y: text_y,
+            },
+            &layout,
+            &fg_brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+    }
+
+    target
+        .EndDraw(None, None)
+        .map_err(|e| format!("HUD EndDraw failed: {e}"))?;
     Ok(())
 }
 
@@ -209,23 +580,55 @@ unsafe extern "system" fn hud_wnd_proc(
         return DefWindowProcW(hwnd, message, wparam, lparam);
     }
     match message {
-        WM_CREATE => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
+        WM_CLOSE => {
+            let _ = KillTimer(Some(hwnd), HUD_TIMER_ANIM);
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
-            if wparam.0 == HUD_TIMER_CLOSE {
-                let _ = KillTimer(Some(hwnd), HUD_TIMER_CLOSE);
-                let _ = DestroyWindow(hwnd);
+            if wparam.0 == HUD_TIMER_ANIM {
+                let state = &mut *ptr;
+                let elapsed = state.started_at.elapsed().as_millis() as u64;
+                match hud_alpha_for_elapsed(elapsed) {
+                    Some(alpha) => {
+                        if alpha != state.last_alpha {
+                            state.last_alpha = alpha;
+                            let blend = BLENDFUNCTION {
+                                BlendOp: AC_SRC_OVER as u8,
+                                BlendFlags: 0,
+                                SourceConstantAlpha: alpha,
+                                AlphaFormat: AC_SRC_ALPHA as u8,
+                            };
+                            let _ = UpdateLayeredWindow(
+                                hwnd,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                COLORREF(0),
+                                Some(&blend),
+                                ULW_ALPHA,
+                            );
+                        }
+                    }
+                    None => {
+                        let _ = KillTimer(Some(hwnd), HUD_TIMER_ANIM);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
             }
             LRESULT(0)
         }
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let _ = BeginPaint(hwnd, &mut ps);
-            paint_hud(hwnd, &*ptr);
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
         WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), HUD_TIMER_ANIM);
+            let _ = ACTIVE_HUD_HWND.compare_exchange(
+                hwnd.0 as isize,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);
             LRESULT(0)
@@ -234,131 +637,28 @@ unsafe extern "system" fn hud_wnd_proc(
     }
 }
 
-unsafe fn paint_hud(hwnd: HWND, state: &HudState) {
-    let Ok(factory): Result<ID2D1Factory, _> =
-        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-    else {
-        return;
-    };
-    let Ok(dwrite): Result<IDWriteFactory, _> = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-    else {
-        return;
-    };
-    let scale = state.dpi / 96.0;
-    let props = D2D1_RENDER_TARGET_PROPERTIES {
-        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: state.dpi,
-        dpiY: state.dpi,
-        usage: D2D1_RENDER_TARGET_USAGE_NONE,
-        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-    };
-    let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-        hwnd,
-        pixelSize: D2D_SIZE_U {
-            width: (state.width_dip * scale).round().max(1.0) as u32,
-            height: (state.height_dip * scale).round().max(1.0) as u32,
-        },
-        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-    };
-    let Ok(target) = factory.CreateHwndRenderTarget(&props, &hwnd_props) else {
-        return;
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let bg = if state.dark {
-        D2D1_COLOR_F {
-            r: 0.125,
-            g: 0.125,
-            b: 0.125,
-            a: 1.0,
-        }
-    } else {
-        D2D1_COLOR_F {
-            r: 0.97,
-            g: 0.97,
-            b: 0.97,
-            a: 1.0,
-        }
-    };
-    let border_col = if state.dark {
-        D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.16,
-        }
-    } else {
-        D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.14,
-        }
-    };
-    let fg_col = if state.dark {
-        D2D1_COLOR_F {
-            r: 0.96,
-            g: 0.96,
-            b: 0.98,
-            a: 1.0,
-        }
-    } else {
-        D2D1_COLOR_F {
-            r: 0.09,
-            g: 0.10,
-            b: 0.12,
-            a: 1.0,
-        }
-    };
-
-    target.BeginDraw();
-    target.Clear(Some(&bg));
-
-    if let Ok(border_brush) = target.CreateSolidColorBrush(&border_col, None) {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: state.width_dip - 0.5,
-                bottom: state.height_dip - 0.5,
-            },
-            radiusX: 10.0,
-            radiusY: 10.0,
-        };
-        target.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+    #[test]
+    fn hud_pill_width_clamps_to_compact_bounds() {
+        assert_eq!(hud_pill_width_dip(20.0), HUD_MIN_WIDTH_DIP);
+        assert_eq!(hud_pill_width_dip(100.0), 128.0);
+        assert_eq!(hud_pill_width_dip(500.0), HUD_MAX_WIDTH_DIP);
     }
 
-    if let (Ok(fmt), Ok(fg_brush)) = (
-        dwrite.CreateTextFormat(
-            w!("Segoe UI"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.5,
-            w!("en-us"),
-        ),
-        target.CreateSolidColorBrush(&fg_col, None),
-    ) {
-        let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        let wide: Vec<u16> = state.text.encode_utf16().collect();
-        if let Ok(layout) =
-            dwrite.CreateTextLayout(&wide, &fmt, state.width_dip - 20.0, state.height_dip)
-        {
-            target.DrawTextLayout(
-                Vector2 {
-                    X: 10.0,
-                    Y: (state.height_dip - 19.0) / 2.0,
-                },
-                &layout,
-                &fg_brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
-        }
+    #[test]
+    fn hud_alpha_fades_in_holds_and_fades_out_cleanly() {
+        let a0 = hud_alpha_for_elapsed(0).expect("initial alpha");
+        let a_mid_in = hud_alpha_for_elapsed(HUD_FADE_IN_MS / 2).expect("fade-in alpha");
+        let a_hold = hud_alpha_for_elapsed(HUD_FADE_IN_MS + 100).expect("hold alpha");
+        let a_mid_out = hud_alpha_for_elapsed(HUD_FADE_IN_MS + HUD_HOLD_MS + HUD_FADE_OUT_MS / 2)
+            .expect("fade-out alpha");
+        assert!(a0 > 0 && a0 < a_mid_in);
+        assert!(a_mid_in < a_hold);
+        assert_eq!(a_hold, 255);
+        assert!(a_mid_out > 0 && a_mid_out < 255);
+        assert_eq!(hud_alpha_for_elapsed(HUD_TOTAL_MS), None);
     }
-    let _ = target.EndDraw(None, None);
 }

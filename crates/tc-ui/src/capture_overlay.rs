@@ -47,12 +47,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, PostQuitMessage,
     RegisterClassExW, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    TranslateMessage, ASFW_ANY, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST,
-    IDC_CROSS, MSG, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    TranslateMessage, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_CROSS, MSG,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -771,7 +770,7 @@ pub fn run_capture_overlay(
     let cursor_handle = unsafe { LoadCursorW(None, IDC_CROSS).unwrap_or_default() };
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: Default::default(),
         lpfnWndProc: Some(overlay_wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -866,22 +865,16 @@ pub fn run_capture_overlay(
     // SAFETY: `state_ptr` is owned on this thread until reclaimed below.
     unsafe {
         (*state_ptr).hwnd = hwnd;
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            snapshot.origin_x,
-            snapshot.origin_y,
-            width_i32,
-            height_i32,
-            SWP_SHOWWINDOW,
-        );
     }
 
     match OverlayGraphics::new(hwnd, snapshot) {
         Ok(graphics) => {
+            // Paint the frozen desktop screenshot BEFORE revealing the overlay window so
+            // Windows never flashes a black/blank fullscreen frame on launch.
             // SAFETY: Single-threaded ownership of `state_ptr` on the overlay UI thread.
             unsafe {
                 (*state_ptr).graphics = Some(graphics);
+                paint_overlay(&*state_ptr);
             }
         }
         Err(err) => {
@@ -898,8 +891,17 @@ pub fn run_capture_overlay(
         }
     }
 
-    // SAFETY: Focus the overlay window, trigger initial render, and run modal message loop.
+    // SAFETY: Reveal the already-painted overlay, focus it, and run the modal message loop.
     unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            snapshot.origin_x,
+            snapshot.origin_y,
+            width_i32,
+            height_i32,
+            SWP_SHOWWINDOW,
+        );
         focus_overlay_window(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
 

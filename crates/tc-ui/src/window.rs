@@ -18,7 +18,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
     InvalidateRect, MonitorFromPoint, MonitorFromRect, ScreenToClient, SetBkColor, SetTextColor,
-    HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, PAINTSTRUCT,
+    UpdateWindow, ValidateRect, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -40,17 +41,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetParent,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA,
-    GWLP_WNDPROC, HHOOK, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MINMAXINFO, MSG,
-    MSLLHOOKSTRUCT, PM_REMOVE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_CREATE,
+    UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HHOOK,
+    HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MINMAXINFO, MSG, MSLLHOOKSTRUCT,
+    PM_REMOVE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_CREATE,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST,
@@ -208,6 +209,9 @@ struct State {
     detail_text: DetailTextState,
     editor_active: bool,
     editor_seed: Option<(String, String)>,
+    last_placeholder: String,
+    last_edit_rect: Option<(i32, i32, i32, i32)>,
+    last_editor_rect: Option<(i32, i32, i32, i32)>,
     field_brush: Option<HBRUSH>,
     last_blur_dismiss: Option<Instant>,
     last_shown_at: Option<Instant>,
@@ -332,7 +336,7 @@ impl Palette {
 
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_procedure),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -368,6 +372,9 @@ impl Palette {
             detail_text: DetailTextState::default(),
             editor_active: false,
             editor_seed: None,
+            last_placeholder: String::new(),
+            last_edit_rect: None,
+            last_editor_rect: None,
             field_brush: None,
             last_blur_dismiss: None,
             last_shown_at: None,
@@ -462,13 +469,13 @@ impl Palette {
         };
         unsafe {
             cancel_detail_drag_if_needed(self.state);
-        }
-        resize_window_rect(hwnd, metrics, target_h);
-        unsafe {
             let hidden = !IsWindowVisible(hwnd).as_bool();
             sync_editor_control(self.state, hwnd, metrics, hidden);
+            let resized = resize_window_rect(hwnd, metrics, target_h);
+            if !resized || hidden {
+                self.repaint();
+            }
         }
-        self.repaint();
     }
 
     pub fn repaint(&self) {
@@ -604,6 +611,7 @@ unsafe extern "system" fn window_procedure(
                 WS_CHILD
                     | WS_VISIBLE
                     | WS_TABSTOP
+                    | WS_CLIPSIBLINGS
                     | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
                     | WINDOW_STYLE(ES_LEFT as u32),
                 0,
@@ -632,6 +640,7 @@ unsafe extern "system" fn window_procedure(
                 state.edit = edit;
                 state.font = Some(font);
                 state.edit_proc = previous;
+                state.last_placeholder = placeholder;
             }
 
             let editor_edit = CreateWindowExW(
@@ -640,6 +649,7 @@ unsafe extern "system" fn window_procedure(
                 PCWSTR::null(),
                 WS_CHILD
                     | WS_TABSTOP
+                    | WS_CLIPSIBLINGS
                     | WS_VSCROLL
                     | WINDOW_STYLE(ES_MULTILINE as u32)
                     | WINDOW_STYLE(ES_WANTRETURN as u32)
@@ -732,7 +742,9 @@ unsafe extern "system" fn window_procedure(
             if let Some(old) = old_editor_font {
                 let _ = DeleteObject(old.into());
             }
-            resize_window_rect_for_dpi(hwnd, metrics, layout.window_height, dpi as f32);
+            (*state_ptr).last_edit_rect = None;
+            (*state_ptr).last_editor_rect = None;
+            let _ = resize_window_rect_for_dpi(hwnd, metrics, layout.window_height, dpi as f32);
             let width_px = ((metrics.width * (dpi as f32 / 96.0)).round()) as i32;
             let (has_badge, inline_pill_w) = {
                 let state = &*state_ptr;
@@ -741,8 +753,17 @@ unsafe extern "system" fn window_procedure(
                     inline_arg_pill_width(&state.model),
                 )
             };
-            place_field_rect(hwnd, edit, metrics, width_px, has_badge, inline_pill_w);
+            place_field_rect(
+                state_ptr,
+                hwnd,
+                edit,
+                metrics,
+                width_px,
+                has_badge,
+                inline_pill_w,
+            );
             place_editor_rect(
+                state_ptr,
                 hwnd,
                 editor_edit,
                 metrics,
@@ -757,12 +778,23 @@ unsafe extern "system" fn window_procedure(
             let width = (lparam.0 & 0xffff) as u32;
             let height = ((lparam.0 >> 16) & 0xffff) as u32;
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-            let (edit, editor_edit, metrics, has_badge, inline_pill_w, list_top, list_bottom) = {
+            let (
+                edit,
+                editor_edit,
+                metrics,
+                has_badge,
+                inline_pill_w,
+                list_top,
+                list_bottom,
+                target_resized,
+            ) = {
                 let state = &mut *state_ptr;
-                if let Some(renderer) = state.renderer.as_ref() {
+                let resized = if let Some(renderer) = state.renderer.as_mut() {
                     renderer.set_dpi(dpi);
-                    renderer.resize(width, height);
-                }
+                    renderer.resize(width, height)
+                } else {
+                    false
+                };
                 let m = state.theme.metrics;
                 let layout = state.model.layout(m);
                 (
@@ -773,10 +805,20 @@ unsafe extern "system" fn window_procedure(
                     inline_arg_pill_width(&state.model),
                     layout.list_top,
                     layout.list_bottom,
+                    resized,
                 )
             };
-            place_field_rect(hwnd, edit, metrics, width as i32, has_badge, inline_pill_w);
+            place_field_rect(
+                state_ptr,
+                hwnd,
+                edit,
+                metrics,
+                width as i32,
+                has_badge,
+                inline_pill_w,
+            );
             place_editor_rect(
+                state_ptr,
                 hwnd,
                 editor_edit,
                 metrics,
@@ -784,6 +826,12 @@ unsafe extern "system" fn window_procedure(
                 list_top,
                 list_bottom,
             );
+            // Repaint synchronously inside WM_SIZE when visible so DWM never
+            // composites a cleared/unpainted backbuffer right after resize().
+            if target_resized && width > 0 && height > 0 && IsWindowVisible(hwnd).as_bool() {
+                paint_palette_now(state_ptr);
+                let _ = ValidateRect(Some(hwnd), None);
+            }
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -802,18 +850,8 @@ unsafe extern "system" fn window_procedure(
         WM_PAINT => {
             let mut paint = std::mem::zeroed::<PAINTSTRUCT>();
             let _ = BeginPaint(hwnd, &mut paint);
-            let release_capture = {
-                let state = &mut *state_ptr;
-                let was_dragging = state.detail_text.dragging;
-                if let Some(renderer) = state.renderer.as_mut() {
-                    renderer.draw(&state.model, &state.theme, &mut state.detail_text);
-                }
-                was_dragging && !state.detail_text.dragging
-            };
+            paint_palette_now(state_ptr);
             let _ = EndPaint(hwnd, &paint);
-            if release_capture {
-                let _ = ReleaseCapture();
-            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -1195,16 +1233,18 @@ unsafe extern "system" fn window_procedure(
                     }
                 };
                 if let Some(id) = action_id {
-                    dispatch(state_ptr, PaletteEvent::ActionMenuActivated(id));
+                    let _ = dispatch(state_ptr, PaletteEvent::ActionMenuActivated(id));
                 } else {
                     let target_h = {
                         let state = &mut *state_ptr;
                         let _ = state.model.action_menu.take();
                         state.model.layout(metrics).window_height
                     };
-                    resize_window_rect(hwnd, metrics, target_h);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    dispatch(state_ptr, PaletteEvent::ActionMenuDismissed);
+                    let resized = resize_window_rect(hwnd, metrics, target_h);
+                    if !resized {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    let _ = dispatch(state_ptr, PaletteEvent::ActionMenuDismissed);
                 }
                 return LRESULT(0);
             }
@@ -1238,10 +1278,11 @@ unsafe extern "system" fn window_procedure(
             };
             if let Some(index) = clicked {
                 if (*state_ptr).model.click_selects_only {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    dispatch(state_ptr, PaletteEvent::SelectionChanged(index));
+                    if !dispatch(state_ptr, PaletteEvent::SelectionChanged(index)) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 } else {
-                    dispatch(state_ptr, PaletteEvent::Activated(index));
+                    let _ = dispatch(state_ptr, PaletteEvent::Activated(index));
                 }
             }
             LRESULT(0)
@@ -1376,30 +1417,40 @@ unsafe extern "system" fn window_procedure(
             LRESULT(0)
         }
         WM_APP_UP => {
-            let (notify_sel, new_sel) = {
+            let (changed, notify_sel, new_sel) = {
                 let state = &mut *state_ptr;
                 if let Some(menu) = state.model.action_menu.as_mut() {
+                    let prev = menu.selected;
                     menu.select_previous();
-                    (false, 0)
+                    (menu.selected != prev, false, 0)
                 } else {
                     let prev = active_selected_index(&state.model);
-                    if let Some(grid) = state.model.grid.as_mut() {
+                    let prev_scroll = state.model.scroll_offset;
+                    let cleared_hover = if let Some(grid) = state.model.grid.as_mut() {
                         grid.select_up();
+                        grid.hovered.take().is_some()
                     } else {
                         state.model.select_previous();
-                    }
+                        false
+                    };
                     let metrics = state.theme.metrics;
                     state.model.ensure_selected_visible(metrics);
                     let next = active_selected_index(&state.model);
                     if next != prev {
                         state.detail_text.selection = None;
                     }
-                    (state.model.detail.is_some() && next != prev, next)
+                    let changed = next != prev
+                        || (state.model.scroll_offset - prev_scroll).abs() > f32::EPSILON
+                        || cleared_hover;
+                    (changed, state.model.detail.is_some() && next != prev, next)
                 }
             };
-            let _ = InvalidateRect(Some(hwnd), None, false);
             if notify_sel {
-                dispatch(state_ptr, PaletteEvent::SelectionChanged(new_sel));
+                if !dispatch(state_ptr, PaletteEvent::SelectionChanged(new_sel)) && changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
@@ -1408,33 +1459,43 @@ unsafe extern "system" fn window_procedure(
                 && (*state_ptr).model.action_menu.is_none()
                 && (*state_ptr).model.grid.is_none();
             if is_compact {
-                dispatch(state_ptr, PaletteEvent::Action(ActionKey::Expand, 0));
+                let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::Expand, 0));
                 return LRESULT(0);
             }
-            let (notify_sel, new_sel) = {
+            let (changed, notify_sel, new_sel) = {
                 let state = &mut *state_ptr;
                 if let Some(menu) = state.model.action_menu.as_mut() {
+                    let prev = menu.selected;
                     menu.select_next();
-                    (false, 0)
+                    (menu.selected != prev, false, 0)
                 } else {
                     let prev = active_selected_index(&state.model);
-                    if let Some(grid) = state.model.grid.as_mut() {
+                    let prev_scroll = state.model.scroll_offset;
+                    let cleared_hover = if let Some(grid) = state.model.grid.as_mut() {
                         grid.select_down();
+                        grid.hovered.take().is_some()
                     } else {
                         state.model.select_next();
-                    }
+                        false
+                    };
                     let metrics = state.theme.metrics;
                     state.model.ensure_selected_visible(metrics);
                     let next = active_selected_index(&state.model);
                     if next != prev {
                         state.detail_text.selection = None;
                     }
-                    (state.model.detail.is_some() && next != prev, next)
+                    let changed = next != prev
+                        || (state.model.scroll_offset - prev_scroll).abs() > f32::EPSILON
+                        || cleared_hover;
+                    (changed, state.model.detail.is_some() && next != prev, next)
                 }
             };
-            let _ = InvalidateRect(Some(hwnd), None, false);
             if notify_sel {
-                dispatch(state_ptr, PaletteEvent::SelectionChanged(new_sel));
+                if !dispatch(state_ptr, PaletteEvent::SelectionChanged(new_sel)) && changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
@@ -1442,10 +1503,19 @@ unsafe extern "system" fn window_procedure(
             let state = &mut *state_ptr;
             if state.model.action_menu.is_none() {
                 if let Some(grid) = state.model.grid.as_mut() {
+                    let prev = grid.selected;
+                    let cleared_hover = grid.hovered.take().is_some();
                     grid.select_left();
+                    let next = grid.selected;
+                    let prev_scroll = state.model.scroll_offset;
                     let metrics = state.theme.metrics;
                     state.model.ensure_selected_visible(metrics);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    if next != prev
+                        || cleared_hover
+                        || (state.model.scroll_offset - prev_scroll).abs() > f32::EPSILON
+                    {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -1454,10 +1524,19 @@ unsafe extern "system" fn window_procedure(
             let state = &mut *state_ptr;
             if state.model.action_menu.is_none() {
                 if let Some(grid) = state.model.grid.as_mut() {
+                    let prev = grid.selected;
+                    let cleared_hover = grid.hovered.take().is_some();
                     grid.select_right();
+                    let next = grid.selected;
+                    let prev_scroll = state.model.scroll_offset;
                     let metrics = state.theme.metrics;
                     state.model.ensure_selected_visible(metrics);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    if next != prev
+                        || cleared_hover
+                        || (state.model.scroll_offset - prev_scroll).abs() > f32::EPSILON
+                    {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -1483,8 +1562,10 @@ unsafe extern "system" fn window_procedure(
                 }
             };
             if let Some((metrics, target_h)) = resize_target {
-                resize_window_rect(hwnd, metrics, target_h);
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                let resized = resize_window_rect(hwnd, metrics, target_h);
+                if !resized {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -1499,11 +1580,13 @@ unsafe extern "system" fn window_procedure(
                 }
             };
             if let Some((metrics, target_h)) = dismissed_menu {
-                resize_window_rect(hwnd, metrics, target_h);
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                dispatch(state_ptr, PaletteEvent::ActionMenuDismissed);
+                let resized = resize_window_rect(hwnd, metrics, target_h);
+                if !resized {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                let _ = dispatch(state_ptr, PaletteEvent::ActionMenuDismissed);
             } else if (*state_ptr).model.editor.is_some() {
-                dispatch(state_ptr, PaletteEvent::Escape);
+                let _ = dispatch(state_ptr, PaletteEvent::Escape);
             } else {
                 handle_escape(state_ptr);
             }
@@ -1699,6 +1782,21 @@ unsafe fn edit_has_selection(hwnd: HWND) -> bool {
     sel_start != sel_end
 }
 
+/// Whether a horizontal arrow press (`←` / `→`) inside the search `EDIT` control
+/// should navigate the 2D Emoji Grid rather than moving the text cursor.
+///
+/// Plain `←`/`→` always navigate the 2D grid even while a search query is typed,
+/// matching `↑`/`↓`. Holding `Shift` (text selection), `Ctrl` (word jump), or
+/// `Alt` (back navigation) keeps native search-field / shortcut semantics intact.
+pub(crate) fn should_forward_grid_horizontal(
+    in_grid: bool,
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+) -> bool {
+    in_grid && !ctrl_down && !shift_down && !alt_down
+}
+
 /// Subclassed edit control: forwards navigation keys, action chords, Vim/Emacs
 /// Alt-motions, Quick-Select `Ctrl+1..9`, and Action Panel filter keys cleanly
 /// while letting Windows handle all normal typing, paste, selection, and IME.
@@ -1763,7 +1861,6 @@ unsafe extern "system" fn edit_procedure(
         let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
         let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
         let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-        let empty_text = GetWindowTextLengthW(hwnd) == 0;
 
         // While the floating Action Panel is open, keep keystrokes scoped to it.
         if menu_open {
@@ -1859,9 +1956,13 @@ unsafe extern "system" fn edit_procedure(
             Some((WM_APP_LEFT, 0))
         } else if alt_down && !ctrl_down && in_grid && (key == VK_L.0 || key == VK_F.0) {
             Some((WM_APP_RIGHT, 0))
-        } else if in_grid && (empty_text || ctrl_down) && key == VK_LEFT.0 {
+        } else if should_forward_grid_horizontal(in_grid, ctrl_down, shift_down, alt_down)
+            && key == VK_LEFT.0
+        {
             Some((WM_APP_LEFT, 0))
-        } else if in_grid && (empty_text || ctrl_down) && key == VK_RIGHT.0 {
+        } else if should_forward_grid_horizontal(in_grid, ctrl_down, shift_down, alt_down)
+            && key == VK_RIGHT.0
+        {
             Some((WM_APP_RIGHT, 0))
         } else if !alt_down {
             match key {
@@ -2048,8 +2149,20 @@ unsafe fn present_palette_window(state_ptr: *mut State, reset_caret: bool) {
     place_window_rect(hwnd, metrics, target_h, custom_origin);
     let dpi = GetDpiForWindow(hwnd).max(96) as f32;
     let width_px = (metrics.width * (dpi / 96.0)).round() as i32;
-    place_field_rect(hwnd, edit, metrics, width_px, has_badge, inline_pill_w);
+    place_field_rect(
+        state_ptr,
+        hwnd,
+        edit,
+        metrics,
+        width_px,
+        has_badge,
+        inline_pill_w,
+    );
     sync_editor_control(state_ptr, hwnd, metrics, true);
+    // Paint the exact fresh model into the Direct2D backbuffer BEFORE revealing
+    // the window so DWM never flashes a blank or stale frame on open.
+    paint_palette_now(state_ptr);
+    let _ = ValidateRect(Some(hwnd), None);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     let in_editor = (*state_ptr).model.editor.is_some();
     let active_focus_hwnd = if in_editor {
@@ -2059,7 +2172,7 @@ unsafe fn present_palette_window(state_ptr: *mut State, reset_caret: bool) {
     };
     bring_to_foreground_and_focus(hwnd, active_focus_hwnd, reset_caret && !in_editor);
     install_outside_click_hook(hwnd);
-    let _ = InvalidateRect(Some(hwnd), None, false);
+    let _ = UpdateWindow(hwnd);
 }
 
 /// Hide the palette window cleanly without triggering `ShowWindow(SW_HIDE)`'s
@@ -2405,9 +2518,43 @@ pub(crate) unsafe fn apply_dwm_chrome(hwnd: HWND, theme: &Theme) {
     );
 }
 
+/// Renders the current palette model into Direct2D immediately, recreating the
+/// render target seamlessly if Windows reports `D2DERR_RECREATE_TARGET`.
+unsafe fn paint_palette_now(state_ptr: *mut State) {
+    let hwnd = (*state_ptr).hwnd;
+    let (ok, release_capture) = {
+        let state = &mut *state_ptr;
+        let was_dragging = state.detail_text.dragging;
+        let ok = if let Some(renderer) = state.renderer.as_mut() {
+            renderer.draw(&state.model, &state.theme, &mut state.detail_text)
+        } else {
+            true
+        };
+        (ok, was_dragging && !state.detail_text.dragging)
+    };
+    if !ok {
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        if let Ok(mut fresh) = Renderer::new(hwnd, dpi) {
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client).is_ok() {
+                let w = (client.right - client.left).max(1) as u32;
+                let h = (client.bottom - client.top).max(1) as u32;
+                let _ = fresh.resize(w, h);
+            }
+            let state = &mut *state_ptr;
+            let _ = fresh.draw(&state.model, &state.theme, &mut state.detail_text);
+            state.renderer = Some(fresh);
+        }
+    }
+    if release_capture {
+        let _ = ReleaseCapture();
+    }
+}
+
 /// Dispatches an event to the app handler without holding `&mut State` across
 /// the callback or any Win32 sizing/visibility calls.
-unsafe fn dispatch(state_ptr: *mut State, event: PaletteEvent) {
+/// Returns `true` if the reply already updated/repainted or closed the palette.
+unsafe fn dispatch(state_ptr: *mut State, event: PaletteEvent) -> bool {
     let reply = invoke_handler(state_ptr, event);
     let (hwnd, edit) = {
         let state = &*state_ptr;
@@ -2415,34 +2562,41 @@ unsafe fn dispatch(state_ptr: *mut State, event: PaletteEvent) {
     };
 
     match reply {
-        PaletteReply::Keep => {}
+        PaletteReply::Keep => false,
         PaletteReply::Update(model) => {
             apply_model_update(state_ptr, hwnd, edit, model);
+            true
         }
         PaletteReply::UpdateWithEdit(text, model) => {
             set_edit_text_silently(state_ptr, &text);
             apply_model_update(state_ptr, hwnd, edit, model);
+            true
         }
         PaletteReply::Navigate(model) => {
             clear_edit_silently(state_ptr);
             apply_model_update(state_ptr, hwnd, edit, model);
+            true
         }
         PaletteReply::UpdateTheme(new_theme, model) => {
             apply_theme_live(state_ptr, *new_theme);
             apply_model_update(state_ptr, hwnd, edit, model);
+            true
         }
         PaletteReply::Close => {
             hide_palette_window(state_ptr, true);
+            true
         }
         PaletteReply::CloseWithHud(message) => {
             let dark = (*state_ptr).theme.appearance == Appearance::Dark;
             hide_palette_window(state_ptr, true);
             crate::hud::show_hud(message, dark);
+            true
         }
         PaletteReply::Quit => {
             uninstall_outside_click_hook();
             (*state_ptr).previous_foreground = None;
             let _ = DestroyWindow(hwnd);
+            true
         }
     }
 }
@@ -2503,14 +2657,16 @@ unsafe fn dispatch_refresh(state_ptr: *mut State) {
             (metrics, target_h)
         };
         cancel_detail_drag_if_needed(state_ptr);
-        resize_window_rect(hwnd, metrics, target_h);
         sync_editor_control(state_ptr, hwnd, metrics, false);
-        let _ = InvalidateRect(Some(hwnd), None, false);
+        let resized = resize_window_rect(hwnd, metrics, target_h);
+        if !resized || !IsWindowVisible(hwnd).as_bool() {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
 unsafe fn apply_model_update(state_ptr: *mut State, hwnd: HWND, edit: HWND, mut model: Model) {
-    let (metrics, placeholder, has_badge, inline_pill_w, target_h) = {
+    let (metrics, placeholder_changed, placeholder, has_badge, inline_pill_w, target_h) = {
         let state = &mut *state_ptr;
         let metrics = state.theme.metrics;
         if model.scroll_offset == 0.0
@@ -2525,20 +2681,45 @@ unsafe fn apply_model_update(state_ptr: *mut State, hwnd: HWND, edit: HWND, mut 
         } else {
             model.placeholder.clone()
         };
+        let placeholder_changed = state.last_placeholder != placeholder;
+        if placeholder_changed {
+            state.last_placeholder = placeholder.clone();
+        }
         let has_badge = model.header_badge.is_some();
         let inline_pill_w = inline_arg_pill_width(&model);
         let target_h = model.layout(metrics).window_height;
         state.model = model;
-        (metrics, placeholder, has_badge, inline_pill_w, target_h)
+        (
+            metrics,
+            placeholder_changed,
+            placeholder,
+            has_badge,
+            inline_pill_w,
+            target_h,
+        )
     };
     cancel_detail_drag_if_needed(state_ptr);
-    set_cue_banner(edit, &placeholder);
-    resize_window_rect(hwnd, metrics, target_h);
+    if placeholder_changed {
+        set_cue_banner(edit, &placeholder);
+    }
     let dpi = GetDpiForWindow(hwnd).max(96) as f32;
     let width_px = (metrics.width * (dpi / 96.0)).round() as i32;
-    place_field_rect(hwnd, edit, metrics, width_px, has_badge, inline_pill_w);
+    place_field_rect(
+        state_ptr,
+        hwnd,
+        edit,
+        metrics,
+        width_px,
+        has_badge,
+        inline_pill_w,
+    );
     sync_editor_control(state_ptr, hwnd, metrics, false);
-    let _ = InvalidateRect(Some(hwnd), None, false);
+    let resized = resize_window_rect(hwnd, metrics, target_h);
+    // When `resize_window_rect` actually changed the visible window height,
+    // `WM_SIZE` already painted the final model synchronously.
+    if !resized || !IsWindowVisible(hwnd).as_bool() {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 /// Synchronizes visibility, text seed, geometry, and keyboard focus between the
@@ -2572,6 +2753,7 @@ unsafe fn sync_editor_control(
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let width_px = (metrics.width * (dpi / 96.0)).round() as i32;
         place_editor_rect(
+            state_ptr,
             hwnd,
             editor_edit,
             metrics,
@@ -2783,6 +2965,16 @@ fn place_window_rect(
     };
 
     unsafe {
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current).is_ok()
+            && current.left == x
+            && current.top == y
+            && (current.right - current.left) == width
+            && (current.bottom - current.top) == height
+            && IsWindowVisible(hwnd).as_bool()
+        {
+            return;
+        }
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -2796,16 +2988,29 @@ fn place_window_rect(
 }
 
 /// Resizes the window to fit its content in exact monitor DPI physical pixels.
-fn resize_window_rect(hwnd: HWND, metrics: Metrics, window_height_dip: f32) {
+/// Returns `true` when the window's physical size actually changed.
+fn resize_window_rect(hwnd: HWND, metrics: Metrics, window_height_dip: f32) -> bool {
     let dpi = unsafe { GetDpiForWindow(hwnd).max(96) } as f32;
-    resize_window_rect_for_dpi(hwnd, metrics, window_height_dip, dpi);
+    resize_window_rect_for_dpi(hwnd, metrics, window_height_dip, dpi)
 }
 
-fn resize_window_rect_for_dpi(hwnd: HWND, metrics: Metrics, window_height_dip: f32, dpi: f32) {
+fn resize_window_rect_for_dpi(
+    hwnd: HWND,
+    metrics: Metrics,
+    window_height_dip: f32,
+    dpi: f32,
+) -> bool {
     let scale = dpi.max(96.0) / 96.0;
     let width = (metrics.width * scale).round() as i32;
     let height = (window_height_dip * scale).round() as i32;
     unsafe {
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current).is_ok()
+            && (current.right - current.left) == width
+            && (current.bottom - current.top) == height
+        {
+            return false;
+        }
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -2815,12 +3020,14 @@ fn resize_window_rect_for_dpi(hwnd: HWND, metrics: Metrics, window_height_dip: f
             height,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        true
     }
 }
 
 /// Vertically centers the single-line Win32 `EDIT` control cleanly inside the
 /// top search header bar, reserving space for an inline `Tab` argument pill if active.
-fn place_field_rect(
+unsafe fn place_field_rect(
+    state_ptr: *mut State,
     hwnd: HWND,
     edit: HWND,
     metrics: Metrics,
@@ -2831,7 +3038,7 @@ fn place_field_rect(
     if edit.0.is_null() {
         return;
     }
-    let dpi = unsafe { GetDpiForWindow(hwnd).max(96) } as f32;
+    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
     let scale = dpi / 96.0;
     let left_dip = metrics.field_inset
         + if inline_pill_w > 0.0 {
@@ -2848,13 +3055,25 @@ fn place_field_rect(
     let top_dip = ((metrics.field_height - edit_h_dip) / 2.0).max(4.0);
     let top = (top_dip * scale).round() as i32;
     let height = (edit_h_dip * scale).round() as i32;
-    unsafe {
-        let _ = SetWindowPos(edit, None, left, top, width, height, SWP_NOZORDER);
+    let rect = (left, top, width, height);
+    if (*state_ptr).last_edit_rect == Some(rect) {
+        return;
     }
+    (*state_ptr).last_edit_rect = Some(rect);
+    let _ = SetWindowPos(
+        edit,
+        None,
+        left,
+        top,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 /// Positions the multi-line `editor_edit` control neatly inside its rounded card frame.
-fn place_editor_rect(
+unsafe fn place_editor_rect(
+    state_ptr: *mut State,
     hwnd: HWND,
     editor_edit: HWND,
     metrics: Metrics,
@@ -2865,7 +3084,7 @@ fn place_editor_rect(
     if editor_edit.0.is_null() {
         return;
     }
-    let dpi = unsafe { GetDpiForWindow(hwnd).max(96) } as f32;
+    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
     let scale = dpi / 96.0;
     let pad = metrics.padding;
     let left = ((pad + 12.0) * scale).round() as i32;
@@ -2874,9 +3093,20 @@ fn place_editor_rect(
     let top = ((list_top + 12.0) * scale).round() as i32;
     let bottom = ((list_bottom - 12.0) * scale).round() as i32;
     let height = (bottom - top).max(40);
-    unsafe {
-        let _ = SetWindowPos(editor_edit, None, left, top, width, height, SWP_NOZORDER);
+    let rect = (left, top, width, height);
+    if (*state_ptr).last_editor_rect == Some(rect) {
+        return;
     }
+    (*state_ptr).last_editor_rect = Some(rect);
+    let _ = SetWindowPos(
+        editor_edit,
+        None,
+        left,
+        top,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 /// A theme colour in GDI `COLORREF` (`0x00BBGGRR`) layout.
@@ -2917,5 +3147,17 @@ mod tests {
         assert_eq!(normalize_to_crlf("a\r\nb\r\nc"), "a\r\nb\r\nc");
         assert_eq!(normalize_to_crlf("a\r\nb\nc\n"), "a\r\nb\r\nc\r\n");
         assert_eq!(normalize_to_crlf("\n\n"), "\r\n\r\n");
+    }
+
+    #[test]
+    fn grid_horizontal_arrows_navigate_even_when_searching_unless_modified() {
+        // Plain Left/Right always navigate the 2D Emoji Grid regardless of search text.
+        assert!(should_forward_grid_horizontal(true, false, false, false));
+        // Outside 2D grid mode, Left/Right remain normal search-box cursor keys.
+        assert!(!should_forward_grid_horizontal(false, false, false, false));
+        // Modifiers preserve text selection (Shift), word jump (Ctrl), and Back (Alt).
+        assert!(!should_forward_grid_horizontal(true, false, true, false));
+        assert!(!should_forward_grid_horizontal(true, true, false, false));
+        assert!(!should_forward_grid_horizontal(true, false, false, true));
     }
 }
