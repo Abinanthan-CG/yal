@@ -16,8 +16,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_BACK, VK_CONTROL,
-    VK_SHIFT, VK_V,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    VK_BACK, VK_CONTROL, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
@@ -109,6 +109,53 @@ unsafe fn is_pasteable_window(hwnd: HWND) -> bool {
         }
     }
     true
+}
+
+/// Asynchronously restore focus to the previous foreground window and inject
+/// `text` directly as Unicode keyboard events (`SendInput` with
+/// `KEYEVENTF_UNICODE`) without touching or overwriting the Windows clipboard.
+///
+/// Ideal for short Unicode insertions such as emojis (including UTF-16
+/// surrogate pairs and ZWJ sequences) so the user's clipboard contents and
+/// Clipboard History stay untouched.
+pub fn type_unicode_async(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let Some(handle) = window_control::last_foreground() else {
+        return Ok(());
+    };
+    let inputs = unicode_key_inputs(text);
+    if inputs.is_empty() {
+        return Ok(());
+    }
+
+    std::thread::spawn(move || {
+        // Give YAL a brief moment to hide before restoring focus to the target app.
+        std::thread::sleep(Duration::from_millis(45));
+        let hwnd = HWND(handle as *mut c_void);
+        if hwnd.0.is_null() {
+            return;
+        }
+        // SAFETY: `hwnd` is non-null and validated with `is_pasteable_window` before restoring focus.
+        unsafe {
+            if !is_pasteable_window(hwnd) {
+                return;
+            }
+            if GetForegroundWindow() != hwnd {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(35));
+        // SAFETY: `hwnd` is re-validated and verified as the active foreground window, and
+        // `inputs` holds well-formed `INPUT_KEYBOARD` `KEYEVENTF_UNICODE` records.
+        unsafe {
+            if is_pasteable_window(hwnd) && GetForegroundWindow() == hwnd {
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Write `text` to the clipboard immediately, then asynchronously restore the
@@ -312,5 +359,69 @@ fn key_input(vk: u16, up: bool) -> INPUT {
                 ..Default::default()
             },
         },
+    }
+}
+
+fn unicode_key_inputs(text: &str) -> Vec<INPUT> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut inputs = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    ..Default::default()
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        });
+    }
+    inputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_key_inputs_encode_surrogate_pairs_and_zwj_sequences() {
+        // Fire emoji (U+1F525 -> surrogate pair 0xD83D, 0xDD25): 2 code units => 4 INPUT events.
+        let fire = unicode_key_inputs("🔥");
+        assert_eq!(fire.len(), 4);
+        let units: Vec<(u16, u16, bool)> = fire
+            .iter()
+            .map(|inp| {
+                // SAFETY: Every element returned by `unicode_key_inputs` is `INPUT_KEYBOARD`.
+                let ki = unsafe { inp.Anonymous.ki };
+                (ki.wVk.0, ki.wScan, (ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0)
+            })
+            .collect();
+        assert_eq!(
+            units,
+            vec![
+                (0, 0xD83D, false),
+                (0, 0xD83D, true),
+                (0, 0xDD25, false),
+                (0, 0xDD25, true),
+            ]
+        );
+
+        // Multi-codepoint ZWJ emoji (👨‍💻 = U+1F468 U+200D U+1F4BB -> 5 UTF-16 code units => 10 events).
+        let dev = unicode_key_inputs("👨‍💻");
+        assert_eq!(dev.len(), 10);
     }
 }

@@ -365,16 +365,18 @@ pub fn clipboard_model(
 ) -> Model {
     let clamped_sel = selected.min(items.len().saturating_sub(1));
     let mut selected_image_info: Option<(u32, u32, Arc<IconBitmap>)> = None;
+    let now = jiff::Zoned::now();
 
     let rows: Vec<Row> = items
         .iter()
         .enumerate()
         .map(|(idx, item)| {
             let section = if item.is_pinned() {
-                "Pinned"
+                "Pinned".to_string()
             } else {
-                "History"
+                clipboard_date_section(item.created_at, &now)
             };
+            let time_label = clipboard_row_time_label(item.created_at, item.is_pinned(), &now);
             let is_selected = idx == clamped_sel;
             let mut detail_parts = Vec::new();
             let mut row_bitmap: Option<(String, Arc<IconBitmap>)> = None;
@@ -387,7 +389,7 @@ pub fn clipboard_model(
                             detail_parts.push(friendly);
                         }
                     }
-                    detail_parts.push(relative_time_ms(item.created_at));
+                    detail_parts.push(time_label);
                     // Decode thumbnails for the first 32 list items plus the active selection.
                     let load_thumb = is_selected || idx < 32;
                     if let Some((w, h, detail_bmp, row_thumb)) = image_lookup(item, load_thumb) {
@@ -417,7 +419,7 @@ pub fn clipboard_model(
                                     detail_parts.push(friendly);
                                 }
                             }
-                            detail_parts.push(relative_time_ms(item.created_at));
+                            detail_parts.push(time_label);
                             "File".to_string()
                         }
                         1 => {
@@ -425,13 +427,13 @@ pub fn clipboard_model(
                             if let Some(dir) = shorten_parent_dir(path) {
                                 detail_parts.push(dir);
                             }
-                            detail_parts.push(relative_time_ms(item.created_at));
+                            detail_parts.push(time_label);
                             file_basename(path).to_string()
                         }
                         n => {
                             let first = file_basename(&paths[0]);
                             detail_parts.push(truncate_chars(first, 36));
-                            detail_parts.push(relative_time_ms(item.created_at));
+                            detail_parts.push(time_label);
                             format!("{n} files")
                         }
                     }
@@ -455,7 +457,7 @@ pub fn clipboard_model(
                             }
                         }
                     }
-                    detail_parts.push(relative_time_ms(item.created_at));
+                    detail_parts.push(time_label);
                     clipboard_preview_title(item)
                 }
             };
@@ -537,7 +539,7 @@ pub fn clipboard_model(
     let detail = if show_detail {
         items
             .get(clamped_sel)
-            .map(|item| clipboard_detail_with_image(item, selected_image_info))
+            .map(|item| clipboard_detail_with_image_at(item, selected_image_info, &now))
     } else {
         None
     };
@@ -569,12 +571,22 @@ pub fn clipboard_model(
 }
 
 /// Build the Master-Detail pane for a single Clipboard History entry with optional image preview.
+#[cfg(test)]
 pub fn clipboard_detail_with_image(
     item: &ClipboardItem,
     image_info: Option<(u32, u32, Arc<IconBitmap>)>,
 ) -> DetailPane {
+    let now = jiff::Zoned::now();
+    clipboard_detail_with_image_at(item, image_info, &now)
+}
+
+fn clipboard_detail_with_image_at(
+    item: &ClipboardItem,
+    image_info: Option<(u32, u32, Arc<IconBitmap>)>,
+    now: &jiff::Zoned,
+) -> DetailPane {
     let pinned_str = if item.is_pinned() { "Yes" } else { "No" };
-    let captured_str = relative_time_ms(item.created_at);
+    let captured_str = format_captured_datetime(item.created_at, now);
     let push_source = |metadata: &mut Vec<(String, String)>| {
         if let Some(src) = item.source_bundle_id.as_deref() {
             let friendly = friendly_source_name(src);
@@ -2310,6 +2322,10 @@ fn relative_time_ms(ts_ms: i64) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(ts_ms);
+    relative_time_ms_at(ts_ms, now_ms)
+}
+
+fn relative_time_ms_at(ts_ms: i64, now_ms: i64) -> String {
     let secs = ((now_ms - ts_ms) / 1000).max(0);
     if secs < 45 {
         "Just now".to_string()
@@ -2319,6 +2335,65 @@ fn relative_time_ms(ts_ms: i64) -> String {
         format!("{}h ago", secs / 3600)
     } else {
         format!("{}d ago", secs / 86_400)
+    }
+}
+
+/// Group Clipboard History items by local calendar day: `Today`, `Yesterday`, or `Dec 2, 2026`.
+fn clipboard_date_section(ts_ms: i64, now: &jiff::Zoned) -> String {
+    let Ok(ts) = jiff::Timestamp::from_millisecond(ts_ms) else {
+        return "History".to_string();
+    };
+    let item_zoned = ts.to_zoned(now.time_zone().clone());
+    let item_date = item_zoned.date();
+    let today = now.date();
+    if item_date == today {
+        "Today".to_string()
+    } else if today.yesterday().ok() == Some(item_date) {
+        "Yesterday".to_string()
+    } else {
+        item_date.strftime("%b %-d, %Y").to_string()
+    }
+}
+
+/// Format a Clipboard History row's secondary timestamp label cleanly alongside its date section.
+fn clipboard_row_time_label(ts_ms: i64, pinned: bool, now: &jiff::Zoned) -> String {
+    let Ok(ts) = jiff::Timestamp::from_millisecond(ts_ms) else {
+        return relative_time_ms_at(ts_ms, now.timestamp().as_millisecond());
+    };
+    let item_zoned = ts.to_zoned(now.time_zone().clone());
+    let today = now.date();
+    let item_date = item_zoned.date();
+    if item_date == today {
+        return relative_time_ms_at(ts_ms, now.timestamp().as_millisecond());
+    }
+    let clock = item_zoned.strftime("%-I:%M %p").to_string();
+    if pinned {
+        let day = if today.yesterday().ok() == Some(item_date) {
+            "Yesterday".to_string()
+        } else {
+            item_date.strftime("%b %-d, %Y").to_string()
+        };
+        format!("{day} · {clock}")
+    } else {
+        clock
+    }
+}
+
+/// Format the full local capture date + time for the Clipboard History Master-Detail pane.
+fn format_captured_datetime(ts_ms: i64, now: &jiff::Zoned) -> String {
+    let Ok(ts) = jiff::Timestamp::from_millisecond(ts_ms) else {
+        return relative_time_ms_at(ts_ms, now.timestamp().as_millisecond());
+    };
+    let item_zoned = ts.to_zoned(now.time_zone().clone());
+    let item_date = item_zoned.date();
+    let today = now.date();
+    let clock = item_zoned.strftime("%-I:%M %p").to_string();
+    if item_date == today {
+        format!("Today, {clock}")
+    } else if today.yesterday().ok() == Some(item_date) {
+        format!("Yesterday, {clock}")
+    } else {
+        format!("{} · {clock}", item_date.strftime("%b %-d, %Y"))
     }
 }
 
@@ -2386,6 +2461,59 @@ mod tests {
             |_| None,
         );
         assert!(hidden.detail.is_none());
+        assert_eq!(hidden.rows[0].section, "Today");
+    }
+
+    #[test]
+    fn clipboard_date_sections_group_today_yesterday_and_dates_by_local_calendar_day() {
+        let tz = jiff::tz::TimeZone::UTC;
+        // Anchor: 2026-12-04 00:15:00 UTC (15 minutes past midnight!)
+        let now = jiff::civil::date(2026, 12, 4)
+            .at(0, 15, 0, 0)
+            .to_zoned(tz.clone())
+            .unwrap();
+        let today_ms = jiff::civil::date(2026, 12, 4)
+            .at(0, 5, 0, 0)
+            .to_zoned(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        // Only 20 minutes before `now`, but still yesterday by calendar date!
+        let yesterday_ms = jiff::civil::date(2026, 12, 3)
+            .at(23, 55, 0, 0)
+            .to_zoned(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        let older_ms = jiff::civil::date(2026, 11, 29)
+            .at(9, 5, 0, 0)
+            .to_zoned(tz)
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+
+        assert_eq!(clipboard_date_section(today_ms, &now), "Today");
+        assert_eq!(clipboard_date_section(yesterday_ms, &now), "Yesterday");
+        assert_eq!(clipboard_date_section(older_ms, &now), "Nov 29, 2026");
+
+        assert_eq!(clipboard_row_time_label(today_ms, false, &now), "10m ago");
+        assert_eq!(
+            clipboard_row_time_label(yesterday_ms, false, &now),
+            "11:55 PM"
+        );
+        assert_eq!(
+            clipboard_row_time_label(older_ms, true, &now),
+            "Nov 29, 2026 · 9:05 AM"
+        );
+        assert_eq!(format_captured_datetime(today_ms, &now), "Today, 12:05 AM");
+        assert_eq!(
+            format_captured_datetime(yesterday_ms, &now),
+            "Yesterday, 11:55 PM"
+        );
+        assert_eq!(
+            format_captured_datetime(older_ms, &now),
+            "Nov 29, 2026 · 9:05 AM"
+        );
     }
 
     #[test]

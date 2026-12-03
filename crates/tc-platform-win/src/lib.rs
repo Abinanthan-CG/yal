@@ -81,7 +81,7 @@ pub use icons::{application_icon, extract_icon, shell_item_icon, IconImage};
 pub use launch::{open, open_in_terminal, recycle, reveal, run_as_admin, show_properties};
 pub use paste::{
     copy_and_paste_async, erase_and_paste_async, has_paste_target, paste_files_async,
-    paste_image_async,
+    paste_image_async, type_unicode_async,
 };
 pub use paths::{is_portable, resolve_paths, windows_paths};
 pub use programs::programs;
@@ -338,6 +338,15 @@ mod tests {
         let original = clipboard.read_text();
         clipboard.write_text("yal round trip").unwrap();
         assert_eq!(clipboard.read_text().as_deref(), Some("yal round trip"));
+        assert!(!is_sensitive_clipboard());
+
+        // Private writes must keep the text readable while marking it excluded from
+        // clipboard history monitors (`ExcludeClipboardContentFromMonitorProcessing`
+        // + `CanIncludeInClipboardHistory = 0`).
+        clipboard.write_text_private("🔥").unwrap();
+        assert_eq!(clipboard.read_text().as_deref(), Some("🔥"));
+        assert!(is_sensitive_clipboard());
+
         if let Some(original) = original {
             let _ = clipboard.write_text(&original);
         }

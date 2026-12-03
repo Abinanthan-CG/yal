@@ -675,12 +675,16 @@ pub(super) fn handle_activate(
             let glyph = cell.glyph;
             shown.last_dismissed_at = Some(Instant::now());
             drop(shown);
-            if secondary {
-                let _ = tc_platform_win::clipboard().write_text(&glyph);
+            if secondary || !tc_platform_win::has_paste_target() {
+                // Keep emojis out of both YAL's Clipboard History and Windows Win+V history.
+                ctx.hotkeys.suppress_clipboard_for_ms(800);
+                let _ = tc_platform_win::clipboard().write_text_private(&glyph);
                 close_with_hud(format!("Copied {glyph}"))
             } else {
-                let _ = tc_platform_win::copy_and_paste_async(&glyph);
-                close_with_hud(format!("Pasted {glyph}"))
+                // Inject the emoji directly via Unicode SendInput so the user's clipboard
+                // and Clipboard History are never overwritten or cluttered.
+                let _ = tc_platform_win::type_unicode_async(&glyph);
+                close_with_hud(format!("Inserted {glyph}"))
             }
         }
         Mode::Snippets => {

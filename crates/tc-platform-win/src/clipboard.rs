@@ -201,6 +201,17 @@ impl WindowsClipboard {
         owned.into_clipboard();
         Ok(())
     }
+    /// Write Unicode text to the clipboard tagged with Windows privacy /
+    /// history-exclusion formats (`ExcludeClipboardContentFromMonitorProcessing`,
+    /// `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`) so
+    /// neither YAL's Clipboard History nor Windows `Win+V` / Cloud Clipboard
+    /// records the entry.
+    pub fn write_text_private(&self, text: &str) -> Result<(), String> {
+        let _clip = ClipboardGuard::open()?;
+        write_clipboard_text(text)?;
+        attach_clipboard_history_exclusion_formats();
+        Ok(())
+    }
 }
 
 impl Clipboard for WindowsClipboard {
@@ -219,17 +230,66 @@ impl Clipboard for WindowsClipboard {
     }
 }
 
+fn exclude_monitor_clipboard_format() -> u32 {
+    static EXCLUDE_FORMAT: OnceLock<u32> = OnceLock::new();
+    *EXCLUDE_FORMAT.get_or_init(|| {
+        // SAFETY: `w!(...)` produces a valid null-terminated UTF-16 string literal.
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) }
+    })
+}
+
+fn clipboard_history_format() -> u32 {
+    static HISTORY_FORMAT: OnceLock<u32> = OnceLock::new();
+    *HISTORY_FORMAT.get_or_init(|| {
+        // SAFETY: `w!(...)` produces a valid null-terminated UTF-16 string literal.
+        unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) }
+    })
+}
+
+fn cloud_clipboard_format() -> u32 {
+    static CLOUD_FORMAT: OnceLock<u32> = OnceLock::new();
+    *CLOUD_FORMAT.get_or_init(|| {
+        // SAFETY: `w!(...)` produces a valid null-terminated UTF-16 string literal.
+        unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) }
+    })
+}
+
+fn set_clipboard_dword_format(format: u32, value: u32) {
+    if format == 0 {
+        return;
+    }
+    let bytes = value.to_le_bytes();
+    // SAFETY: `bytes.len()` is 4 (non-zero) and `GMEM_MOVEABLE` is required by `SetClipboardData`.
+    let Ok(raw_handle) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }) else {
+        return;
+    };
+    let owned = OwnedGlobal::new(raw_handle);
+    {
+        let Some(lock) = GlobalLockGuard::lock(raw_handle) else {
+            return;
+        };
+        // SAFETY: `raw_handle` holds 4 bytes and `lock` grants exclusive access.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), lock.as_mut_ptr(), bytes.len());
+        }
+    }
+    // SAFETY: Caller holds an open `ClipboardGuard` and `raw_handle` is unlocked.
+    if unsafe { SetClipboardData(format, Some(HANDLE(raw_handle.0))) }.is_ok() {
+        owned.into_clipboard();
+    }
+}
+
+fn attach_clipboard_history_exclusion_formats() {
+    set_clipboard_dword_format(exclude_monitor_clipboard_format(), 0);
+    set_clipboard_dword_format(clipboard_history_format(), 0);
+    set_clipboard_dword_format(cloud_clipboard_format(), 0);
+}
+
 /// Returns `true` when the current clipboard payload carries Windows privacy
 /// hints from a password manager or security tool indicating it must not be
 /// recorded in clipboard history.
 pub fn is_sensitive_clipboard() -> bool {
-    static EXCLUDE_FORMAT: OnceLock<u32> = OnceLock::new();
-    static HISTORY_FORMAT: OnceLock<u32> = OnceLock::new();
-
-    let exclude_fmt = *EXCLUDE_FORMAT.get_or_init(|| {
-        // SAFETY: `w!(...)` produces a valid null-terminated UTF-16 string literal.
-        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) }
-    });
+    let exclude_fmt = exclude_monitor_clipboard_format();
     if exclude_fmt != 0 {
         // SAFETY: `exclude_fmt` is a valid registered clipboard format identifier.
         if unsafe { IsClipboardFormatAvailable(exclude_fmt) }.is_ok() {
@@ -237,10 +297,7 @@ pub fn is_sensitive_clipboard() -> bool {
         }
     }
 
-    let history_fmt = *HISTORY_FORMAT.get_or_init(|| {
-        // SAFETY: `w!(...)` produces a valid null-terminated UTF-16 string literal.
-        unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) }
-    });
+    let history_fmt = clipboard_history_format();
     if history_fmt != 0 {
         // SAFETY: `history_fmt` is a valid registered clipboard format identifier.
         if unsafe { IsClipboardFormatAvailable(history_fmt) }.is_ok() {
