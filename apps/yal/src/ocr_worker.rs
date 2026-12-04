@@ -31,11 +31,24 @@ const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Timeout per file when downloading ONNX model weights via WinHTTP.
 const MODEL_DOWNLOAD_TIMEOUT_MS: i32 = 90_000;
 
+/// Serialized per-line bounding box returned by `--ocr-worker` alongside plain text lines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrBoxWire {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub text: String,
+    pub score: f32,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct WorkerResponse {
     ok: bool,
     #[serde(default)]
     lines: Vec<String>,
+    #[serde(default)]
+    boxes: Vec<OcrBoxWire>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -115,6 +128,27 @@ pub fn recognize_rgba_neural(
     width: u32,
     height: u32,
 ) -> Result<Vec<String>, String> {
+    let resp = send_worker_request(models_dir, rgba, width, height)?;
+    Ok(resp.lines)
+}
+
+/// Recognize text lines together with pixel bounding boxes via the ephemeral `yal.exe --ocr-worker`.
+pub fn recognize_rgba_neural_boxes(
+    models_dir: &Path,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<OcrBoxWire>, String> {
+    let resp = send_worker_request(models_dir, rgba, width, height)?;
+    Ok(resp.boxes)
+}
+
+fn send_worker_request(
+    models_dir: &Path,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<WorkerResponse, String> {
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
@@ -138,7 +172,7 @@ pub fn recognize_rgba_neural(
             Ok(response) => {
                 worker.last_used = Instant::now();
                 if response.ok {
-                    return Ok(response.lines);
+                    return Ok(response);
                 }
                 return Err(response
                     .error
@@ -299,6 +333,7 @@ pub fn run_worker(arguments: &[String]) -> ExitCode {
                 &WorkerResponse {
                     ok: false,
                     lines: Vec::new(),
+                    boxes: Vec::new(),
                     error: Some(format!("invalid RGBA frame length: {len}")),
                 },
             );
@@ -311,21 +346,38 @@ pub fn run_worker(arguments: &[String]) -> ExitCode {
         }
 
         let response = match &engine {
-            Ok(eng) => match eng.recognize_rgba(&rgba, width, height) {
-                Ok(lines) => WorkerResponse {
-                    ok: true,
-                    lines,
-                    error: None,
-                },
+            Ok(eng) => match eng.recognize_rgba_boxes(&rgba, width, height) {
+                Ok(raw_boxes) => {
+                    let lines = raw_boxes.iter().map(|b| b.text.clone()).collect();
+                    let boxes = raw_boxes
+                        .into_iter()
+                        .map(|b| OcrBoxWire {
+                            x0: b.x0,
+                            y0: b.y0,
+                            x1: b.x1,
+                            y1: b.y1,
+                            text: b.text,
+                            score: b.score,
+                        })
+                        .collect();
+                    WorkerResponse {
+                        ok: true,
+                        lines,
+                        boxes,
+                        error: None,
+                    }
+                }
                 Err(err) => WorkerResponse {
                     ok: false,
                     lines: Vec::new(),
+                    boxes: Vec::new(),
                     error: Some(err.to_string()),
                 },
             },
             Err(load_err) => WorkerResponse {
                 ok: false,
                 lines: Vec::new(),
+                boxes: Vec::new(),
                 error: Some(load_err.clone()),
             },
         };

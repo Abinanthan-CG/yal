@@ -18,10 +18,10 @@ use crate::launcher::{
 };
 use crate::screens::{
     calc_history_model, clipboard_model, color_history_model, create_note_model,
-    create_quicklink_model, create_snippet_model, emoji_model, fallback_search_rows, files_model,
-    notes_model, ocr_preview_model, parse_clipboard_file_paths, quicklink_arg_model,
-    quicklinks_model, run_shell_model, set_alias_model, shorten_home_path, snippets_model,
-    windows_model, FALLBACK_CMD_PREFIX, FALLBACK_URL_PREFIX,
+    create_quicklink_model, create_snippet_model, edit_setting_value_model, emoji_model,
+    fallback_search_rows, files_model, notes_model, ocr_preview_model, parse_clipboard_file_paths,
+    quicklink_arg_model, quicklinks_model, run_shell_model, set_alias_model, shorten_home_path,
+    snippets_model, windows_model, FALLBACK_CMD_PREFIX, FALLBACK_URL_PREFIX,
 };
 use crate::tools;
 use crate::win_settings::{self, WIN_SETTING_SECTION};
@@ -172,6 +172,13 @@ pub(super) fn rebuild_current_model(
             current_alias,
             ..
         } => set_alias_model(title, current_alias.as_deref(), &shown.query),
+        Mode::EditSettingValue {
+            title,
+            hint,
+            masked,
+            has_existing,
+            ..
+        } => edit_setting_value_model(title, hint, *masked, *has_existing, &shown.query),
         Mode::CreateQuicklink(draft) => create_quicklink_model(draft, &shown.query),
         Mode::RunShell => run_shell_model(&shown.query, shown.last_shell_output.as_deref()),
         Mode::Files => {

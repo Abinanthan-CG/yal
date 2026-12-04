@@ -74,6 +74,7 @@ const EM_SETCUEBANNER: u32 = 0x1501;
 const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
+const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 
 const WM_APP_UP: u32 = 0x8001;
 const WM_APP_DOWN: u32 = 0x8002;
@@ -249,6 +250,7 @@ struct State {
     detail_text: DetailTextState,
     editor_active: bool,
     editor_seed: Option<(String, String)>,
+    edit_masked: bool,
     last_placeholder: String,
     last_edit_rect: Option<(i32, i32, i32, i32)>,
     last_editor_rect: Option<(i32, i32, i32, i32)>,
@@ -412,6 +414,7 @@ impl Palette {
             detail_text: DetailTextState::default(),
             editor_active: false,
             editor_seed: None,
+            edit_masked: false,
             last_placeholder: String::new(),
             last_edit_rect: None,
             last_editor_rect: None,
@@ -2769,7 +2772,7 @@ unsafe fn sync_editor_control(
     metrics: Metrics,
     reposition_only_if_active: bool,
 ) {
-    let (edit, editor_edit, layout, editor_spec, was_active, seed_changed) = {
+    let (edit, editor_edit, layout, editor_spec, was_active, seed_changed, want_masked, was_masked) = {
         let state = &*state_ptr;
         let layout = state.model.layout(metrics);
         let spec = state
@@ -2785,8 +2788,22 @@ unsafe fn sync_editor_control(
             spec,
             state.editor_active,
             seed_changed,
+            state.model.masked_input,
+            state.edit_masked,
         )
     };
+
+    if want_masked != was_masked {
+        (*state_ptr).edit_masked = want_masked;
+        let mask_char = if want_masked { '•' as usize } else { 0usize };
+        let _ = SendMessageW(
+            edit,
+            EM_SETPASSWORDCHAR,
+            Some(WPARAM(mask_char)),
+            Some(LPARAM(0)),
+        );
+        let _ = InvalidateRect(Some(edit), None, true);
+    }
 
     if let Some((title, text)) = editor_spec {
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;

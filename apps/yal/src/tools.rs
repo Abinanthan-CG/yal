@@ -18,11 +18,14 @@ use tc_platform_win::{
     OcrRecognition, ScreenSnapshot, WindowsClipboard, WindowsSettings,
 };
 use tc_ui::{
-    CaptureMode, CaptureResult, OverlayColorFormat, OverlayOcrMode, OverlaySnapshot, PaletteHandle,
+    run_lens_overlay, sample_block_colors, CaptureMode, CaptureResult, LensOverlayConfig,
+    LensOverlayResult, LensRequest, LensTargetLang, LensTranslatedBlock, LensTranslationOutcome,
+    OverlayColorFormat, OverlayOcrMode, OverlaySnapshot, PaletteHandle,
 };
 
 use crate::features::FeatureStores;
 use crate::ocr_worker;
+use crate::translate::{self, TranslateConfig};
 
 /// Settings key for the OCR engine backend (`"neural"` for pure-Rust PP-OCRv6 Small or `"windows"` for WinRT).
 pub const KEY_OCR_ENGINE: &str = "ocr.engine";
@@ -396,6 +399,7 @@ fn run_ocr_pipeline(
                 Ok(lines) => {
                     return Ok(OcrRecognition {
                         lines,
+                        line_boxes: Vec::new(),
                         language_tag: "PP-OCRv6".to_string(),
                     });
                 }
@@ -420,6 +424,420 @@ fn run_ocr_pipeline(
         Some(lang_tag.as_str())
     };
     recognize_rgba(&prep_rgba, pw, ph, lang_opt)
+}
+
+/// Run OCR with bounding boxes over a native tightly-packed RGBA crop (`PP-OCRv6 Small`
+/// in `--ocr-worker` by default, falling back to WinRT `line_boxes` if offline/unavailable).
+fn run_ocr_boxes_pipeline(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    settings: &WindowsSettings,
+    dark: bool,
+) -> Result<Vec<tc_ocr::OcrLineBox>, OcrError> {
+    if configured_ocr_engine(settings) == OcrEnginePreference::Neural {
+        let ready_dir = if ocr_worker::neural_models_ready() {
+            Ok(ocr_worker::models_dir())
+        } else {
+            tc_ui::show_hud("Downloading PP-OCRv6 OCR models (30 MB)…", dark);
+            ocr_worker::ensure_neural_models().map(|_| ocr_worker::models_dir())
+        };
+
+        if let Ok(dir) = ready_dir {
+            if let Ok(raw_boxes) =
+                ocr_worker::recognize_rgba_neural_boxes(&dir, rgba, width, height)
+            {
+                return Ok(raw_boxes
+                    .into_iter()
+                    .map(|b| tc_ocr::OcrLineBox {
+                        x0: b.x0,
+                        y0: b.y0,
+                        x1: b.x1,
+                        y1: b.y1,
+                        text: b.text,
+                        score: b.score,
+                    })
+                    .collect());
+            }
+        }
+    }
+
+    // Fallback: WinRT OCR. Downscale 4K/ultrawide captures exceeding Windows OCR's
+    // safe dimension ceiling (~2400px) and map bounding boxes cleanly back to crop pixels.
+    const WINRT_SAFE_MAX_DIM: u32 = 2400;
+    let (ocr_rgba, ow, oh, inv_scale) = if width > WINRT_SAFE_MAX_DIM || height > WINRT_SAFE_MAX_DIM
+    {
+        let ratio = (WINRT_SAFE_MAX_DIM as f32 / width as f32)
+            .min(WINRT_SAFE_MAX_DIM as f32 / height as f32);
+        let tw = ((width as f32 * ratio).floor() as u32).clamp(1, WINRT_SAFE_MAX_DIM);
+        let th = ((height as f32 * ratio).floor() as u32).clamp(1, WINRT_SAFE_MAX_DIM);
+        let scaled = downscale_rgba_nn(rgba, width, height, tw, th);
+        (scaled, tw, th, width as f32 / tw as f32)
+    } else {
+        (rgba.to_vec(), width, height, 1.0f32)
+    };
+    let lang_tag = configured_ocr_language(settings);
+    let lang_opt = if lang_tag.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(lang_tag.as_str())
+    };
+    let rec = recognize_rgba(&ocr_rgba, ow, oh, lang_opt)?;
+    Ok(rec
+        .line_boxes
+        .into_iter()
+        .map(|b| tc_ocr::OcrLineBox {
+            x0: b.x0 * inv_scale,
+            y0: b.y0 * inv_scale,
+            x1: b.x1 * inv_scale,
+            y1: b.y1 * inv_scale,
+            text: b.text,
+            score: 1.0,
+        })
+        .collect())
+}
+
+fn downscale_rgba_nn(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for y in 0..dh {
+        let sy =
+            ((y as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5).clamp(0.0, (sh - 1) as f32) as u32;
+        for x in 0..dw {
+            let sx = ((x as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5).clamp(0.0, (sw - 1) as f32)
+                as u32;
+            let sidx = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
+            let didx = ((y as usize) * (dw as usize) + (x as usize)) * 4;
+            if let (Some(s), Some(d)) = (src.get(sidx..sidx + 4), out.get_mut(didx..didx + 4)) {
+                d.copy_from_slice(s);
+            }
+        }
+    }
+    out
+}
+
+fn lens_target_langs() -> Vec<LensTargetLang> {
+    translate::TARGET_LANGUAGES
+        .iter()
+        .map(|t| LensTargetLang {
+            code: t.code.to_string(),
+            label: t.label.to_string(),
+        })
+        .collect()
+}
+
+fn run_lens_session(
+    overlay_snap: OverlaySnapshot,
+    settings: &Arc<WindowsSettings>,
+    prev_hwnd: Option<isize>,
+    initial_selection: Option<(i32, i32, u32, u32)>,
+) {
+    let dark = settings_prefers_dark(settings.as_ref());
+    let cur_target = translate::configured_target_language(settings.as_ref());
+    let initial_target_index = translate::target_language_index(cur_target.code);
+    let provider = translate::configured_provider(settings.as_ref());
+
+    let config = LensOverlayConfig {
+        target_languages: lens_target_langs(),
+        initial_target_index,
+        provider_label: provider.short_label().to_string(),
+        initial_selection,
+    };
+
+    let snap_arc = Arc::new(overlay_snap);
+    let worker_snap = Arc::clone(&snap_arc);
+    let worker_settings = Arc::clone(settings);
+
+    let worker_cb = Arc::new(move |req: LensRequest| -> LensTranslationOutcome {
+        let cfg = TranslateConfig::from_settings(worker_settings.as_ref());
+        let provider_label = cfg.provider.short_label().to_string();
+
+        match req {
+            LensRequest::CaptureAndTranslate {
+                x,
+                y,
+                width,
+                height,
+                target_code,
+            } => {
+                let target = translate::set_target_language(worker_settings.as_ref(), &target_code);
+                let local_x = x.saturating_sub(worker_snap.origin_x);
+                let local_y = y.saturating_sub(worker_snap.origin_y);
+                let Some((rgba, cw, ch)) =
+                    crop_overlay_rgba(&worker_snap, local_x, local_y, width, height)
+                else {
+                    return LensTranslationOutcome {
+                        target_code: target.code.to_string(),
+                        target_label: target.label.to_string(),
+                        provider_label,
+                        blocks: Vec::new(),
+                        error: Some("Selected region was empty".to_string()),
+                    };
+                };
+
+                let ocr_lines =
+                    match run_ocr_boxes_pipeline(&rgba, cw, ch, worker_settings.as_ref(), dark) {
+                        Ok(lines) => lines,
+                        Err(err) => {
+                            return LensTranslationOutcome {
+                                target_code: target.code.to_string(),
+                                target_label: target.label.to_string(),
+                                provider_label,
+                                blocks: Vec::new(),
+                                error: Some(format!("OCR failed: {err}")),
+                            };
+                        }
+                    };
+
+                let grouped = tc_ocr::group_lines_into_blocks(&ocr_lines);
+                if grouped.is_empty() {
+                    return LensTranslationOutcome {
+                        target_code: target.code.to_string(),
+                        target_label: target.label.to_string(),
+                        provider_label,
+                        blocks: Vec::new(),
+                        error: None,
+                    };
+                }
+
+                let originals: Vec<String> = grouped.iter().map(|b| b.text.clone()).collect();
+                let (translated_list, err_opt) =
+                    match translate::translate_blocks(&originals, target, &cfg) {
+                        Ok(list) => (list, None),
+                        Err(err) => (originals.clone(), Some(err)),
+                    };
+
+                let mut blocks = Vec::with_capacity(grouped.len());
+                for (block, translated) in grouped.into_iter().zip(translated_list) {
+                    let gx0 = local_x as f32 + block.x0;
+                    let gy0 = local_y as f32 + block.y0;
+                    let gx1 = local_x as f32 + block.x1;
+                    let gy1 = local_y as f32 + block.y1;
+                    let (bg_rgb, fg_rgb) = sample_block_colors(&worker_snap, gx0, gy0, gx1, gy1);
+                    blocks.push(LensTranslatedBlock {
+                        x0: gx0,
+                        y0: gy0,
+                        x1: gx1,
+                        y1: gy1,
+                        original: block.text,
+                        translated,
+                        line_count: block.line_count,
+                        bg_rgb,
+                        fg_rgb,
+                    });
+                }
+
+                LensTranslationOutcome {
+                    target_code: target.code.to_string(),
+                    target_label: target.label.to_string(),
+                    provider_label,
+                    blocks,
+                    error: err_opt,
+                }
+            }
+            LensRequest::Retranslate {
+                mut blocks,
+                target_code,
+            } => {
+                let target = translate::set_target_language(worker_settings.as_ref(), &target_code);
+                let originals: Vec<String> = blocks.iter().map(|b| b.original.clone()).collect();
+                let err_opt = match translate::translate_blocks(&originals, target, &cfg) {
+                    Ok(list) => {
+                        for (blk, tr) in blocks.iter_mut().zip(list) {
+                            blk.translated = tr;
+                        }
+                        None
+                    }
+                    Err(err) => Some(err),
+                };
+                LensTranslationOutcome {
+                    target_code: target.code.to_string(),
+                    target_label: target.label.to_string(),
+                    provider_label,
+                    blocks,
+                    error: err_opt,
+                }
+            }
+        }
+    });
+
+    let copy_cb = Arc::new(|text: &str| WindowsClipboard::new().write_text(text));
+
+    match run_lens_overlay(&snap_arc, config, prev_hwnd, worker_cb, copy_cb) {
+        Ok(LensOverlayResult::CopiedAll {
+            block_count,
+            target_label,
+        }) => {
+            let msg = if block_count == 1 {
+                format!("Copied {target_label} translation")
+            } else {
+                format!("Copied {block_count} {target_label} blocks")
+            };
+            tc_ui::show_hud(msg, dark);
+        }
+        Ok(LensOverlayResult::Closed) => {}
+        Err(err) => {
+            tc_ui::show_hud(format!("Lens translate failed: {err}"), dark);
+        }
+    }
+}
+
+fn crop_overlay_rgba(
+    snap: &OverlaySnapshot,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let sx = x.clamp(0, snap.width as i32) as u32;
+    let sy = y.clamp(0, snap.height as i32) as u32;
+    let ex = x.saturating_add(width as i32).clamp(0, snap.width as i32) as u32;
+    let ey = y.saturating_add(height as i32).clamp(0, snap.height as i32) as u32;
+    if ex <= sx || ey <= sy {
+        return None;
+    }
+    let cw = ex - sx;
+    let ch = ey - sy;
+    let mut out = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+    for row in sy..ey {
+        let row_start = ((row as usize) * (snap.width as usize) + (sx as usize)) * 4;
+        let row_end = row_start + (cw as usize) * 4;
+        let slice = snap.bgra.get(row_start..row_end)?;
+        for px in slice.as_chunks::<4>().0 {
+            out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+    }
+    Some((out, cw, ch))
+}
+
+/// Spawn the full-desktop Google Lens–style Screen Translate overlay off the UI thread.
+pub fn launch_screen_translate(settings: Arc<WindowsSettings>, hide_delay_ms: u64) {
+    let Some(guard) = CaptureOverlayGuard::try_acquire() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("yal-screen-translate".to_string())
+        .spawn(move || {
+            let _guard = guard;
+            let dark = settings_prefers_dark(settings.as_ref());
+            if hide_delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(hide_delay_ms));
+            }
+            let prev_hwnd = tc_platform_win::window_control::foreground_window();
+            let snapshot = match ScreenSnapshot::capture_virtual_desktop() {
+                Ok(snap) => snap,
+                Err(err) => {
+                    tc_ui::show_hud(format!("Screen capture failed: {err}"), dark);
+                    return;
+                }
+            };
+            run_lens_session(snapshot_to_overlay(snapshot), &settings, prev_hwnd, None);
+        });
+}
+
+/// Open the in-place Lens translation overlay centered on a captured Clipboard History image.
+pub fn run_clipboard_image_translate(png_bytes: Vec<u8>, settings: Arc<WindowsSettings>) {
+    let Some(guard) = CaptureOverlayGuard::try_acquire() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("yal-clip-image-translate".to_string())
+        .spawn(move || {
+            let _guard = guard;
+            let dark = settings_prefers_dark(settings.as_ref());
+            let Some((img_w, img_h, img_rgba)) = decode_png_rgba(&png_bytes) else {
+                tc_ui::show_hud("Unable to decode clipboard image", dark);
+                return;
+            };
+            // Wait briefly for the palette window to finish hiding so the captured backdrop
+            // and restored foreground HWND are never YAL itself.
+            std::thread::sleep(Duration::from_millis(110));
+            let prev_hwnd = tc_platform_win::window_control::foreground_window();
+            let desktop = match ScreenSnapshot::capture_virtual_desktop() {
+                Ok(snap) => snap,
+                Err(err) => {
+                    tc_ui::show_hud(format!("Screen capture failed: {err}"), dark);
+                    return;
+                }
+            };
+            let mut overlay = snapshot_to_overlay(desktop);
+            // Darken backdrop so the centered clipboard image pops cleanly.
+            for px in overlay.bgra.as_chunks_mut::<4>().0 {
+                px[0] = (u16::from(px[0]) / 4) as u8;
+                px[1] = (u16::from(px[1]) / 4) as u8;
+                px[2] = (u16::from(px[2]) / 4) as u8;
+            }
+            // Composite strictly inside the active display (never straddling a multi-monitor bezel).
+            let (mon_x, mon_y, mon_w, mon_h) = active_display_local_rect(&overlay);
+            let top_pad = 96u32.min(mon_h / 4);
+            let max_w = mon_w.saturating_sub(96).max(64);
+            let max_h = mon_h.saturating_sub(top_pad + 48).max(64);
+            let scale = if img_w > max_w || img_h > max_h {
+                (max_w as f32 / img_w as f32).min(max_h as f32 / img_h as f32)
+            } else {
+                1.0
+            };
+            let dst_w = ((img_w as f32 * scale).round() as u32).clamp(1, max_w);
+            let dst_h = ((img_h as f32 * scale).round() as u32).clamp(1, max_h);
+            let dst_x = mon_x + (mon_w.saturating_sub(dst_w)) / 2;
+            let avail_h = mon_h.saturating_sub(top_pad);
+            let dst_y = mon_y + top_pad + (avail_h.saturating_sub(dst_h)) / 2;
+
+            for y in 0..dst_h {
+                let sy = ((y as f32 + 0.5) * (img_h as f32 / dst_h as f32) - 0.5)
+                    .clamp(0.0, (img_h - 1) as f32) as u32;
+                for x in 0..dst_w {
+                    let sx = ((x as f32 + 0.5) * (img_w as f32 / dst_w as f32) - 0.5)
+                        .clamp(0.0, (img_w - 1) as f32) as u32;
+                    let sidx = ((sy as usize) * (img_w as usize) + (sx as usize)) * 4;
+                    let didx = (((dst_y + y) as usize) * (overlay.width as usize)
+                        + (dst_x + x) as usize)
+                        * 4;
+                    if let (Some(src), Some(dst)) = (
+                        img_rgba.get(sidx..sidx + 4),
+                        overlay.bgra.get_mut(didx..didx + 4),
+                    ) {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = 255;
+                    }
+                }
+            }
+            run_lens_session(
+                overlay,
+                &settings,
+                prev_hwnd,
+                Some((dst_x as i32, dst_y as i32, dst_w, dst_h)),
+            );
+        });
+}
+
+fn active_display_local_rect(overlay: &OverlaySnapshot) -> (u32, u32, u32, u32) {
+    let displays = tc_platform_win::screens();
+    let chosen = displays
+        .iter()
+        .find(|d| {
+            d.frame.x <= 0.0
+                && d.frame.x + d.frame.width > 0.0
+                && d.frame.y <= 0.0
+                && d.frame.y + d.frame.height > 0.0
+        })
+        .or_else(|| displays.first());
+    if let Some(d) = chosen {
+        let lx = (d.frame.x.round() as i32)
+            .saturating_sub(overlay.origin_x)
+            .clamp(0, overlay.width.saturating_sub(1) as i32) as u32;
+        let ly = (d.frame.y.round() as i32)
+            .saturating_sub(overlay.origin_y)
+            .clamp(0, overlay.height.saturating_sub(1) as i32) as u32;
+        let lw = (d.frame.width.round() as u32).clamp(1, overlay.width.saturating_sub(lx).max(1));
+        let lh = (d.frame.height.round() as u32).clamp(1, overlay.height.saturating_sub(ly).max(1));
+        return (lx, ly, lw, lh);
+    }
+    (0, 0, overlay.width, overlay.height)
 }
 
 /// Spawn the Screen OCR capture overlay and recognition pipeline off the UI thread.

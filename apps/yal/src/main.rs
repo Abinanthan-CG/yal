@@ -21,6 +21,7 @@ mod screens;
 mod selftest;
 mod shell;
 mod tools;
+mod translate;
 mod win_settings;
 
 use std::process::ExitCode;

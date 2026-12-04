@@ -19,10 +19,21 @@ pub struct OcrLanguage {
     pub display_name: String,
 }
 
+/// One recognized WinRT OCR line with its union pixel bounding box in the input image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WinRtLineBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub text: String,
+}
+
 /// Recognized text lines and the resolved BCP-47 language tag used by Windows OCR.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OcrRecognition {
     pub lines: Vec<String>,
+    pub line_boxes: Vec<WinRtLineBox>,
     pub language_tag: String,
 }
 
@@ -226,27 +237,46 @@ fn recognize_in_mta(
         .map_err(|e| OcrError::RecognitionFailed(format!("OcrResult::Lines failed: {e}")))?;
 
     let mut lines = Vec::new();
+    let mut line_boxes = Vec::new();
     for line in ocr_lines {
         let Ok(words) = line.Words() else {
             continue;
         };
         let mut word_strings = Vec::new();
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         for word in words {
             if let Ok(text) = word.Text() {
                 let s = text.to_string();
                 if !s.is_empty() {
                     word_strings.push(s);
+                    if let Ok(rect) = word.BoundingRect() {
+                        min_x = min_x.min(rect.X);
+                        min_y = min_y.min(rect.Y);
+                        max_x = max_x.max(rect.X + rect.Width);
+                        max_y = max_y.max(rect.Y + rect.Height);
+                    }
                 }
             }
         }
         let joined = join_ocr_words(&word_strings);
         if !joined.is_empty() {
+            if min_x.is_finite() && max_x > min_x && max_y > min_y {
+                line_boxes.push(WinRtLineBox {
+                    x0: min_x,
+                    y0: min_y,
+                    x1: max_x,
+                    y1: max_y,
+                    text: joined.clone(),
+                });
+            }
             lines.push(joined);
         }
     }
 
     Ok(OcrRecognition {
         lines,
+        line_boxes,
         language_tag: resolved_tag,
     })
 }

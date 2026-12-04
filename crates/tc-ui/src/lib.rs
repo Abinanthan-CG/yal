@@ -6,6 +6,7 @@
 pub mod capture_overlay;
 pub mod event;
 pub mod hud;
+pub mod lens_overlay;
 pub mod model;
 pub mod onboarding;
 pub mod paint;
@@ -19,6 +20,10 @@ pub use capture_overlay::{
 };
 pub use event::{ignore, ActionKey, Handler, PaletteEvent, PaletteReply};
 pub use hud::show_hud;
+pub use lens_overlay::{
+    run_lens_overlay, sample_block_colors, LensOverlayConfig, LensOverlayResult, LensRequest,
+    LensTargetLang, LensTranslatedBlock, LensTranslationOutcome,
+};
 pub use model::{
     ActionMenuItem, ActionMenuModel, DetailPane, EditorModel, GridCell, GridModel, Icon,
     IconBitmap, IconKind, InlineArgBanner, Model, PaletteLayout, Row, ToastKind, ToastModel,

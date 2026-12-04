@@ -51,6 +51,11 @@ pub const DEFAULT_COMMAND_HOTKEYS: &[(&str, &str, &str)] = &[
         "Ctrl+Alt+P",
     ),
     ("command:screen-ocr", "Extract Text (OCR)", "Ctrl+Alt+T"),
+    (
+        "command:screen-translate",
+        "Translate Screen (Lens)",
+        "Ctrl+Alt+L",
+    ),
     ("command:color-picker", "Pick Color", "Ctrl+Alt+X"),
 ];
 

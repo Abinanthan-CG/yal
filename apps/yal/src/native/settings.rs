@@ -13,11 +13,15 @@ use crate::launcher::LauncherState;
 use crate::palette::SettingRow;
 use crate::shell::{FILE_SEARCH_ENABLED, FILE_SEARCH_SHOW};
 use crate::tools::{self, KEY_COLOR_PICKER_FORMAT, KEY_OCR_ENGINE, KEY_OCR_LANGUAGE, KEY_OCR_MODE};
+use crate::translate::{
+    self, TranslateProvider, KEY_TRANSLATE_OPENAI_MODEL, KEY_TRANSLATE_OPENAI_URL,
+    KEY_TRANSLATE_PROVIDER, KEY_TRANSLATE_TARGET,
+};
 
 use super::state::{
     pop_to_root_policy, NativeContext, HOTKEY_PRESETS, KEY_LAUNCHER_HOTKEY, KEY_POP_TO_ROOT_SECS,
     KEY_POSITION_X, KEY_POSITION_Y, KEY_RECORD_CMD_HOTKEY_PREFIX, KEY_RECORD_LAUNCHER_HOTKEY,
-    KEY_RESET_WINDOW_POSITION, KEY_WINDOW_MANAGEMENT_ENABLED,
+    KEY_RESET_WINDOW_POSITION, KEY_TRANSLATE_API_KEY_EDIT, KEY_WINDOW_MANAGEMENT_ENABLED,
 };
 
 pub(super) fn theme_from_settings(settings: &WindowsSettings) -> Theme {
@@ -78,6 +82,8 @@ pub(super) fn collect_settings_rows(ctx: &NativeContext, query: &str) -> Vec<Set
     let color_picker_format_value = tools::configured_color_format(&*ctx.settings)
         .label()
         .to_string();
+    let translate_target = translate::configured_target_language(&*ctx.settings);
+    let translate_provider = translate::configured_provider(&*ctx.settings);
 
     let mut extra = vec![
         SettingRow {
@@ -130,7 +136,54 @@ pub(super) fn collect_settings_rows(ctx: &NativeContext, query: &str) -> Vec<Set
                 "OKLCH".to_string(),
             ],
         },
+        SettingRow {
+            key: KEY_TRANSLATE_TARGET.to_string(),
+            label: "Translate Target Language".to_string(),
+            value: translate_target.label.to_string(),
+            options: translate::TARGET_LANGUAGES
+                .iter()
+                .map(|t| t.label.to_string())
+                .collect(),
+        },
+        SettingRow {
+            key: KEY_TRANSLATE_PROVIDER.to_string(),
+            label: "Translate Provider".to_string(),
+            value: translate_provider.label().to_string(),
+            options: vec![
+                TranslateProvider::GoogleFree.label().to_string(),
+                TranslateProvider::DeepL.label().to_string(),
+                TranslateProvider::OpenAiCompat.label().to_string(),
+            ],
+        },
     ];
+
+    if let Some(secret_key) = translate_provider.secret_key() {
+        let key_status = if tc_platform_win::secrets::has_secret(secret_key) {
+            "Configured (DPAPI)"
+        } else {
+            "Not Set"
+        };
+        extra.push(SettingRow {
+            key: KEY_TRANSLATE_API_KEY_EDIT.to_string(),
+            label: format!("{} API Key", translate_provider.short_label()),
+            value: key_status.to_string(),
+            options: Vec::new(),
+        });
+    }
+    if translate_provider == TranslateProvider::OpenAiCompat {
+        extra.push(SettingRow {
+            key: KEY_TRANSLATE_OPENAI_URL.to_string(),
+            label: "Translate Endpoint URL".to_string(),
+            value: translate::configured_openai_base_url(&*ctx.settings),
+            options: Vec::new(),
+        });
+        extra.push(SettingRow {
+            key: KEY_TRANSLATE_OPENAI_MODEL.to_string(),
+            label: "Translate Model".to_string(),
+            value: translate::configured_openai_model(&*ctx.settings),
+            options: Vec::new(),
+        });
+    }
 
     for &(entry_id, label, _) in hotkeys::DEFAULT_COMMAND_HOTKEYS {
         let current = hotkeys::get_command_hotkey(&*ctx.settings, entry_id)
@@ -240,6 +293,22 @@ pub(super) fn advance_native_setting(
         return Some(ToastModel {
             kind: ToastKind::Success,
             message: format!("OCR engine: {}", next.label()),
+        });
+    }
+
+    if key == KEY_TRANSLATE_TARGET {
+        let next = translate::cycle_target_language(&*ctx.settings);
+        return Some(ToastModel {
+            kind: ToastKind::Success,
+            message: format!("Translate target: {}", next.label),
+        });
+    }
+
+    if key == KEY_TRANSLATE_PROVIDER {
+        let next = translate::cycle_provider(&*ctx.settings);
+        return Some(ToastModel {
+            kind: ToastKind::Success,
+            message: format!("Translate provider: {}", next.label()),
         });
     }
 
@@ -353,6 +422,11 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
                     | KEY_OCR_LANGUAGE
                     | KEY_OCR_MODE
                     | KEY_COLOR_PICKER_FORMAT => "Screen OCR & Color Picker",
+                    KEY_TRANSLATE_TARGET
+                    | KEY_TRANSLATE_PROVIDER
+                    | KEY_TRANSLATE_API_KEY_EDIT
+                    | KEY_TRANSLATE_OPENAI_URL
+                    | KEY_TRANSLATE_OPENAI_MODEL => "Screen Translate",
                     KEY_SNIPPETS_AUTO_EXPAND
                     | KEY_WINDOW_MANAGEMENT_ENABLED
                     | FILE_SEARCH_ENABLED
@@ -371,6 +445,9 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
                     KEY_OCR_LANGUAGE => "A",
                     KEY_OCR_MODE => "¶",
                     KEY_COLOR_PICKER_FORMAT => "◉",
+                    KEY_TRANSLATE_TARGET | KEY_TRANSLATE_PROVIDER => "🌐",
+                    KEY_TRANSLATE_API_KEY_EDIT => "🔑",
+                    KEY_TRANSLATE_OPENAI_URL | KEY_TRANSLATE_OPENAI_MODEL => "⚡",
                     KEY_SNIPPETS_AUTO_EXPAND => "✂",
                     KEY_WINDOW_MANAGEMENT_ENABLED => "⊞",
                     FILE_SEARCH_ENABLED | FILE_SEARCH_SHOW => "F",
@@ -404,6 +481,21 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
                     }
                     KEY_COLOR_PICKER_FORMAT => {
                         "Default copy notation for Color Picker & Color Inspector (HEX, RGB, HSL, OKLCH)"
+                    }
+                    KEY_TRANSLATE_TARGET => {
+                        "Default target language for Screen Translate (Ctrl+Alt+L · Tab switches live)"
+                    }
+                    KEY_TRANSLATE_PROVIDER => {
+                        "Google (Free, zero setup), DeepL API, or OpenAI-compatible / local Ollama"
+                    }
+                    KEY_TRANSLATE_API_KEY_EDIT => {
+                        "Press Enter to save or clear API key (encrypted with Windows DPAPI, never backed up)"
+                    }
+                    KEY_TRANSLATE_OPENAI_URL => {
+                        "OpenAI-compatible base URL (https://api.openai.com/v1 or http://127.0.0.1:11434/v1)"
+                    }
+                    KEY_TRANSLATE_OPENAI_MODEL => {
+                        "Model name for OpenAI-compatible translation (e.g. gpt-4o-mini, qwen2.5:7b)"
                     }
                     KEY_SNIPPETS_AUTO_EXPAND => "Auto-expand snippet keywords globally as you type",
                     KEY_WINDOW_MANAGEMENT_ENABLED => {

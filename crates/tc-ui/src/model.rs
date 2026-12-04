@@ -498,6 +498,9 @@ pub struct Model {
     pub click_selects_only: bool,
     /// Optional native multi-line text editor surface (e.g. Edit Clipboard Entry).
     pub editor: Option<EditorModel>,
+    /// When `true`, mask the native header `EDIT` control with password bullets (`•`)
+    /// so pasted secrets (e.g. BYOK API keys) are never displayed in plaintext.
+    pub masked_input: bool,
 }
 
 /// Positioned section header in content-space DIPs (relative to `list_top`).

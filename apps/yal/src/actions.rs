@@ -42,6 +42,7 @@ pub mod id {
     pub const CLIP_QUEUE_PASTE_NEXT: &str = "clip_queue_paste_next";
     pub const CLIP_QUEUE_CLEAR: &str = "clip_queue_clear";
     pub const CLIP_OCR: &str = "clip.ocr";
+    pub const CLIP_TRANSLATE_IMAGE: &str = "clip.translate_image";
     pub const CLIP_DELETE: &str = "clip_delete";
     pub const CLIP_CLEAR_UNPINNED: &str = "clip_clear_unpinned";
 
@@ -419,6 +420,11 @@ pub fn for_clipboard_item(item: &ClipboardItem, queue_len: usize) -> ActionMenuM
             ActionMenuItem::new(id::CLIP_OCR, "Extract Text / QR (OCR)", "Image")
                 .with_shortcut("Ctrl+Shift+O")
                 .with_glyph("⌖"),
+        );
+        items.push(
+            ActionMenuItem::new(id::CLIP_TRANSLATE_IMAGE, "Translate Image (Lens)", "Image")
+                .with_shortcut("Ctrl+Shift+T")
+                .with_glyph("🌐"),
         );
     }
     items.extend([
@@ -915,11 +921,16 @@ mod tests {
 
         assert!(find_item(&for_clipboard_item(&text_item, 0), id::CLIP_OCR).is_none());
         assert!(find_item(&for_clipboard_item(&file_item, 0), id::CLIP_OCR).is_none());
+        assert!(find_item(&for_clipboard_item(&text_item, 0), id::CLIP_TRANSLATE_IMAGE).is_none());
 
         let image_menu = for_clipboard_item(&image_item, 0);
         let ocr_item = find_item(&image_menu, id::CLIP_OCR).expect("image ocr action");
         assert_eq!(ocr_item.title, "Extract Text / QR (OCR)");
         assert_eq!(ocr_item.shortcut, "Ctrl+Shift+O");
+        let translate_item =
+            find_item(&image_menu, id::CLIP_TRANSLATE_IMAGE).expect("image translate action");
+        assert_eq!(translate_item.title, "Translate Image (Lens)");
+        assert_eq!(translate_item.shortcut, "Ctrl+Shift+T");
 
         let ids = item_ids(&image_menu);
         let copy_plain_pos = ids

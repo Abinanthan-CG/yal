@@ -57,6 +57,28 @@ pub(crate) struct TextBox {
     pub score: f32,
 }
 
+/// Recognized OCR text line together with its physical pixel bounding box in the source image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrLineBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub text: String,
+    pub score: f32,
+}
+
+/// A coherent paragraph or UI text block formed by grouping vertically adjacent [`OcrLineBox`]es.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextBlock {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub text: String,
+    pub line_count: usize,
+}
+
 /// Loaded pure-Rust `PP-OCRv6 Small` detection + recognition engine.
 pub struct NeuralOcrEngine {
     det: Model,
@@ -93,6 +115,21 @@ impl NeuralOcrEngine {
         width: u32,
         height: u32,
     ) -> Result<Vec<String>, NeuralOcrError> {
+        Ok(self
+            .recognize_rgba_boxes(rgba, width, height)?
+            .into_iter()
+            .map(|b| b.text)
+            .collect())
+    }
+
+    /// Run full detection + recognition over a tightly-packed 32-bit RGBA (`[R, G, B, A]`) buffer
+    /// and return each recognized text line together with its pixel bounding box in reading order.
+    pub fn recognize_rgba_boxes(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<OcrLineBox>, NeuralOcrError> {
         if width == 0 || height == 0 {
             return Err(NeuralOcrError::InvalidImage);
         }
@@ -105,14 +142,21 @@ impl NeuralOcrEngine {
         }
 
         let boxes = self.detect_lines(rgba, width, height)?;
-        let mut lines = Vec::with_capacity(boxes.len());
+        let mut out = Vec::with_capacity(boxes.len());
         for text_box in &boxes {
             let text = self.recognize_box(rgba, width, height, text_box)?;
             if !text.trim().is_empty() {
-                lines.push(text);
+                out.push(OcrLineBox {
+                    x0: text_box.x0,
+                    y0: text_box.y0,
+                    x1: text_box.x1,
+                    y1: text_box.y1,
+                    text,
+                    score: text_box.score,
+                });
             }
         }
-        Ok(lines)
+        Ok(out)
     }
 
     fn detect_lines(
@@ -355,23 +399,48 @@ fn extract_db_boxes(
     boxes
 }
 
-/// Sort detected boxes into top-to-bottom, left-to-right reading order and merge
-/// horizontally adjacent fragments on the same baseline (e.g. spaced code symbols
-/// like `symbols: _ - + =` or a trailing `{`).
+/// Sort detected boxes into top-to-bottom, left-to-right reading order using a strictly
+/// transitive comparator (row-bucket clustering after total-order `y_center` sort so Rust's
+/// `slice::sort_by` can never panic on staggered baselines), then merge horizontally adjacent
+/// fragments on the same visual line.
 pub(crate) fn sort_and_merge_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
+    if boxes.is_empty() {
+        return boxes;
+    }
+
+    // Step 1: Strict total order by `(y_center, x0)` — guaranteed transitive.
     boxes.sort_by(|a, b| {
         let ay = 0.5 * (a.y0 + a.y1);
         let by = 0.5 * (b.y0 + b.y1);
-        let tol = 0.5 * (a.y1 - a.y0).min(b.y1 - b.y0);
-        if (ay - by).abs() < tol {
-            a.x0.total_cmp(&b.x0)
-        } else {
-            ay.total_cmp(&by)
-        }
+        ay.total_cmp(&by).then_with(|| a.x0.total_cmp(&b.x0))
     });
 
-    let mut merged: Vec<TextBox> = Vec::with_capacity(boxes.len());
+    // Step 2: Cluster into visual rows, then sort each row left-to-right by `x0`.
+    let mut rows: Vec<(f32, f32, Vec<TextBox>)> = Vec::new();
     for b in boxes {
+        let by = 0.5 * (b.y0 + b.y1);
+        let bh = (b.y1 - b.y0).max(1.0);
+        if let Some((row_y, row_h, items)) = rows.last_mut() {
+            let tol = 0.5 * (*row_h).min(bh);
+            if (by - *row_y).abs() < tol {
+                let n = items.len() as f32;
+                *row_y = (*row_y * n + by) / (n + 1.0);
+                *row_h = (*row_h * n + bh) / (n + 1.0);
+                items.push(b);
+                continue;
+            }
+        }
+        rows.push((by, bh, vec![b]));
+    }
+
+    let mut ordered = Vec::new();
+    for (_, _, mut row) in rows {
+        row.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        ordered.extend(row);
+    }
+
+    let mut merged: Vec<TextBox> = Vec::with_capacity(ordered.len());
+    for b in ordered {
         if let Some(prev) = merged.last_mut() {
             let ph = prev.y1 - prev.y0;
             let bh = b.y1 - b.y0;
@@ -431,6 +500,146 @@ pub(crate) fn ctc_greedy_decode(
     }
 
     text
+}
+
+fn is_cjk_scalar(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF
+            | 0x2E80..=0x2FDF
+            | 0x3000..=0x30FF
+            | 0x3100..=0x31FF
+            | 0x3200..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+fn join_block_text(dst: &mut String, next: &str) {
+    let trimmed = next.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        dst.push_str(trimmed);
+        return;
+    }
+    if let (Some(prev_ch), Some(next_ch)) = (dst.chars().last(), trimmed.chars().next()) {
+        if !(is_cjk_scalar(prev_ch) && is_cjk_scalar(next_ch)) {
+            dst.push(' ');
+        }
+    }
+    dst.push_str(trimmed);
+}
+
+/// Group vertically adjacent, same-column [`OcrLineBox`]es into coherent paragraph [`TextBlock`]s
+/// for fluent full-sentence translation while keeping distinct headings, buttons, and columns apart.
+pub fn group_lines_into_blocks(lines: &[OcrLineBox]) -> Vec<TextBlock> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sorted: Vec<&OcrLineBox> = lines.iter().filter(|l| !l.text.trim().is_empty()).collect();
+    // Strict total order by `(y_center, x0)` — guaranteed transitive for driftsort.
+    sorted.sort_by(|a, b| {
+        let ay = 0.5 * (a.y0 + a.y1);
+        let by = 0.5 * (b.y0 + b.y1);
+        ay.total_cmp(&by).then_with(|| a.x0.total_cmp(&b.x0))
+    });
+
+    struct ActiveBlock {
+        block: TextBlock,
+        last_line_y0: f32,
+        last_line_y1: f32,
+        last_line_h: f32,
+        last_line_x0: f32,
+        last_line_x1: f32,
+    }
+
+    let mut active: Vec<ActiveBlock> = Vec::with_capacity(sorted.len());
+
+    for line in sorted {
+        let lh = (line.y1 - line.y0).max(1.0);
+        let lw = (line.x1 - line.x0).max(1.0);
+
+        // Find the closest preceding open block that aligns vertically & horizontally with `line`.
+        let mut best_idx: Option<usize> = None;
+        let mut best_gap = f32::INFINITY;
+
+        for (idx, cand) in active.iter().enumerate() {
+            let avg_h = 0.5 * (cand.last_line_h + lh);
+            let height_ratio = cand.last_line_h.max(lh) / cand.last_line_h.min(lh).max(1.0);
+            if height_ratio > 1.55 {
+                continue;
+            }
+            // Must sit below the previous line (not on the exact same horizontal row as a second column).
+            let v_gap = line.y0 - cand.last_line_y1;
+            if v_gap < -0.25 * avg_h || v_gap > 0.85 * avg_h {
+                continue;
+            }
+            // Reject lines that are vertically centered on the same row.
+            let prev_cy = 0.5 * (cand.last_line_y0 + cand.last_line_y1);
+            let line_cy = 0.5 * (line.y0 + line.y1);
+            if (line_cy - prev_cy).abs() < 0.55 * avg_h {
+                continue;
+            }
+
+            let overlap = (cand.block.x1.min(line.x1) - cand.block.x0.max(line.x0)).max(0.0);
+            let min_w = (cand.block.x1 - cand.block.x0).max(1.0).min(lw);
+            let overlap_ratio = overlap / min_w;
+            let left_aligned = (cand.last_line_x0 - line.x0).abs() <= 1.8 * avg_h
+                && (cand.block.x0 - line.x0).abs() <= 2.2 * avg_h;
+            let right_or_center_overlap = overlap_ratio >= 0.50;
+            // Guard against bridging two side-by-side columns when horizontal ranges don't overlap.
+            let has_any_overlap = overlap > 0.0;
+            let last_x_overlap =
+                (cand.last_line_x1.min(line.x1) - cand.last_line_x0.max(line.x0)).max(0.0) > 0.0;
+
+            if has_any_overlap && (left_aligned && last_x_overlap || right_or_center_overlap) {
+                let score_gap = v_gap.abs();
+                if score_gap < best_gap {
+                    best_gap = score_gap;
+                    best_idx = Some(idx);
+                }
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            let entry = &mut active[idx];
+            entry.block.x0 = entry.block.x0.min(line.x0);
+            entry.block.y0 = entry.block.y0.min(line.y0);
+            entry.block.x1 = entry.block.x1.max(line.x1);
+            entry.block.y1 = entry.block.y1.max(line.y1);
+            join_block_text(&mut entry.block.text, &line.text);
+            entry.block.line_count += 1;
+            entry.last_line_y0 = line.y0;
+            entry.last_line_y1 = line.y1;
+            entry.last_line_h = lh;
+            entry.last_line_x0 = line.x0;
+            entry.last_line_x1 = line.x1;
+        } else {
+            active.push(ActiveBlock {
+                block: TextBlock {
+                    x0: line.x0,
+                    y0: line.y0,
+                    x1: line.x1,
+                    y1: line.y1,
+                    text: line.text.trim().to_string(),
+                    line_count: 1,
+                },
+                last_line_y0: line.y0,
+                last_line_y1: line.y1,
+                last_line_h: lh,
+                last_line_x0: line.x0,
+                last_line_x1: line.x1,
+            });
+        }
+    }
+
+    active.into_iter().map(|a| a.block).collect()
 }
 
 #[cfg(test)]
@@ -543,5 +752,63 @@ mod tests {
             .exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_lines_into_blocks_merges_paragraphs_and_separates_columns_and_headings() {
+        let lines = vec![
+            // Large heading (height 40)
+            OcrLineBox {
+                x0: 20.0,
+                y0: 10.0,
+                x1: 300.0,
+                y1: 50.0,
+                text: "Title Heading".to_string(),
+                score: 0.9,
+            },
+            // Left-column 2-line paragraph (height 20, gap 6)
+            OcrLineBox {
+                x0: 20.0,
+                y0: 62.0,
+                x1: 280.0,
+                y1: 82.0,
+                text: "First line of".to_string(),
+                score: 0.9,
+            },
+            OcrLineBox {
+                x0: 20.0,
+                y0: 88.0,
+                x1: 240.0,
+                y1: 108.0,
+                text: "the paragraph.".to_string(),
+                score: 0.9,
+            },
+            // Right-column 2-line CJK paragraph (separate x range 360..540)
+            OcrLineBox {
+                x0: 360.0,
+                y0: 62.0,
+                x1: 540.0,
+                y1: 82.0,
+                text: "日本語の".to_string(),
+                score: 0.9,
+            },
+            OcrLineBox {
+                x0: 360.0,
+                y0: 88.0,
+                x1: 520.0,
+                y1: 108.0,
+                text: "文章です。".to_string(),
+                score: 0.9,
+            },
+        ];
+
+        let blocks = group_lines_into_blocks(&lines);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].text, "Title Heading");
+        assert_eq!(blocks[0].line_count, 1);
+        assert_eq!(blocks[1].text, "First line of the paragraph.");
+        assert_eq!(blocks[1].line_count, 2);
+        assert_eq!(blocks[2].text, "日本語の文章です。");
+        assert_eq!(blocks[2].line_count, 2);
     }
 }

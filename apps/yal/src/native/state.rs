@@ -27,6 +27,9 @@ use crate::screens::{
 };
 use crate::tools::{OcrPreviewState, ToolsBridge};
 
+/// Virtual Settings key for editing the DPAPI-encrypted translation API key.
+pub(super) const KEY_TRANSLATE_API_KEY_EDIT: &str = "translate.apiKey.edit";
+
 /// Cross-thread command code asking the native palette to open Settings.
 pub const COMMAND_OPEN_SETTINGS: u32 = 1;
 /// Cross-thread command code asking the palette to re-show with a pending status banner.
@@ -208,6 +211,15 @@ pub(super) enum Mode {
         title: String,
         current_alias: Option<String>,
         previous_query: String,
+    },
+    EditSettingValue {
+        key: String,
+        title: String,
+        hint: String,
+        masked: bool,
+        has_existing: bool,
+        previous_query: String,
+        previous_selected: usize,
     },
     CreateQuicklink(QuicklinkDraft),
     RunShell,

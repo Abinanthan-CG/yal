@@ -16,19 +16,21 @@ use crate::features::{ClipboardViewFilter, FeatureStores, PasteNext};
 use crate::hotkeys;
 use crate::launcher::{
     is_power_tool_command, parse_numeric_answer, LauncherState, CALCULATOR_PREFIX,
-    CALCULATOR_SECTION, CMD_COLOR_HISTORY, CMD_COLOR_PICKER, CMD_SCREEN_OCR, CMD_WELCOME_GUIDE,
-    FILE_PREFIX, FILE_SECTION,
+    CALCULATOR_SECTION, CMD_COLOR_HISTORY, CMD_COLOR_PICKER, CMD_SCREEN_OCR, CMD_SCREEN_TRANSLATE,
+    CMD_WELCOME_GUIDE, FILE_PREFIX, FILE_SECTION,
 };
 use crate::onboarding::COMMAND_OPEN_ONBOARDING;
 use crate::open::Runner;
 use crate::screens::{
     create_note_model, create_quicklink_model, create_snippet_model, edit_clipboard_model,
-    files_model, ocr_preview_model, parse_clipboard_file_paths, run_shell_model,
-    shows_create_note_row, shows_create_quicklink_row, shows_create_snippet_row, snippets_model,
-    NoteDraftStep, QuicklinkDraftStep, SnippetDraftStep, FALLBACK_CMD_PREFIX, FALLBACK_URL_PREFIX,
+    edit_setting_value_model, files_model, ocr_preview_model, parse_clipboard_file_paths,
+    run_shell_model, shows_create_note_row, shows_create_quicklink_row, shows_create_snippet_row,
+    snippets_model, NoteDraftStep, QuicklinkDraftStep, SnippetDraftStep, FALLBACK_CMD_PREFIX,
+    FALLBACK_URL_PREFIX,
 };
 use crate::shell::FILE_SEARCH_ENABLED;
 use crate::tools;
+use crate::translate;
 use crate::win_settings::{self, WIN_SETTING_PREFIX, WIN_SETTING_SECTION};
 
 use super::actions::start_hotkey_capture;
@@ -49,7 +51,8 @@ use super::settings::{
 use super::state::{
     lock_or_recover, lock_shown, Mode, NativeContext, RecordingTarget, Shown, APPLICATIONS,
     INLINE_SNIPPET_PREFIX, KEY_RECORD_CMD_HOTKEY_PREFIX, KEY_RECORD_LAUNCHER_HOTKEY,
-    KEY_RESET_WINDOW_POSITION, QUICKLINK_SECTION, ROOT_QUICKLINK_PREFIX, SNIPPET_SECTION,
+    KEY_RESET_WINDOW_POSITION, KEY_TRANSLATE_API_KEY_EDIT, QUICKLINK_SECTION,
+    ROOT_QUICKLINK_PREFIX, SNIPPET_SECTION,
 };
 
 pub(super) fn execute_clipboard_item(
@@ -219,6 +222,26 @@ pub(super) fn handle_escape_or_back(
         }
         Mode::SetAlias { previous_query, .. } => {
             restore_launcher_query(launcher, ctx, &mut shown, previous_query)
+        }
+        Mode::EditSettingValue {
+            previous_query,
+            previous_selected,
+            ..
+        } => {
+            if let Some(ctx) = ctx {
+                let rows = collect_settings_rows(ctx, &previous_query);
+                let sel = previous_selected.min(rows.len().saturating_sub(1));
+                shown.mode = Mode::Settings;
+                shown.query = previous_query.clone();
+                shown.settings_rows = rows.clone();
+                shown.selected = sel;
+                PaletteReply::UpdateWithEdit(
+                    previous_query.clone(),
+                    settings_model_for(&previous_query, &rows, sel),
+                )
+            } else {
+                enter_launcher(launcher, ctx, &mut shown, true)
+            }
         }
         Mode::CreateSnippet(_) => {
             if let Some(ctx) = ctx {
@@ -503,6 +526,16 @@ pub(super) fn handle_activate(
                                     110,
                                 );
                             }
+                            return close_reply();
+                        }
+                        return PaletteReply::Keep;
+                    }
+                    CMD_SCREEN_TRANSLATE => {
+                        if let Some(ctx_shared) = ctx_arc {
+                            shown.visible = false;
+                            shown.last_dismissed_at = Some(Instant::now());
+                            drop(shown);
+                            tools::launch_screen_translate(Arc::clone(&ctx_shared.settings), 110);
                             return close_reply();
                         }
                         return PaletteReply::Keep;
@@ -859,6 +892,61 @@ pub(super) fn handle_activate(
             }
             reply
         }
+        Mode::EditSettingValue {
+            key,
+            title,
+            previous_query,
+            previous_selected,
+            ..
+        } => {
+            let Some(ctx) = ctx else {
+                return PaletteReply::Keep;
+            };
+            let trimmed = shown.query.trim().to_string();
+            let toast = if key == KEY_TRANSLATE_API_KEY_EDIT {
+                let provider = translate::configured_provider(&*ctx.settings);
+                if let Some(secret_key) = provider.secret_key() {
+                    match tc_platform_win::secrets::set_secret(secret_key, &trimmed) {
+                        Ok(()) => ToastModel {
+                            kind: ToastKind::Success,
+                            message: if trimmed.is_empty() {
+                                format!("Cleared {} API key", provider.short_label())
+                            } else {
+                                format!("Saved {} API key (DPAPI)", provider.short_label())
+                            },
+                        },
+                        Err(err) => ToastModel {
+                            kind: ToastKind::Error,
+                            message: format!("Failed to save API key: {err}"),
+                        },
+                    }
+                } else {
+                    ToastModel {
+                        kind: ToastKind::Info,
+                        message: "Google Free requires no API key".to_string(),
+                    }
+                }
+            } else {
+                let _ = ctx.settings.set(&key, &trimmed);
+                ToastModel {
+                    kind: ToastKind::Success,
+                    message: if trimmed.is_empty() {
+                        format!("Reset {title} to default")
+                    } else {
+                        format!("Saved {title}")
+                    },
+                }
+            };
+            let rows = collect_settings_rows(ctx, &previous_query);
+            let sel = previous_selected.min(rows.len().saturating_sub(1));
+            shown.mode = Mode::Settings;
+            shown.query = previous_query.clone();
+            shown.settings_rows = rows.clone();
+            shown.selected = sel;
+            let mut model = settings_model_for(&previous_query, &rows, sel);
+            model.toast = Some(toast);
+            PaletteReply::UpdateWithEdit(previous_query, model)
+        }
         Mode::CreateQuicklink(draft) => {
             let Some(ctx) = ctx else {
                 return PaletteReply::Keep;
@@ -1105,6 +1193,64 @@ pub(super) fn handle_activate(
                     tc_ui::post_reset_position(handle);
                 }
                 return PaletteReply::Keep;
+            }
+            if key == KEY_TRANSLATE_API_KEY_EDIT {
+                let provider = translate::configured_provider(&*ctx.settings);
+                let has_existing = provider
+                    .secret_key()
+                    .is_some_and(tc_platform_win::secrets::has_secret);
+                let title = format!("{} API Key", provider.short_label());
+                let hint =
+                    "Encrypted per-user with Windows DPAPI (never exported in backups)".to_string();
+                let prev_q = shown.query.clone();
+                shown.mode = Mode::EditSettingValue {
+                    key: KEY_TRANSLATE_API_KEY_EDIT.to_string(),
+                    title: title.clone(),
+                    hint: hint.clone(),
+                    masked: true,
+                    has_existing,
+                    previous_query: prev_q,
+                    previous_selected: index,
+                };
+                shown.query.clear();
+                shown.selected = 0;
+                return PaletteReply::UpdateWithEdit(
+                    String::new(),
+                    edit_setting_value_model(&title, &hint, true, has_existing, ""),
+                );
+            }
+            if key == translate::KEY_TRANSLATE_OPENAI_URL
+                || key == translate::KEY_TRANSLATE_OPENAI_MODEL
+            {
+                let (title, hint, current) = if key == translate::KEY_TRANSLATE_OPENAI_URL {
+                    (
+                        "Translate Endpoint URL".to_string(),
+                        "OpenAI-compatible base URL (e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1)".to_string(),
+                        translate::configured_openai_base_url(&*ctx.settings),
+                    )
+                } else {
+                    (
+                        "Translate Model".to_string(),
+                        "Model ID (e.g. gpt-4o-mini, gemini-2.5-flash, qwen2.5:7b)".to_string(),
+                        translate::configured_openai_model(&*ctx.settings),
+                    )
+                };
+                let prev_q = shown.query.clone();
+                shown.mode = Mode::EditSettingValue {
+                    key,
+                    title: title.clone(),
+                    hint: hint.clone(),
+                    masked: false,
+                    has_existing: true,
+                    previous_query: prev_q,
+                    previous_selected: index,
+                };
+                shown.query = current.clone();
+                shown.selected = 0;
+                return PaletteReply::UpdateWithEdit(
+                    current.clone(),
+                    edit_setting_value_model(&title, &hint, false, true, &current),
+                );
             }
             let query = shown.query.clone();
             let toast = advance_native_setting(ctx, launcher, handle_slot, &key);

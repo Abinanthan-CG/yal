@@ -38,7 +38,7 @@ use tc_ui::{
 use crate::hotkeys::{self, BINDING_LAUNCHER_TOGGLE};
 use crate::launcher::{
     is_power_tool_command, LauncherState, CMD_COLOR_HISTORY, CMD_COLOR_PICKER, CMD_SCREEN_OCR,
-    CMD_WELCOME_GUIDE, RANKING_FILE,
+    CMD_SCREEN_TRANSLATE, CMD_WELCOME_GUIDE, RANKING_FILE,
 };
 use crate::onboarding::{
     self, COMMAND_ONBOARDING_CAPTURE_DONE, COMMAND_ONBOARDING_FINISHED,
@@ -47,9 +47,9 @@ use crate::onboarding::{
 use crate::open::Runner;
 use crate::screens::{
     calc_history_model, color_history_model, create_note_model, create_quicklink_model,
-    create_snippet_model, emoji_model, files_model, notes_model, ocr_preview_model,
-    quicklink_arg_model, quicklinks_model, run_shell_model, set_alias_model, snippets_model,
-    status_screen_model, windows_model,
+    create_snippet_model, edit_setting_value_model, emoji_model, files_model, notes_model,
+    ocr_preview_model, quicklink_arg_model, quicklinks_model, run_shell_model, set_alias_model,
+    snippets_model, status_screen_model, windows_model,
 };
 use crate::tools::{self, COMMAND_OPEN_COLOR_INSPECTOR, COMMAND_OPEN_OCR_PREVIEW};
 
@@ -285,6 +285,19 @@ fn build(
                     let should_reset = policy.should_reset(shown.last_dismissed_at, Instant::now());
 
                     if shown.mode != Mode::Launcher {
+                        if matches!(shown.mode, Mode::EditSettingValue { masked: true, .. }) {
+                            // Never retain or re-display a partially typed API key across hides.
+                            shown.query.clear();
+                            if let Some(ctx) = handler_context.as_ref() {
+                                return enter_settings(ctx, &mut shown);
+                            }
+                            return enter_launcher(
+                                &handler_launcher,
+                                handler_context.as_deref(),
+                                &mut shown,
+                                true,
+                            );
+                        }
                         if should_reset {
                             if let Some(ctx) = handler_context.as_ref() {
                                 ctx.palette.back_to_root();
@@ -651,6 +664,14 @@ fn build(
                                 }
                                 return close_reply();
                             }
+                            CMD_SCREEN_TRANSLATE => {
+                                let delay = if actually_visible { 110 } else { 0 };
+                                shown.visible = false;
+                                shown.last_dismissed_at = Some(Instant::now());
+                                drop(shown);
+                                tools::launch_screen_translate(Arc::clone(&ctx.settings), delay);
+                                return close_reply();
+                            }
                             CMD_COLOR_PICKER => {
                                 let delay = if actually_visible { 110 } else { 0 };
                                 shown.visible = false;
@@ -958,6 +979,19 @@ fn build(
                         } => PaletteReply::Update(set_alias_model(
                             &title,
                             current_alias.as_deref(),
+                            &query,
+                        )),
+                        Mode::EditSettingValue {
+                            title,
+                            hint,
+                            masked,
+                            has_existing,
+                            ..
+                        } => PaletteReply::Update(edit_setting_value_model(
+                            &title,
+                            &hint,
+                            masked,
+                            has_existing,
                             &query,
                         )),
                         Mode::CreateQuicklink(draft) => {

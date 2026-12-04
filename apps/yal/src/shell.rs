@@ -447,6 +447,17 @@ fn dispatch_global_command_hotkey(
         return;
     }
 
+    if entry_id == crate::launcher::CMD_SCREEN_TRANSLATE {
+        let delay = if tc_ui::is_visible(handle) {
+            tc_ui::post_close(handle);
+            110
+        } else {
+            0
+        };
+        crate::tools::launch_screen_translate(Arc::clone(settings), delay);
+        return;
+    }
+
     if entry_id == crate::launcher::CMD_COLOR_PICKER {
         let delay = if tc_ui::is_visible(handle) {
             tc_ui::post_close(handle);

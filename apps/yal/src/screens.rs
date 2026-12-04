@@ -1928,6 +1928,74 @@ pub fn run_shell_model(input: &str, last_result: Option<&str>) -> Model {
     }
 }
 
+/// Build a clean inline text-input prompt for editing a setting value or DPAPI secret
+/// (such as DeepL / OpenAI-compatible API keys, endpoint URLs, or model names).
+pub fn edit_setting_value_model(
+    title: &str,
+    hint: &str,
+    masked: bool,
+    has_existing: bool,
+    input: &str,
+) -> Model {
+    let trimmed = input.trim();
+    let headline = if trimmed.is_empty() {
+        if has_existing {
+            format!("Clear {title}")
+        } else {
+            format!("Enter {title}")
+        }
+    } else if masked {
+        let len = trimmed.chars().count();
+        let preview = if len >= 6 {
+            let tail: String = trimmed.chars().skip(len - 4).collect();
+            format!("••••••{tail} ({len} chars)")
+        } else {
+            format!("•••• ({len} chars)")
+        };
+        format!("Save {title}: {preview}")
+    } else {
+        format!("Save {title}: {trimmed}")
+    };
+
+    let detail = if has_existing && trimmed.is_empty() {
+        format!("{hint} — leave empty and press Enter to clear")
+    } else {
+        hint.to_string()
+    };
+
+    Model {
+        query: input.to_string(),
+        rows: vec![Row::detailed(headline, detail)
+            .with_section("Settings")
+            .with_shortcut("↵ Save")
+            .with_icon(Icon::new("⚙", Color::rgb(0x5e, 0x8b, 0xff)))],
+        selected: 0,
+        hovered: None,
+        footer: format!("Settings · {title}"),
+        placeholder: if masked {
+            "Paste API key (empty to clear)…".to_string()
+        } else {
+            format!("Type {title} (empty for default)…")
+        },
+        header_badge: Some(title.to_string()),
+        result_count: Some("Press Enter to save".to_string()),
+        footer_hints: vec![
+            ("↵".to_string(), "Save".to_string()),
+            ("Esc".to_string(), "Back".to_string()),
+        ],
+        scroll_offset: 0.0,
+        grid: None,
+        back_button: true,
+        inline_arg: Some(InlineArgBanner {
+            command_name: title.to_string(),
+            arg_label: if masked { "Key" } else { "Value" }.to_string(),
+        }),
+        primary_action: Some("Save".to_string()),
+        masked_input: masked,
+        ..Model::default()
+    }
+}
+
 /// Build the inline Set Alias entry prompt for a launcher item or snippet.
 pub fn set_alias_model(target_title: &str, current_alias: Option<&str>, input: &str) -> Model {
     let trimmed = input.trim();

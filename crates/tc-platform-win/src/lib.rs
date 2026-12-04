@@ -20,7 +20,8 @@ pub mod ocr;
 pub mod paste;
 mod paths;
 mod programs;
-mod quit;
+pub mod quit;
+pub mod secrets;
 mod single_instance;
 mod system_actions;
 pub mod tray;
@@ -37,7 +38,7 @@ pub use dialog::pick_file;
 pub use file_watcher::FileWatcher;
 pub use ocr::{
     available_ocr_languages, open_windows_language_settings, recognize_rgba, OcrError, OcrLanguage,
-    OcrRecognition,
+    OcrRecognition, WinRtLineBox,
 };
 /// The Windows clipboard, as text.
 pub fn clipboard() -> WindowsClipboard {
@@ -77,7 +78,7 @@ pub use hotkey::{
     HookDecision, HotkeyBinding, HotkeyCapture, HotkeyMatcher, HotkeyModifiers, HotkeyTrigger,
     KeyEvent, ModifierKey, ModifierSide, SnippetExpander, WindowsHotkey, TAP_WINDOW_MS,
 };
-pub use http::{https_download_to_file, https_get};
+pub use http::{https_download_to_file, https_get, https_post_json};
 pub use icons::{application_icon, extract_icon, shell_item_icon, IconImage};
 pub use job::ChildJobGuard;
 pub use launch::{open, open_in_terminal, recycle, reveal, run_as_admin, show_properties};

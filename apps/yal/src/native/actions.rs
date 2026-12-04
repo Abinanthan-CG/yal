@@ -193,6 +193,25 @@ pub(super) fn handle_action(
             Mode::SetAlias { previous_query, .. } => {
                 return restore_launcher_query(launcher, ctx, &mut shown, previous_query);
             }
+            Mode::EditSettingValue {
+                previous_query,
+                previous_selected,
+                ..
+            } => {
+                if let Some(ctx) = ctx {
+                    let rows = collect_settings_rows(ctx, &previous_query);
+                    let sel = previous_selected.min(rows.len().saturating_sub(1));
+                    shown.mode = Mode::Settings;
+                    shown.query = previous_query.clone();
+                    shown.settings_rows = rows.clone();
+                    shown.selected = sel;
+                    return PaletteReply::UpdateWithEdit(
+                        previous_query.clone(),
+                        settings_model_for(&previous_query, &rows, sel),
+                    );
+                }
+                return enter_launcher(launcher, ctx, &mut shown, true);
+            }
             Mode::Files => {
                 if let Some(dir) = shown.file_dir.clone() {
                     let next_dir = dir
@@ -1371,8 +1390,9 @@ pub(super) fn handle_action_menu_choice(
             handle_copy_chord(selected, shown_lock, launcher, ctx, close_with_hud)
         }
 
-        // Clipboard Image OCR
-        actions::id::CLIP_OCR => {
+        // Clipboard Image OCR & Lens Translation
+        actions::id::CLIP_OCR | actions::id::CLIP_TRANSLATE_IMAGE => {
+            let is_translate = action_id == actions::id::CLIP_TRANSLATE_IMAGE;
             let Some(ctx_shared) = ctx_arc else {
                 return PaletteReply::Keep;
             };
@@ -1402,13 +1422,24 @@ pub(super) fn handle_action_menu_choice(
                     shown.visible = false;
                     shown.last_dismissed_at = Some(Instant::now());
                 }
-                tools::run_clipboard_image_ocr(png_bytes, Arc::clone(&ctx_shared.settings));
+                if is_translate {
+                    tools::run_clipboard_image_translate(
+                        png_bytes,
+                        Arc::clone(&ctx_shared.settings),
+                    );
+                } else {
+                    tools::run_clipboard_image_ocr(png_bytes, Arc::clone(&ctx_shared.settings));
+                }
                 close_reply()
             } else {
                 let mut shown = lock_shown(shown_lock);
                 let toast = ToastModel {
                     kind: ToastKind::Error,
-                    message: "Clipboard image unavailable for OCR".to_string(),
+                    message: if is_translate {
+                        "Clipboard image unavailable for translation".to_string()
+                    } else {
+                        "Clipboard image unavailable for OCR".to_string()
+                    },
                 };
                 match rebuild_current_model(ctx, &mut shown, Some(toast)) {
                     Some(model) => PaletteReply::Update(model),

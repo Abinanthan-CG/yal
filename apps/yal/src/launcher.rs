@@ -68,6 +68,7 @@ pub const FILE_PREFIX: &str = "file:";
 
 /// Built-in native power-tool command entry IDs.
 pub const CMD_SCREEN_OCR: &str = "command:screen-ocr";
+pub const CMD_SCREEN_TRANSLATE: &str = "command:screen-translate";
 pub const CMD_COLOR_PICKER: &str = "command:color-picker";
 pub const CMD_COLOR_HISTORY: &str = "command:color-history";
 pub const CMD_WELCOME_GUIDE: &str = "command:welcome-guide";
@@ -95,6 +96,24 @@ const POWER_TOOL_COMMANDS: &[PowerToolSpec] = &[
             "normcap",
             "scan",
             "read",
+        ],
+    },
+    PowerToolSpec {
+        id: CMD_SCREEN_TRANSLATE,
+        name: "Translate Screen (Lens)",
+        detail: "Translate text on screen in place like Google Lens",
+        keywords: &[
+            "translate",
+            "lens",
+            "google lens",
+            "screen translate",
+            "ocr",
+            "language",
+            "japanese",
+            "chinese",
+            "spanish",
+            "french",
+            "german",
         ],
     },
     PowerToolSpec {
