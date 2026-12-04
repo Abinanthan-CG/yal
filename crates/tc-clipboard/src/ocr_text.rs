@@ -554,10 +554,13 @@ pub fn prepare_ocr_rgba(rgba: &[u8], width: u32, height: u32) -> Option<(Vec<u8>
         let target_h = ((f64::from(height) * downscale).floor() as u32).clamp(1, max_inner);
         (target_w, target_h)
     } else {
-        // Upscale desktop-sized captures (which often use 12-16px UI/code fonts)
-        // to 2x whenever the result stays within Windows OCR's 2400px ceiling,
-        // and 3x for very short single-line strips (< 48px tall).
-        let desired_scale: u32 = if height < 48 { 3 } else { 2 };
+        let desired_scale: u32 = if height < 48 {
+            3
+        } else if width < 320 || height < 140 {
+            2
+        } else {
+            1
+        };
 
         let mut scale = desired_scale;
         while scale > 1 {
@@ -914,17 +917,11 @@ mod tests {
         assert_eq!(mw, 100 * 2 + 48);
         assert_eq!(mh, 60 * 2 + 48);
 
-        // Desktop-sized capture (320x140 => 2x scale since 688x328 <= 2400).
-        let desktop = vec![200u8; 320 * 140 * 4];
-        let (_, dw, dh) = prepare_ocr_rgba(&desktop, 320, 140).unwrap();
-        assert_eq!(dw, 320 * 2 + 48);
-        assert_eq!(dh, 140 * 2 + 48);
-
-        // Very large capture where 2x would exceed 2400px => stays at 1x scale.
-        let big = vec![200u8; 1400 * 900 * 4];
-        let (_, bw, bh) = prepare_ocr_rgba(&big, 1400, 900).unwrap();
-        assert_eq!(bw, 1400 + 48);
-        assert_eq!(bh, 900 + 48);
+        // Large capture (>= 320x140 => 1x scale)
+        let big = vec![200u8; 320 * 140 * 4];
+        let (_, bw, bh) = prepare_ocr_rgba(&big, 320, 140).unwrap();
+        assert_eq!(bw, 320 + 48);
+        assert_eq!(bh, 140 + 48);
 
         // Wide short capture (1000x20): 3x would exceed 2400px width, 2x fits (2048 <= 2400).
         let wide_short = vec![255u8; 1000 * 20 * 4];
