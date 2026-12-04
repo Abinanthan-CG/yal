@@ -4,6 +4,8 @@
 //! and system proxy settings, with strict timeouts and a hard response-size cap.
 
 use std::ffi::c_void;
+use std::io::Write;
+use std::path::Path;
 
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
@@ -14,7 +16,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_STATUS_CODE,
 };
 
-/// Maximum response body size (2 MiB — plenty for exchange rate JSON feeds).
+/// Maximum response body size for in-memory text fetches (2 MiB — exchange rate JSON feeds).
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// RAII guard for a `WinHttp` `HINTERNET` handle (`*mut c_void`).
@@ -30,8 +32,13 @@ impl Drop for WinHttpHandle {
     }
 }
 
-/// Perform a blocking HTTPS/HTTP GET request and return the UTF-8 response body.
-pub fn https_get(url: &str, timeout_ms: i32) -> Result<String, String> {
+struct OpenHttpRequest {
+    _session: WinHttpHandle,
+    _connect: WinHttpHandle,
+    request: WinHttpHandle,
+}
+
+fn open_get_request(url: &str, timeout_ms: i32) -> Result<OpenHttpRequest, String> {
     let wide_url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
 
     let mut host_buf = vec![0u16; 256];
@@ -65,7 +72,7 @@ pub fn https_get(url: &str, timeout_ms: i32) -> Result<String, String> {
     };
     path.push(0);
 
-    let agent: Vec<u16> = "YAL-Launcher/1.0\0".encode_utf16().collect();
+    let agent: Vec<u16> = "YAL-Launcher/1.2\0".encode_utf16().collect();
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(agent.as_ptr()),
@@ -137,11 +144,22 @@ pub fn https_get(url: &str, timeout_ms: i32) -> Result<String, String> {
         return Err(format!("HTTP status {status_code}"));
     }
 
+    Ok(OpenHttpRequest {
+        _session: session,
+        _connect: connect,
+        request,
+    })
+}
+
+/// Perform a blocking HTTPS/HTTP GET request and return the UTF-8 response body.
+pub fn https_get(url: &str, timeout_ms: i32) -> Result<String, String> {
+    let open = open_get_request(url, timeout_ms)?;
+
     let mut body = Vec::new();
     loop {
         let mut available: u32 = 0;
         unsafe {
-            WinHttpQueryDataAvailable(request.0, &mut available)
+            WinHttpQueryDataAvailable(open.request.0, &mut available)
                 .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
         }
         if available == 0 {
@@ -156,7 +174,7 @@ pub fn https_get(url: &str, timeout_ms: i32) -> Result<String, String> {
         let mut read: u32 = 0;
         unsafe {
             WinHttpReadData(
-                request.0,
+                open.request.0,
                 body[start..].as_mut_ptr() as *mut c_void,
                 chunk_len as u32,
                 &mut read,
@@ -170,6 +188,70 @@ pub fn https_get(url: &str, timeout_ms: i32) -> Result<String, String> {
     }
 
     String::from_utf8(body).map_err(|e| format!("response was not valid UTF-8: {e}"))
+}
+
+/// Stream a blocking HTTPS GET download directly to `dest` in 64 KiB chunks with a
+/// hard byte ceiling `max_bytes`. Uses Windows Schannel TLS and follows HTTPS redirects
+/// automatically without pulling external HTTP/TLS crates.
+pub fn https_download_to_file(
+    url: &str,
+    dest: &Path,
+    max_bytes: usize,
+    timeout_ms: i32,
+) -> Result<usize, String> {
+    if !url.starts_with("https://") {
+        return Err("only https:// downloads are permitted".to_string());
+    }
+    let open = open_get_request(url, timeout_ms)?;
+
+    let mut file = std::fs::File::create(dest)
+        .map_err(|e| format!("could not create `{}`: {e}", dest.display()))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: usize = 0;
+
+    let result = (|| -> Result<usize, String> {
+        loop {
+            let mut available: u32 = 0;
+            unsafe {
+                WinHttpQueryDataAvailable(open.request.0, &mut available)
+                    .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
+            }
+            if available == 0 {
+                break;
+            }
+            let to_read = (available as usize).min(buf.len());
+            let mut read: u32 = 0;
+            unsafe {
+                WinHttpReadData(
+                    open.request.0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    to_read as u32,
+                    &mut read,
+                )
+                .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+            }
+            if read == 0 {
+                break;
+            }
+            let n = read as usize;
+            total = total
+                .checked_add(n)
+                .ok_or_else(|| "download size overflow".to_string())?;
+            if total > max_bytes {
+                return Err(format!("download exceeded limit ({max_bytes} bytes)"));
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("write failed: {e}"))?;
+        }
+        file.flush().map_err(|e| format!("flush failed: {e}"))?;
+        Ok(total)
+    })();
+
+    if result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(dest);
+    }
+    result
 }
 
 #[cfg(test)]

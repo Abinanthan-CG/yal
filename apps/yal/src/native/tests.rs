@@ -6,7 +6,9 @@ use crate::hotkeys::HotkeyController;
 use crate::launcher::{ResultRow, CALCULATOR_SECTION, COMMAND_SECTION, FILE_SECTION};
 use crate::onboarding::OnboardingBridge;
 use crate::palette::{PaletteState, SettingRow};
-use crate::tools::{ToolsBridge, KEY_COLOR_PICKER_FORMAT, KEY_OCR_LANGUAGE, KEY_OCR_MODE};
+use crate::tools::{
+    ToolsBridge, KEY_COLOR_PICKER_FORMAT, KEY_OCR_ENGINE, KEY_OCR_LANGUAGE, KEY_OCR_MODE,
+};
 use crate::win_settings::WIN_SETTING_SECTION;
 
 use super::render_model::*;
@@ -204,6 +206,7 @@ fn settings_rows_and_model_include_ocr_color_picker_and_action_hotkeys() {
     };
 
     let rows = collect_settings_rows(&ctx, "");
+    let ocr_engine_pos = rows.iter().position(|r| r.key == KEY_OCR_ENGINE);
     let ocr_lang_pos = rows.iter().position(|r| r.key == KEY_OCR_LANGUAGE);
     let ocr_mode_pos = rows.iter().position(|r| r.key == KEY_OCR_MODE);
     let color_fmt_pos = rows.iter().position(|r| r.key == KEY_COLOR_PICKER_FORMAT);
@@ -215,10 +218,12 @@ fn settings_rows_and_model_include_ocr_color_picker_and_action_hotkeys() {
     let ocr_hk_row = rows.iter().find(|r| r.key == ocr_hk_key);
     let color_hk_row = rows.iter().find(|r| r.key == color_hk_key);
 
+    assert!(ocr_engine_pos.is_some());
     assert!(ocr_lang_pos.is_some());
     assert!(ocr_mode_pos.is_some());
     assert!(color_fmt_pos.is_some());
     assert!(first_action_hk_pos.is_some());
+    assert!(ocr_engine_pos < ocr_lang_pos);
     assert!(ocr_lang_pos < ocr_mode_pos);
     assert!(ocr_mode_pos < color_fmt_pos);
     assert!(color_fmt_pos < first_action_hk_pos);

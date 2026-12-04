@@ -8,6 +8,7 @@ members = [
     "crates/tc-emoji",
     "crates/tc-snippets",
     "crates/tc-clipboard",
+    "crates/tc-ocr",
     "crates/tc-files",
     "crates/tc-windows",
     "crates/tc-backup",
@@ -24,9 +25,9 @@ members = [
 [workspace.package]
 version = "1.2.0"
 edition = "2021"
-# The real floor, not a guess: `rusqlite` 0.41 declares Rust 1.89, and `libsqlite3-sys`
-# 0.39 declares 1.88. The pinned toolchain is 1.99.1 (see rust-toolchain.toml).
-rust-version = "1.89"
+# `rten` 0.28 (pure-Rust neural OCR runtime) declares Rust 1.94.
+# The pinned toolchain is 1.99.1 (see rust-toolchain.toml).
+rust-version = "1.94"
 license = "AGPL-3.0-only"
 authors = ["Abinanthan-CG", "YAL contributors"]
 repository = "https://github.com/Abinanthan-CG/yal"
@@ -63,6 +64,8 @@ zstd = "0.13"
 tar = "0.4"
 flate2 = "1"
 rqrr = { version = "0.11", default-features = false }
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.28"
 walkdir = "2"
 globset = "0.4"
 toml_datetime = "0.7"
@@ -92,6 +95,11 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Keep RTen's GEMM kernels at full AVX2/NEON optimization while the rest of the
+# workspace stays size-optimized (`opt-level = "s"`).
+[profile.release.package.rten-gemm]
+opt-level = 3
 
 [workspace.lints.clippy]
 perf = { level = "warn", priority = -1 }

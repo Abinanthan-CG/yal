@@ -14,6 +14,7 @@ mod handle;
 pub mod hotkey;
 pub mod http;
 pub mod icons;
+pub mod job;
 mod launch;
 pub mod ocr;
 pub mod paste;
@@ -76,8 +77,9 @@ pub use hotkey::{
     HookDecision, HotkeyBinding, HotkeyCapture, HotkeyMatcher, HotkeyModifiers, HotkeyTrigger,
     KeyEvent, ModifierKey, ModifierSide, SnippetExpander, WindowsHotkey, TAP_WINDOW_MS,
 };
-pub use http::https_get;
+pub use http::{https_download_to_file, https_get};
 pub use icons::{application_icon, extract_icon, shell_item_icon, IconImage};
+pub use job::ChildJobGuard;
 pub use launch::{open, open_in_terminal, recycle, reveal, run_as_admin, show_properties};
 pub use paste::{
     copy_and_paste_async, erase_and_paste_async, has_paste_target, paste_files_async,

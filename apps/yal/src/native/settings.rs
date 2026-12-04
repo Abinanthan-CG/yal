@@ -12,7 +12,7 @@ use crate::hotkeys::{self, KEY_HOTKEY_HYPERKEY, KEY_HOTKEY_LAUNCHER, KEY_SNIPPET
 use crate::launcher::LauncherState;
 use crate::palette::SettingRow;
 use crate::shell::{FILE_SEARCH_ENABLED, FILE_SEARCH_SHOW};
-use crate::tools::{self, KEY_COLOR_PICKER_FORMAT, KEY_OCR_LANGUAGE, KEY_OCR_MODE};
+use crate::tools::{self, KEY_COLOR_PICKER_FORMAT, KEY_OCR_ENGINE, KEY_OCR_LANGUAGE, KEY_OCR_MODE};
 
 use super::state::{
     pop_to_root_policy, NativeContext, HOTKEY_PRESETS, KEY_LAUNCHER_HOTKEY, KEY_POP_TO_ROOT_SECS,
@@ -65,6 +65,7 @@ pub(super) fn collect_settings_rows(ctx: &NativeContext, query: &str) -> Vec<Set
             .and_then(|s| s.trim().parse::<i32>().ok())
             .is_some();
 
+    let ocr_engine_value = tools::ocr_engine_display(tools::configured_ocr_engine(&*ctx.settings));
     let ocr_language_value = tools::ocr_language_display(
         &tools::configured_ocr_language(&*ctx.settings),
         &tc_platform_win::available_ocr_languages(),
@@ -96,6 +97,15 @@ pub(super) fn collect_settings_rows(ctx: &NativeContext, query: &str) -> Vec<Set
             label: "CapsLock Hyperkey".to_string(),
             value: if hyperkey_on { "true" } else { "false" }.to_string(),
             options: vec!["true".to_string(), "false".to_string()],
+        },
+        SettingRow {
+            key: KEY_OCR_ENGINE.to_string(),
+            label: "OCR Engine".to_string(),
+            value: ocr_engine_value,
+            options: vec![
+                "PP-OCRv6 (Neural)".to_string(),
+                "Windows (WinRT)".to_string(),
+            ],
         },
         SettingRow {
             key: KEY_OCR_LANGUAGE.to_string(),
@@ -225,6 +235,14 @@ pub(super) fn advance_native_setting(
         return None;
     }
 
+    if key == KEY_OCR_ENGINE {
+        let next = tools::toggle_ocr_engine(&*ctx.settings);
+        return Some(ToastModel {
+            kind: ToastKind::Success,
+            message: format!("OCR engine: {}", next.label()),
+        });
+    }
+
     if key == KEY_OCR_LANGUAGE {
         return match tools::cycle_ocr_language(&*ctx.settings) {
             Ok(label) => Some(ToastModel {
@@ -331,9 +349,10 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
                     | KEY_HOTKEY_LAUNCHER
                     | KEY_LAUNCHER_HOTKEY
                     | KEY_HOTKEY_HYPERKEY => "Hotkeys",
-                    KEY_OCR_LANGUAGE | KEY_OCR_MODE | KEY_COLOR_PICKER_FORMAT => {
-                        "Screen OCR & Color Picker"
-                    }
+                    KEY_OCR_ENGINE
+                    | KEY_OCR_LANGUAGE
+                    | KEY_OCR_MODE
+                    | KEY_COLOR_PICKER_FORMAT => "Screen OCR & Color Picker",
                     KEY_SNIPPETS_AUTO_EXPAND
                     | KEY_WINDOW_MANAGEMENT_ENABLED
                     | FILE_SEARCH_ENABLED
@@ -348,6 +367,7 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
                     KEY_RECORD_LAUNCHER_HOTKEY => "⏺",
                     KEY_HOTKEY_LAUNCHER | KEY_LAUNCHER_HOTKEY => "⌘",
                     KEY_HOTKEY_HYPERKEY => "✦",
+                    KEY_OCR_ENGINE => "◈",
                     KEY_OCR_LANGUAGE => "A",
                     KEY_OCR_MODE => "¶",
                     KEY_COLOR_PICKER_FORMAT => "◉",
@@ -373,8 +393,11 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
                         "Cycle built-in global shortcut presets"
                     }
                     KEY_HOTKEY_HYPERKEY => "Hold CapsLock as Ctrl+Alt+Shift+Win Hyperkey",
+                    KEY_OCR_ENGINE => {
+                        "PP-OCRv6 Small (pure-Rust neural, 50 languages, code & symbols) or Windows WinRT"
+                    }
                     KEY_OCR_LANGUAGE => {
-                        "Cycle Auto (System) and installed Windows OCR language packs"
+                        "Cycle Auto (System) and installed Windows OCR language packs (WinRT fallback)"
                     }
                     KEY_OCR_MODE => {
                         "Smart (NormCap) reflows wrapped paragraphs · Raw keeps exact line breaks"

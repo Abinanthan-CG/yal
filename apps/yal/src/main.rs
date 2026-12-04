@@ -13,6 +13,7 @@ mod features;
 mod hotkeys;
 mod launcher;
 mod native;
+mod ocr_worker;
 mod onboarding;
 mod open;
 mod palette;
@@ -26,6 +27,11 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+
+    // Ephemeral neural OCR subprocess: zero UI, zero tray, zero single-instance lock.
+    if arguments.iter().any(|a| a == "--ocr-worker") {
+        return ocr_worker::run_worker(&arguments);
+    }
 
     if arguments.iter().any(|a| a == "--self-test") {
         tc_platform_win::attach_parent_console_if_needed();

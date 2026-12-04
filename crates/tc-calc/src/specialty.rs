@@ -1026,7 +1026,7 @@ fn eval_physical_constants(raw: &str) -> Option<CalcResult> {
             raw.to_string(),
             "Constant",
             "φ",
-            Payload::number(1.618_033_988_749_895),
+            Payload::number(std::f64::consts::GOLDEN_RATIO),
         )),
         _ => None,
     }

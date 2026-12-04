@@ -366,6 +366,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     native.run();
 
     // Explicit ordered teardown before releasing the single-instance lock.
+    crate::ocr_worker::shutdown_warm_worker();
     onboarding_bridge.force_clear();
     drop(native);
     drop(file_watcher);

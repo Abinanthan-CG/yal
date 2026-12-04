@@ -15,20 +15,71 @@ use tc_clipboard::{
 use tc_platform::{Clipboard, Settings};
 use tc_platform_win::{
     available_ocr_languages, open_windows_language_settings, recognize_rgba, OcrError, OcrLanguage,
-    ScreenSnapshot, WindowsClipboard, WindowsSettings,
+    OcrRecognition, ScreenSnapshot, WindowsClipboard, WindowsSettings,
 };
 use tc_ui::{
     CaptureMode, CaptureResult, OverlayColorFormat, OverlayOcrMode, OverlaySnapshot, PaletteHandle,
 };
 
 use crate::features::FeatureStores;
+use crate::ocr_worker;
 
+/// Settings key for the OCR engine backend (`"neural"` for pure-Rust PP-OCRv6 Small or `"windows"` for WinRT).
+pub const KEY_OCR_ENGINE: &str = "ocr.engine";
 /// Settings key for the configured Windows OCR language tag (`"auto"` or BCP-47 tag).
 pub const KEY_OCR_LANGUAGE: &str = "ocr.language";
 /// Settings key for the default OCR formatting mode (`"smart"` or `"raw"`).
 pub const KEY_OCR_MODE: &str = "ocr.mode";
 /// Settings key for the default Color Picker copy format (`"hex"`, `"rgb"`, `"hsl"`, `"oklch"`).
 pub const KEY_COLOR_PICKER_FORMAT: &str = "colorPicker.defaultFormat";
+
+/// User-selectable OCR backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OcrEnginePreference {
+    /// Local pure-Rust `PP-OCRv6 Small` (RTen ONNX in ephemeral `--ocr-worker`) with WinRT offline fallback.
+    #[default]
+    Neural,
+    /// Built-in Windows WinRT `OcrEngine` (zero downloads).
+    Windows,
+}
+
+impl OcrEnginePreference {
+    /// Stable persisted key in `settings.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Neural => "neural",
+            Self::Windows => "windows",
+        }
+    }
+
+    /// Parse a persisted setting key (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("neural") || trimmed.eq_ignore_ascii_case("pp-ocrv6") {
+            Some(Self::Neural)
+        } else if trimmed.eq_ignore_ascii_case("windows") || trimmed.eq_ignore_ascii_case("winrt") {
+            Some(Self::Windows)
+        } else {
+            None
+        }
+    }
+
+    /// Flip between Neural (`PP-OCRv6 Small`) and Windows (`WinRT`).
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Neural => Self::Windows,
+            Self::Windows => Self::Neural,
+        }
+    }
+
+    /// Human-readable short label for settings & toasts.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neural => "PP-OCRv6 (Neural)",
+            Self::Windows => "Windows (WinRT)",
+        }
+    }
+}
 
 /// Palette command posted when a background Screen OCR capture opens the OCR Preview screen.
 pub const COMMAND_OPEN_OCR_PREVIEW: u32 = 5;
@@ -145,6 +196,38 @@ impl ToolsBridge {
 
     pub fn take_pending_color_hex(&self) -> Option<String> {
         lock_or_recover(&self.pending_color_hex).take()
+    }
+}
+
+/// Read the configured OCR engine preference, defaulting to [`OcrEnginePreference::Neural`].
+pub fn configured_ocr_engine(settings: &impl Settings) -> OcrEnginePreference {
+    settings
+        .get(KEY_OCR_ENGINE)
+        .and_then(|raw| OcrEnginePreference::parse(&raw))
+        .unwrap_or(OcrEnginePreference::Neural)
+}
+
+/// Toggle the configured OCR engine between Neural (`PP-OCRv6 Small`) and Windows (`WinRT`).
+pub fn toggle_ocr_engine(settings: &impl Settings) -> OcrEnginePreference {
+    let next = configured_ocr_engine(settings).toggle();
+    let _ = settings.set(KEY_OCR_ENGINE, next.key());
+    if next == OcrEnginePreference::Windows {
+        ocr_worker::shutdown_warm_worker();
+    }
+    next
+}
+
+/// Display label shown in Settings for the active OCR engine and model download state.
+pub fn ocr_engine_display(engine: OcrEnginePreference) -> String {
+    match engine {
+        OcrEnginePreference::Neural => {
+            if ocr_worker::neural_models_ready() {
+                "PP-OCRv6 (Ready)".to_string()
+            } else {
+                "PP-OCRv6 (Auto-DL)".to_string()
+            }
+        }
+        OcrEnginePreference::Windows => "Windows (WinRT)".to_string(),
     }
 }
 
@@ -290,6 +373,55 @@ fn overlay_to_snapshot(overlay: OverlaySnapshot) -> ScreenSnapshot {
     }
 }
 
+/// Execute OCR over a native tightly-packed RGBA capture using the user's configured
+/// engine (`PP-OCRv6 Small` in ephemeral `--ocr-worker` by default, with automatic
+/// fallback to built-in Windows WinRT OCR when offline or on worker failure).
+fn run_ocr_pipeline(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    settings: &WindowsSettings,
+    dark: bool,
+) -> Result<OcrRecognition, OcrError> {
+    if configured_ocr_engine(settings) == OcrEnginePreference::Neural {
+        let ready_paths = if ocr_worker::neural_models_ready() {
+            Ok(ocr_worker::models_dir())
+        } else {
+            tc_ui::show_hud("Downloading PP-OCRv6 OCR models (30 MB)…", dark);
+            ocr_worker::ensure_neural_models().map(|_| ocr_worker::models_dir())
+        };
+
+        match ready_paths {
+            Ok(dir) => match ocr_worker::recognize_rgba_neural(&dir, rgba, width, height) {
+                Ok(lines) => {
+                    return Ok(OcrRecognition {
+                        lines,
+                        language_tag: "PP-OCRv6".to_string(),
+                    });
+                }
+                Err(err) => {
+                    eprintln!("yal: neural OCR worker fell back to Windows OCR: {err}");
+                }
+            },
+            Err(err) => {
+                eprintln!("yal: neural OCR download fell back to Windows OCR: {err}");
+                tc_ui::show_hud("Using Windows OCR (model download unavailable)", dark);
+            }
+        }
+    }
+
+    let Some((prep_rgba, pw, ph)) = prepare_ocr_rgba(rgba, width, height) else {
+        return Err(OcrError::EmptyImage);
+    };
+    let lang_tag = configured_ocr_language(settings);
+    let lang_opt = if lang_tag.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(lang_tag.as_str())
+    };
+    recognize_rgba(&prep_rgba, pw, ph, lang_opt)
+}
+
 /// Spawn the Screen OCR capture overlay and recognition pipeline off the UI thread.
 pub fn launch_screen_ocr(
     handle: PaletteHandle,
@@ -317,8 +449,13 @@ pub fn launch_screen_ocr(
                 }
             };
             let initial_mode = ocr_mode_to_overlay(configured_ocr_mode(settings.as_ref()));
-            let lang_tag = configured_ocr_language(settings.as_ref());
-            let language_label = ocr_language_display(&lang_tag, &[]);
+            let language_label = match configured_ocr_engine(settings.as_ref()) {
+                OcrEnginePreference::Neural => "PP-OCRv6".to_string(),
+                OcrEnginePreference::Windows => {
+                    let lang_tag = configured_ocr_language(settings.as_ref());
+                    ocr_language_display(&lang_tag, &[])
+                }
+            };
             let overlay_snap = snapshot_to_overlay(snapshot);
 
             match tc_ui::run_capture_overlay(
@@ -369,16 +506,7 @@ pub fn launch_screen_ocr(
                         return;
                     }
 
-                    let Some((prep_rgba, pw, ph)) = prepare_ocr_rgba(&rgba, cw, ch) else {
-                        tc_ui::show_hud("Unable to prepare region for OCR", dark);
-                        return;
-                    };
-                    let lang_opt = if lang_tag.eq_ignore_ascii_case("auto") {
-                        None
-                    } else {
-                        Some(lang_tag.as_str())
-                    };
-                    match recognize_rgba(&prep_rgba, pw, ph, lang_opt) {
+                    match run_ocr_pipeline(&rgba, cw, ch, settings.as_ref(), dark) {
                         Err(OcrError::NoLanguagePacks) => {
                             tc_ui::show_hud(
                                 "No Windows OCR language pack — opening Language Settings",
@@ -528,17 +656,7 @@ pub fn run_clipboard_image_ocr(png_bytes: Vec<u8>, settings: Arc<WindowsSettings
                 }
                 return;
             }
-            let Some((prep_rgba, pw, ph)) = prepare_ocr_rgba(&rgba, width, height) else {
-                tc_ui::show_hud("Unable to prepare clipboard image for OCR", dark);
-                return;
-            };
-            let lang_tag = configured_ocr_language(settings.as_ref());
-            let lang_opt = if lang_tag.eq_ignore_ascii_case("auto") {
-                None
-            } else {
-                Some(lang_tag.as_str())
-            };
-            match recognize_rgba(&prep_rgba, pw, ph, lang_opt) {
+            match run_ocr_pipeline(&rgba, width, height, settings.as_ref(), dark) {
                 Err(OcrError::NoLanguagePacks) => {
                     tc_ui::show_hud(
                         "No Windows OCR language pack — opening Language Settings",
@@ -621,6 +739,31 @@ mod tests {
         bridge.set_pending_color_hex("#3B82F6".to_string());
         assert_eq!(bridge.take_pending_color_hex().as_deref(), Some("#3B82F6"));
         assert!(bridge.take_pending_color_hex().is_none());
+    }
+
+    #[test]
+    fn configured_and_toggled_ocr_engine_persists_in_settings() {
+        let settings = FakeSettings::new();
+        assert_eq!(
+            configured_ocr_engine(&settings),
+            OcrEnginePreference::Neural
+        );
+
+        let next = toggle_ocr_engine(&settings);
+        assert_eq!(next, OcrEnginePreference::Windows);
+        assert_eq!(
+            configured_ocr_engine(&settings),
+            OcrEnginePreference::Windows
+        );
+        assert_eq!(settings.get(KEY_OCR_ENGINE).as_deref(), Some("windows"));
+
+        let back = toggle_ocr_engine(&settings);
+        assert_eq!(back, OcrEnginePreference::Neural);
+        assert_eq!(
+            configured_ocr_engine(&settings),
+            OcrEnginePreference::Neural
+        );
+        assert_eq!(settings.get(KEY_OCR_ENGINE).as_deref(), Some("neural"));
     }
 
     #[test]

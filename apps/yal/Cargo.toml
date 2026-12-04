@@ -14,6 +14,7 @@ tc-apps = { path = "../../crates/tc-apps" }
 tc-backup = { path = "../../crates/tc-backup" }
 tc-calc = { path = "../../crates/tc-calc" }
 tc-clipboard = { path = "../../crates/tc-clipboard" }
+tc-ocr = { path = "../../crates/tc-ocr" }
 tc-core = { path = "../../crates/tc-core" }
 tc-commands = { path = "../../crates/tc-commands" }
 tc-emoji = { path = "../../crates/tc-emoji" }

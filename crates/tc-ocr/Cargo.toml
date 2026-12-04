@@ -1,0 +1,19 @@
+[package]
+name = "tc-ocr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust neural OCR (PP-OCRv6 Small via RTen ONNX) for YAL"
+
+[dependencies]
+hex = { workspace = true }
+rten = { workspace = true }
+rten-tensor = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
