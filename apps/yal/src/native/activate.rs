@@ -41,8 +41,8 @@ use super::render_model::{
 use super::screens_nav::{
     enter_about, enter_calc_history, enter_clipboard, enter_color_history, enter_create_note,
     enter_create_quicklink, enter_create_snippet, enter_emoji, enter_files, enter_launcher,
-    enter_notes, enter_quicklink_arg, enter_quicklinks, enter_run_shell, enter_settings,
-    enter_snippets, enter_switch_windows, run_export_backup, spawn_import_backup_dialog,
+    enter_notes, enter_quicklink_arg, enter_quicklinks, enter_run_shell, enter_snippets,
+    enter_switch_windows, run_export_backup, spawn_import_backup_dialog,
     spawn_import_raycast_dialog, suggestions_with_favorites,
 };
 use super::settings::{
@@ -631,7 +631,13 @@ pub(super) fn handle_activate(
                         CommandId::CalculatorHistory => {
                             return enter_calc_history(ctx, launcher, &mut shown);
                         }
-                        CommandId::Settings => return enter_settings(ctx, &mut shown),
+                        CommandId::Settings => {
+                            drop(shown);
+                            if let Some(handle) = *lock_or_recover(handle_slot) {
+                                tc_ui::post_command(handle, super::state::COMMAND_OPEN_SETTINGS);
+                            }
+                            return PaletteReply::CloseNoRestore;
+                        }
                         _ => {}
                     }
                 }

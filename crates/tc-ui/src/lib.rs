@@ -10,6 +10,7 @@ pub mod lens_overlay;
 pub mod model;
 pub mod onboarding;
 pub mod paint;
+pub mod settings_window;
 pub mod theme;
 pub mod tokens;
 pub mod window;
@@ -32,9 +33,13 @@ pub use onboarding::{
     OnboardingAppearance, OnboardingCallback, OnboardingConfig, OnboardingEvent, OnboardingOutcome,
     OnboardingReply, OnboardingStep, OnboardingWindow, OnboardingWindowMode, TourFeatureItem,
 };
+pub use settings_window::{
+    ActionHotkeyEntry, SettingsCallback, SettingsCategory, SettingsEvent, SettingsRecordingTarget,
+    SettingsReply, SettingsSnapshot, SettingsWindow,
+};
 pub use theme::{Appearance, Color, Metrics, Theme, ThemePreset, PALETTE};
 pub use tokens::{TokenColor, TokenColors, TokenMetrics, Tokens};
 pub use window::{
-    is_visible, post_close, post_command, post_quit, post_refresh, post_reset_position, post_show,
-    post_toggle_from_tray, Palette, PaletteHandle,
+    is_visible, post_apply_theme, post_close, post_command, post_quit, post_refresh,
+    post_reset_position, post_show, post_toggle_from_tray, Palette, PaletteHandle,
 };

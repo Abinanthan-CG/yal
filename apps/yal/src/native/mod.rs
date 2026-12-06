@@ -13,6 +13,7 @@ mod activate;
 mod render_model;
 mod screens_nav;
 mod settings;
+mod settings_window_bridge;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -32,7 +33,7 @@ use tc_platform::{Clipboard, FileSystem, Settings};
 use tc_platform_win::HotkeyTrigger;
 use tc_ui::{
     OnboardingEvent, OnboardingReply, OnboardingStep, OnboardingWindow, Palette, PaletteEvent,
-    PaletteHandle, PaletteReply, Theme, ToastKind, ToastModel, Tokens,
+    PaletteHandle, PaletteReply, SettingsWindow, Theme, ToastKind, ToastModel, Tokens,
 };
 
 use crate::hotkeys::{self, BINDING_LAUNCHER_TOGGLE};
@@ -70,6 +71,10 @@ use screens_nav::{
     spawn_import_backup_dialog, spawn_import_raycast_dialog, suggestions_with_favorites,
 };
 use settings::{collect_settings_rows, settings_model_for, theme_from_settings};
+use settings_window_bridge::{
+    build_settings_snapshot, deliver_settings_hotkey_capture, open_or_focus_settings_window,
+    SettingsCaptureBridge, COMMAND_SETTINGS_CAPTURE_DONE,
+};
 use state::{
     lock_or_recover, lock_shown, pop_to_root_policy, spawn_icon_worker, CapturedHotkeyEvent,
     IconCache, Mode, RecordingTarget, Shown, COMMAND_SHOW_STATUS, KEY_POSITION_X, KEY_POSITION_Y,
@@ -239,6 +244,8 @@ fn build(
     let onboarding_window: Rc<RefCell<Option<OnboardingWindow>>> = Rc::new(RefCell::new(None));
     let onboarding_hotkey_label: Rc<RefCell<String>> =
         Rc::new(RefCell::new(HotkeyTrigger::default_launcher().format()));
+    let settings_window: Rc<RefCell<Option<SettingsWindow>>> = Rc::new(RefCell::new(None));
+    let settings_capture: Arc<SettingsCaptureBridge> = Arc::new(SettingsCaptureBridge::default());
 
     let rows = suggestions_with_favorites(&launcher, context.as_deref());
     let initial_model = {
@@ -254,6 +261,8 @@ fn build(
     let handler_handle = Arc::clone(&handle_slot);
     let handler_onboarding = Rc::clone(&onboarding_window);
     let handler_onboarding_hotkey = Rc::clone(&onboarding_hotkey_label);
+    let handler_settings_win = Rc::clone(&settings_window);
+    let handler_settings_capture = Arc::clone(&settings_capture);
 
     let close_reply = move || {
         if quit_on_close {
@@ -340,7 +349,6 @@ fn build(
                         );
                         return PaletteReply::UpdateWithEdit(saved_query, model);
                     }
-
                     if let Some(ctx) = handler_context.as_ref() {
                         ctx.palette.back_to_root();
                     }
@@ -463,9 +471,34 @@ fn build(
                     let Some(ctx) = handler_context.as_ref() else {
                         return PaletteReply::Keep;
                     };
-                    let mut shown = lock_shown(&handler_shown);
-                    shown.visible = true;
-                    enter_settings(ctx, &mut shown)
+                    let was_visible = lock_or_recover(&handler_handle)
+                        .map(tc_ui::is_visible)
+                        .unwrap_or(false);
+                    open_or_focus_settings_window(
+                        ctx,
+                        &handler_launcher,
+                        &handler_shown,
+                        &handler_handle,
+                        &handler_settings_win,
+                        &handler_settings_capture,
+                    );
+                    // Close without restoring `previous_foreground` so the newly focused
+                    // Settings window is never buried behind the previously active app.
+                    if was_visible {
+                        PaletteReply::CloseNoRestore
+                    } else {
+                        PaletteReply::Keep
+                    }
+                }
+                PaletteEvent::Command(COMMAND_SETTINGS_CAPTURE_DONE) => {
+                    if let Some(ctx) = handler_context.as_ref() {
+                        deliver_settings_hotkey_capture(
+                            ctx,
+                            &handler_settings_win,
+                            &handler_settings_capture,
+                        );
+                    }
+                    PaletteReply::Keep
                 }
                 PaletteEvent::Command(COMMAND_OPEN_OCR_PREVIEW) => {
                     let Some(ctx) = handler_context.as_ref() else {
@@ -507,10 +540,18 @@ fn build(
                     let model = status_screen_model(&badge, &title, &detail, Vec::new());
                     if refresh_theme {
                         if let Some(ctx) = handler_context.as_ref() {
-                            return PaletteReply::UpdateTheme(
-                                Box::new(theme_from_settings(&ctx.settings)),
-                                model,
-                            );
+                            let fresh_theme = theme_from_settings(&ctx.settings);
+                            if let Some(win) = handler_settings_win.borrow().as_ref() {
+                                if win.is_open() {
+                                    win.apply_update(
+                                        build_settings_snapshot(ctx),
+                                        Some(fresh_theme),
+                                        None,
+                                        false,
+                                    );
+                                }
+                            }
+                            return PaletteReply::UpdateTheme(Box::new(fresh_theme), model);
                         }
                     }
                     PaletteReply::Navigate(model)
@@ -698,22 +739,36 @@ fn build(
                         let actually_visible = lock_or_recover(&handler_handle)
                             .map(tc_ui::is_visible)
                             .unwrap_or(shown.visible);
-                        let already_on_target = actually_visible
-                            && match cmd {
-                                CommandId::ClipboardHistory => shown.mode == Mode::Clipboard,
-                                CommandId::SearchEmoji => shown.mode == Mode::Emoji,
-                                CommandId::SearchSnippets => shown.mode == Mode::Snippets,
-                                CommandId::SearchFiles => shown.mode == Mode::Files,
-                                CommandId::SwitchWindows => shown.mode == Mode::SwitchWindows,
-                                CommandId::ShowNotes | CommandId::SearchNotes => {
-                                    shown.mode == Mode::Notes
+                        let settings_open = handler_settings_win
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(SettingsWindow::is_open);
+                        let already_on_target = if cmd == CommandId::Settings {
+                            settings_open
+                        } else {
+                            actually_visible
+                                && match cmd {
+                                    CommandId::ClipboardHistory => shown.mode == Mode::Clipboard,
+                                    CommandId::SearchEmoji => shown.mode == Mode::Emoji,
+                                    CommandId::SearchSnippets => shown.mode == Mode::Snippets,
+                                    CommandId::SearchFiles => shown.mode == Mode::Files,
+                                    CommandId::SwitchWindows => shown.mode == Mode::SwitchWindows,
+                                    CommandId::ShowNotes | CommandId::SearchNotes => {
+                                        shown.mode == Mode::Notes
+                                    }
+                                    CommandId::SearchQuicklinks => shown.mode == Mode::Quicklinks,
+                                    CommandId::CalculatorHistory => shown.mode == Mode::CalcHistory,
+                                    _ => false,
                                 }
-                                CommandId::SearchQuicklinks => shown.mode == Mode::Quicklinks,
-                                CommandId::CalculatorHistory => shown.mode == Mode::CalcHistory,
-                                CommandId::Settings => shown.mode == Mode::Settings,
-                                _ => false,
-                            };
+                        };
                         if already_on_target {
+                            if cmd == CommandId::Settings {
+                                if let Some(win) = handler_settings_win.borrow().as_ref() {
+                                    win.close();
+                                }
+                                drop(shown);
+                                return PaletteReply::Keep;
+                            }
                             shown.visible = false;
                             shown.last_dismissed_at = Some(Instant::now());
                             drop(shown);
@@ -773,7 +828,18 @@ fn build(
                             CommandId::CalculatorHistory => {
                                 enter_calc_history(ctx, &handler_launcher, &mut shown)
                             }
-                            CommandId::Settings => enter_settings(ctx, &mut shown),
+                            CommandId::Settings => {
+                                drop(shown);
+                                open_or_focus_settings_window(
+                                    ctx,
+                                    &handler_launcher,
+                                    &handler_shown,
+                                    &handler_handle,
+                                    &handler_settings_win,
+                                    &handler_settings_capture,
+                                );
+                                PaletteReply::CloseNoRestore
+                            }
                             CommandId::About => enter_about(&handler_launcher, &mut shown),
                             CommandId::Quit => PaletteReply::Quit,
                             _ => enter_launcher(&handler_launcher, Some(ctx), &mut shown, true),
@@ -1224,10 +1290,14 @@ fn build(
                 ctx.onboarding.force_clear();
             }
             let _ = handler_onboarding.borrow_mut().take();
+            let _ = handler_settings_win.borrow_mut().take();
         }
         if matches!(
             reply,
-            PaletteReply::Close | PaletteReply::CloseWithHud(_) | PaletteReply::Quit
+            PaletteReply::Close
+                | PaletteReply::CloseNoRestore
+                | PaletteReply::CloseWithHud(_)
+                | PaletteReply::Quit
         ) {
             let mut shown = lock_shown(&handler_shown);
             shown.visible = false;

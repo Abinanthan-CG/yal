@@ -42,22 +42,21 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
-    VK_ESCAPE, VK_F4, VK_LEFT, VK_MENU, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_ESCAPE,
+    VK_F4, VK_LEFT, VK_MENU, VK_R, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, CREATESTRUCTW, GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
+    SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
+    WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::theme::Theme;
-use crate::window::{apply_dwm_chrome, set_dpi_aware};
+use crate::window::{apply_dwm_chrome, promote_popup_to_foreground, set_dpi_aware};
 
 use renderer::WizardRenderer;
 
@@ -551,11 +550,7 @@ impl OnboardingWindow {
                     let _ = renderer.draw(&host.state, &host.theme, host.confetti.as_ref());
                 }
             }
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetFocus(Some(hwnd));
+            promote_popup_to_foreground(hwnd);
         }
 
         Ok(Self { hwnd })
@@ -566,11 +561,7 @@ impl OnboardingWindow {
             return;
         }
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let _ = BringWindowToTop(self.hwnd);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(Some(self.hwnd));
+            promote_popup_to_foreground(self.hwnd);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }

@@ -91,6 +91,9 @@ pub enum PaletteReply {
     UpdateTheme(Box<Theme>, Model),
     /// Hide the palette window.
     Close,
+    /// Hide the palette window WITHOUT restoring focus to the previous app
+    /// (used when opening another YAL window such as Settings or Onboarding).
+    CloseNoRestore,
     /// Hide the palette window and show a brief floating HUD pill (e.g. "Copied to Clipboard").
     CloseWithHud(String),
     /// Destroy the window and exit the message loop.
@@ -103,6 +106,7 @@ impl PaletteReply {
         match self {
             PaletteReply::Keep
             | PaletteReply::Close
+            | PaletteReply::CloseNoRestore
             | PaletteReply::CloseWithHud(_)
             | PaletteReply::Quit => None,
             PaletteReply::Update(model)
@@ -116,7 +120,10 @@ impl PaletteReply {
     pub fn closes(&self) -> bool {
         matches!(
             self,
-            PaletteReply::Close | PaletteReply::CloseWithHud(_) | PaletteReply::Quit
+            PaletteReply::Close
+                | PaletteReply::CloseNoRestore
+                | PaletteReply::CloseWithHud(_)
+                | PaletteReply::Quit
         )
     }
 }

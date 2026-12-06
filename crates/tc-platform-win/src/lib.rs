@@ -190,9 +190,10 @@ fn temp_file_path(file: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn read_settings_map(path: &std::path::Path) -> Option<BTreeMap<String, String>> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<BTreeMap<String, String>>(&text).ok())
+    std::fs::read_to_string(path).ok().and_then(|text| {
+        let cleaned = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        serde_json::from_str::<BTreeMap<String, String>>(cleaned).ok()
+    })
 }
 
 fn path_to_wide(path: &std::path::Path) -> Vec<u16> {
@@ -447,6 +448,26 @@ mod tests {
         live.reload();
         assert_eq!(live.get("alpha").as_deref(), Some("1"));
         assert_eq!(live.get("beta").as_deref(), Some("2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_settings_reads_files_with_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!(
+            "yal-settings-bom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("settings.json");
+        std::fs::write(&file, "\u{feff}{\"palette.themePreset\": \"nordic\"}").expect("write bom");
+
+        let loaded = WindowsSettings::load(file);
+        assert_eq!(loaded.get("palette.themePreset").as_deref(), Some("nordic"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

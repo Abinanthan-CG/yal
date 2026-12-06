@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
     ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT,
     ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HHOOK, HTCAPTION, HTCLIENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
     SPI_GETHIGHCONTRAST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE,
     WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
@@ -106,6 +106,7 @@ const WM_APP_COPY_SELECTION: u32 = 0x8017;
 const WM_APP_EDITOR_SUBMIT: u32 = 0x8018;
 const WM_APP_NEXT_SECTION: u32 = 0x8019;
 const WM_APP_PREV_SECTION: u32 = 0x801A;
+const WM_APP_APPLY_THEME: u32 = 0x801B;
 const LOADER_TIMER_ID: usize = 2;
 const LOADER_TIMER_MS: u32 = 33;
 
@@ -358,6 +359,23 @@ pub fn post_reset_position(handle: PaletteHandle) {
             WPARAM(0),
             LPARAM(0),
         );
+    }
+}
+
+/// Silently updates the palette's live `Theme` without showing or focusing the window.
+pub fn post_apply_theme(handle: PaletteHandle, theme: Theme) {
+    let boxed = Box::into_raw(Box::new(theme));
+    unsafe {
+        if PostMessageW(
+            Some(handle.hwnd()),
+            WM_APP_APPLY_THEME,
+            WPARAM(0),
+            LPARAM(boxed as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(boxed));
+        }
     }
 }
 
@@ -1448,9 +1466,20 @@ unsafe extern "system" fn window_procedure(
                 && !(*state_ptr).in_size_move
                 && !(*state_ptr).hiding
             {
-                let in_grace = (*state_ptr)
-                    .last_shown_at
-                    .is_some_and(|at| at.elapsed() < SHOW_ACTIVATION_GRACE);
+                // Never steal focus back from another window in our own process
+                // (e.g. `SettingsWindow` or `OnboardingWindow` opened via `Ctrl+,`).
+                let activating = HWND(lparam.0 as *mut c_void);
+                let same_process = if !activating.0.is_null() {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(activating, Some(&mut pid));
+                    pid != 0 && pid == GetCurrentProcessId()
+                } else {
+                    false
+                };
+                let in_grace = !same_process
+                    && (*state_ptr)
+                        .last_shown_at
+                        .is_some_and(|at| at.elapsed() < SHOW_ACTIVATION_GRACE);
                 if in_grace {
                     let active_edit = if (*state_ptr).model.editor.is_some() {
                         (*state_ptr).editor_edit
@@ -1849,6 +1878,7 @@ unsafe extern "system" fn window_procedure(
         }
         WM_APP_SETTINGS => {
             clear_edit_silently(state_ptr);
+            hide_palette_window(state_ptr, false);
             dispatch(state_ptr, PaletteEvent::OpenSettings);
             LRESULT(0)
         }
@@ -1900,6 +1930,16 @@ unsafe extern "system" fn window_procedure(
         WM_APP_REFRESH => {
             if IsWindowVisible(hwnd).as_bool() {
                 dispatch_refresh(state_ptr);
+            }
+            LRESULT(0)
+        }
+        WM_APP_APPLY_THEME => {
+            if lparam.0 != 0 {
+                let new_theme = *Box::from_raw(lparam.0 as *mut Theme);
+                apply_theme_live(state_ptr, new_theme);
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -2502,9 +2542,39 @@ unsafe fn hide_palette_window(state_ptr: *mut State, restore_previous: bool) {
     let _ = AllowSetForegroundWindow(ASFW_ANY);
 }
 
-/// Reliably gives foreground focus to YAL without corrupting the Z-order of
-/// background windows, and places the keyboard caret inside `edit`.
-unsafe fn bring_to_foreground_and_focus(hwnd: HWND, edit: HWND, reset_caret: bool) {
+/// Reliably promotes a non-topmost YAL window (such as Settings or Onboarding)
+/// above all normal desktop windows and assigns it foreground keyboard focus.
+pub(crate) unsafe fn promote_popup_to_foreground(hwnd: HWND) {
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    // Momentarily bounce through `HWND_TOPMOST` -> `HWND_NOTOPMOST` so DWM/Win32
+    // unconditionally promotes this normal window above Chrome / VS Code even when
+    // triggered from the system tray or a global hotkey.
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE,
+    );
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_NOTOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE,
+    );
+    let _ = BringWindowToTop(hwnd);
+    bring_to_foreground_and_focus(hwnd, HWND(std::ptr::null_mut()), false);
+    let _ = SetFocus(Some(hwnd));
+}
+
+/// Reliably gives foreground focus to a YAL window without corrupting the Z-order of
+/// background windows, and optionally places the keyboard caret inside `edit`.
+pub(crate) unsafe fn bring_to_foreground_and_focus(hwnd: HWND, edit: HWND, reset_caret: bool) {
     if GetForegroundWindow() != hwnd {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = SetForegroundWindow(hwnd);
@@ -2631,6 +2701,10 @@ unsafe fn show_window(state_ptr: *mut State) {
             hide_palette_window(state_ptr, was_visible);
             return;
         }
+        PaletteReply::CloseNoRestore => {
+            hide_palette_window(state_ptr, false);
+            return;
+        }
         PaletteReply::CloseWithHud(message) => {
             let dark = (*state_ptr).theme.appearance == Appearance::Dark;
             hide_palette_window(state_ptr, was_visible);
@@ -2671,6 +2745,10 @@ unsafe fn dispatch_command(state_ptr: *mut State, code: u32) {
         }
         PaletteReply::Close => {
             hide_palette_window(state_ptr, was_visible);
+            return;
+        }
+        PaletteReply::CloseNoRestore => {
+            hide_palette_window(state_ptr, false);
             return;
         }
         PaletteReply::CloseWithHud(message) => {
@@ -2894,6 +2972,10 @@ unsafe fn dispatch(state_ptr: *mut State, event: PaletteEvent) -> bool {
         }
         PaletteReply::Close => {
             hide_palette_window(state_ptr, true);
+            true
+        }
+        PaletteReply::CloseNoRestore => {
+            hide_palette_window(state_ptr, false);
             true
         }
         PaletteReply::CloseWithHud(message) => {
