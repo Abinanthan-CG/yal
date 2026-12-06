@@ -69,21 +69,23 @@ Ctrl + Alt + X    Pixel-magnifier Color Picker
 
 ---
 
-## Features (v1.2.0)
+## Features (v1.3.0)
 
-- **Native Win32 + Direct2D UI & First-Run Onboarding:** Hardware-accelerated rendering with Windows 11 rounded corners, native shadows, per-monitor DPI scaling, automatic Dark & Light themes, **Compact** (single search pill) or **Expanded** window mode, and an interactive 5-step Direct2D First-Run Onboarding Wizard (`Show Welcome Guide` / `--onboarding`).
-- **Native Screen OCR & QR Decoder (`Ctrl+Alt+T`):** Built-in WinRT OCR + pure-Rust QR decoding directly from any screen region or clipboard image (`Ctrl+Shift+O`) with Smart reflow vs. Raw mode (`Tab`), small-crop upscaling, and configurable OCR language.
+- **Native Win32 + Direct2D UI, Mood Themes & First-Run Onboarding:** Hardware-accelerated rendering with dual-layer subtle gradients, `Segoe UI Variable` / `Cascadia Mono` typography with Windows 10 fallback, `0.5px` HiDPI hairlines, 9 contrast-calibrated mood themes (`Auto`, `Obsidian`, `Porcelain`, `Nordic`, `Ember`, `Midnight`, `Rose Mist`, `Glacier`, `Amber Dusk`), **Compact** or **Expanded** window mode, ambient floating HUD notifications (with fullscreen game/presentation suppression), and an interactive 5-step Direct2D First-Run Onboarding Wizard (`Show Welcome Guide` / `--onboarding`).
+- **Standalone Two-Pane Native Settings Window (`Ctrl+,`):** Pure-Rust Direct2D/DirectWrite Settings window (destroyed on close for 0 MiB idle RAM) with 6 sidebar categories, live global cross-category search (`Ctrl+F`), 3×3 Theme Preset visual swatch cards, Compact/Expanded visual cards, live global hotkey capture, inline Windows DPAPI-masked API key & endpoint inputs, and instant live theme synchronization with the palette.
+- **Screen Translate Lens (`Ctrl+Alt+L`):** Google Lens-style full-screen interactive Direct2D overlay that translates screen text in place with live target language switching (`Tab`), zero-setup free Google Translate, and optional DPAPI-encrypted BYOK **DeepL** and **OpenAI-Compatible** endpoints.
+- **Pure-Rust Neural Screen OCR & QR Decoder (`Ctrl+Alt+T`):** Built-in **PP-OCRv6 Small** neural OCR via pure-Rust RTen inference in an ephemeral `--ocr-worker` process (50+ languages, 0 MiB idle RAM) plus Windows WinRT OCR fallback and pure-Rust QR decoding from any screen region or clipboard image (`Ctrl+Shift+O`) with Smart reflow vs. Raw mode (`Tab`).
 - **Color Picker & Inspector (`Ctrl+Alt+X`):** Pixel-magnifier loupe with arrow-key precision nudging, `HEX` / `RGB` / `HSL` / `OKLCH` formats, persistent Color History, WCAG `AA`/`AAA` contrast ratios, and a 9-step shade ramp.
-- **Instant App & Command Search:** Indexes Start Menu, App Paths, registry uninstall entries, and Microsoft Store / MSIX apps with real extracted Windows icons, frecency learning, favorites (`Ctrl+1..0`), and per-command hotkeys & aliases.
+- **Instant App & Command Search:** Indexes Start Menu, App Paths, registry uninstall entries, and Microsoft Store / MSIX apps with real extracted Windows icons, frecency learning, favorites (`Ctrl+1..0`), `Ctrl+Down`/`Ctrl+Up` section jumping, and per-command hotkeys & aliases.
 - **Fast Local File Search:** Background SQLite WAL + FTS5 trigram index across your user folders with a live overlapped Win32 `FileWatcher`, type filters, folder drill-down (`Tab`), preview pane (`Ctrl+I`), Reveal in Explorer, and Recycle Bin support.
 - **Swiss-Army Calculator:** Live arithmetic, units & compound measures, 159 fiat + 23 crypto currencies (live FX), DST-aware world clocks & date countdowns (`hours till 27 nov`, `days between ...`), variables & `ans`, color space transforms (`#hex` / `rgb` / `hsl`), statistics, finance, chemistry, and Calculator History.
-- **Rich Clipboard History, Preview Selection, Editor & Paste Queue:** Captures text, links, emails, color swatches, files, and images with pinning, filtering, scrollable/selectable preview text (`Ctrl+C` partial copy), multi-line clip editing (`Ctrl+E`), Clipboard Image OCR (`Ctrl+Shift+O`), and sequential `Paste Queue` (`Paste Next`).
+- **Rich Clipboard History, Preview Selection, Editor & Paste Queue:** Captures text, links, emails, color swatches, files, and images with Today / Yesterday / Date grouping, pinning, filtering, scrollable/selectable preview text (`Ctrl+C` partial copy), multi-line clip editing (`Ctrl+E`), Clipboard Image OCR (`Ctrl+Shift+O`), and sequential `Paste Queue` (`Paste Next`).
 - **Snippets & Auto-Expansion:** Markdown-backed snippets with `{clipboard}`, `{selection}`, `{date}`, `{time}`, `{uuid}`, `{cursor}`, `{argument}`, and nested `{snippet:...}` templates, plus background `!keyword` auto-expansion and Raycast snippet import.
-- **2D Color Emoji & Symbol Picker:** Full searchable DirectWrite color emoji grid with frequent recents and pinning.
+- **2D Color Emoji & Symbol Picker:** Full searchable DirectWrite color emoji grid with frequent recents, pinning, and direct Unicode `SendInput` insertion without cluttering clipboard history.
 - **Window Management & Switcher:** 40 native window tiling/snapping commands (halves, thirds, quarters, sixths, center, display moves, undo) plus live open-window switching.
 - **Quicklinks, Quick Notes & Fallback Search:** Parameterized `{query}` Quicklinks with inline `Tab` argument pills, persistent Quick Notes, and always-on `Use "<query>" with...` fallback search commands.
 - **Custom Commands & Shell Runner:** PowerShell, `cmd`, Git Bash, and WSL script commands running inside Win32 Job Objects, plus Raycast script-command import.
-- **Power-User Input & Backup:** Optional `CapsLock` Hyperkey, live hotkey recorder, built-in Settings, `tinycast://` deep links, and SHA-256 verified backup & restore.
+- **Power-User Input & Backup:** Optional `CapsLock` Hyperkey, live hotkey recorder, `tinycast://` deep links, and SHA-256 verified backup & restore.
 
 ---
 
@@ -91,7 +93,7 @@ Ctrl + Alt + X    Pixel-magnifier Color Picker
 
 ### Per-user installer (recommended)
 
-Download `yal-setup-1.2.0-x64.exe` (or `-arm64.exe`) from the
+Download `yal-setup-1.3.0-x64.exe` (or `-arm64.exe`) from the
 [Releases page](https://github.com/Abinanthan-CG/yal/releases) and run it.
 
 - Installs **per user** (`%LOCALAPPDATA%\Programs\yal`) — never asks for administrator rights.
@@ -102,7 +104,7 @@ Download `yal-setup-1.2.0-x64.exe` (or `-arm64.exe`) from the
 Verify any release installer against `SHA256SUMS.txt`:
 
 ```powershell
-Get-FileHash .\yal-setup-1.2.0-x64.exe -Algorithm SHA256
+Get-FileHash .\yal-setup-1.3.0-x64.exe -Algorithm SHA256
 ```
 
 ### Scoop
@@ -117,14 +119,14 @@ scoop install yal/yal
 ### WinGet manifest
 
 Validated multi-file WinGet manifests (`Abinanthan-CG.YAL`, schema `1.12.0`) live under
-[`packaging/winget/manifests/a/Abinanthan-CG/YAL/1.2.0/`](packaging/winget/manifests/a/Abinanthan-CG/YAL/1.2.0/)
+[`packaging/winget/manifests/a/Abinanthan-CG/YAL/1.3.0/`](packaging/winget/manifests/a/Abinanthan-CG/YAL/1.3.0/)
 for local manifest testing (`winget install --manifest ...`) and submission to `microsoft/winget-pkgs`.
 
 ---
 
 ## Building from source
 
-Requires the pinned Rust toolchain (`rust-toolchain.toml`, MSRV `1.89`) and [NSIS](https://nsis.sourceforge.io/) if building the installer.
+Requires the pinned Rust toolchain (`rust-toolchain.toml`, MSRV `1.94`) and [NSIS](https://nsis.sourceforge.io/) if building the installer.
 
 ```powershell
 git clone https://github.com/Abinanthan-CG/yal.git

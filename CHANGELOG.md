@@ -9,6 +9,24 @@ and YAL uses [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.3.0] - 2026-12-06
+
+Major feature and native UI release for **YAL** — introducing a standalone two-pane Direct2D **Settings window**, a full native Direct2D/DirectWrite **design system overhaul** with 9 curated mood themes, a Google Lens-style **Screen Translate overlay**, and offline **PP-OCRv6 Small** pure-Rust neural OCR.
+
+### Added
+- **Standalone Two-Pane Native Settings Window (`Ctrl+,`):** Frameless `920 × 620` DIP pure-Rust Win32 + Direct2D + DirectWrite Settings window (destroyed completely on close for 0 MiB idle RAM) featuring 6 sidebar categories (`General`, `Hotkeys`, `Features`, `OCR & Color`, `Screen Translate`, `Data & About`), live global cross-category search (`Ctrl+F`), 3×3 miniature **Theme Preset** swatch cards, **Compact / Expanded** visual cards, segmented pills, toggle switches, interactive scrollbar, live generation-isolated global hotkey capture, inline Windows DPAPI-masked API key & OpenAI endpoint controls, and instant live theme synchronization with the palette.
+- **Native Design System Overhaul & 9 Curated Mood Themes:** Dual-layer subtle gradient surfaces, `Segoe UI Variable Text`/`Display` + `Cascadia Mono` typography with automatic Windows 10 `FindFamilyName` fallback, tabular numerals (`tnum`/`zero`), `0.5px` HiDPI hairlines, double-bevel `344px` Action Panel with bottom filter, ambient floating HUD glow with `SHQueryUserNotificationState` fullscreen suppression, measured footer hit boxes, double-inset Emoji Grid ring, `Ctrl+Down`/`Ctrl+Up` section jumping, 9 contrast-calibrated mood theme presets (`Auto`, `Obsidian`, `Porcelain`, `Nordic`, `Ember`, `Midnight`, `Rose Mist`, `Glacier`, `Amber Dusk`), WCAG 2.1 `Color::contrast_adjust`, and 12-color theme URL parsing.
+- **Google Lens-Style Screen Translate Overlay (`Ctrl+Alt+L`):** Full-screen interactive Direct2D overlay translating live screen text in place with inline target language cycling (`Tab`), instant copy, zero-setup free Google Translate, and optional Windows DPAPI-encrypted BYOK **DeepL** and **OpenAI-Compatible** endpoints.
+- **Pure-Rust PP-OCRv6 Small Neural OCR (`--ocr-worker`):** Offline neural OCR powered by pure-Rust RTen inference inside an ephemeral worker process (50+ languages, 0 MiB idle overhead in the main tray app), with automatic Windows WinRT OCR fallback.
+- **Direct Emoji Insertion & Clipboard Date Grouping:** Emojis now insert directly via Unicode `SendInput` without cluttering clipboard history, and Clipboard History groups entries cleanly by Today, Yesterday, and local calendar date.
+
+### Fixed & Hardened
+- **Reliable Popup Z-Order Promotion & Focus Handoff:** Added `HWND_TOPMOST` → `HWND_NOTOPMOST` Z-order promotion for `SettingsWindow` and `OnboardingWindow` so they always open cleanly above active desktop apps from the tray or hotkeys, and eliminated `Ctrl+,` activation-grace focus races with `PaletteReply::CloseNoRestore`.
+- **UTF-8 BOM Resilience in `WindowsSettings`:** Stripped leading UTF-8 BOMs (`\u{feff}`) when reading `settings.json` so manual edits from Notepad or PowerShell always load cleanly.
+- **WinRT OCR Capture Fidelity:** Avoided 2× upscaling on large WinRT desktop captures so monospace columns stay crisp and aligned.
+
+---
+
 ## [1.2.0] - 2026-11-30
 
 Major runtime efficiency, reliability, and architecture release for **YAL** — cutting idle tray RAM by **~84%** (~68 MiB → ~11 MiB private), halving idle threads & kernel handles, eliminating Direct2D brush & keystroke allocation overhead, removing legacy `chrono` dependencies, and modularizing the core UI and launcher codebase.
