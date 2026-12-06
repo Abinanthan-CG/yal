@@ -20,24 +20,28 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::{
     Common::{
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-        D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+        D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F,
+        D2D_SIZE_U,
     },
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_SLASHED_ZERO,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -45,9 +49,13 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::model::{IconBitmap, IconKind, Model, MASTER_SPLIT_RATIO};
 use crate::theme::{Appearance, Color, Theme};
 
-/// Primary UI font (DirectWrite cleanly resolves Segoe UI Variable on Windows 11
-/// and falls back gracefully on Windows 10).
-pub(crate) const FONT_FAMILY: &str = "Segoe UI";
+/// Primary UI optical variable font on Windows 11 (DirectWrite falls back cleanly
+/// to `Segoe UI` on Windows 10).
+pub(crate) const FONT_FAMILY: &str = "Segoe UI Variable Text";
+/// Display optical variable font for `>= 18 DIP` hero numerals & headings.
+pub(crate) const DISPLAY_FONT_FAMILY: &str = "Segoe UI Variable Display";
+/// Monospace font for code, JSON, color hex, and OCR previews (falls back to `Consolas`).
+const MONO_FONT_FAMILY: &str = "Cascadia Mono";
 /// Windows color emoji font for the 2D Emoji & Symbol grid.
 const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
 
@@ -58,10 +66,23 @@ const MAX_CACHED_BITMAPS: usize = 128;
 const D2DERR_RECREATE_TARGET_HRESULT: windows::core::HRESULT =
     windows::core::HRESULT(0x8899_000C_u32 as i32);
 
+/// Cached footer button hit-test box populated during `Renderer::draw_footer`
+/// so hover highlights, `WM_NCHITTEST`, and clicks match painted buttons 1:1 on every screen.
+#[derive(Clone, Debug)]
+pub(crate) struct FooterHitBox {
+    pub(crate) index: usize,
+    pub(crate) left: f32,
+    pub(crate) right: f32,
+    pub(crate) keycap: String,
+}
+
 /// Draws the palette onto a window in crisp 1:1 DIPs.
 pub struct Renderer {
     target: ID2D1HwndRenderTarget,
     dwrite: IDWriteFactory,
+    dpi: f32,
+    tnum_typography: Option<IDWriteTypography>,
+    keycap_typography: Option<IDWriteTypography>,
     name_format: IDWriteTextFormat,
     detail_format: IDWriteTextFormat,
     accessory_format: IDWriteTextFormat,
@@ -77,10 +98,10 @@ pub struct Renderer {
     calc_answer_format: IDWriteTextFormat,
     calc_answer_med_format: IDWriteTextFormat,
     calc_answer_sm_format: IDWriteTextFormat,
-    calc_arrow_format: IDWriteTextFormat,
     emoji_glyph_format: IDWriteTextFormat,
     emoji_label_format: IDWriteTextFormat,
     detail_body_format: IDWriteTextFormat,
+    detail_mono_format: IDWriteTextFormat,
     meta_label_format: IDWriteTextFormat,
     meta_value_format: IDWriteTextFormat,
     ramp_label_format: IDWriteTextFormat,
@@ -92,6 +113,7 @@ pub struct Renderer {
     solid_brush: ID2D1SolidColorBrush,
     effect_brush: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, ID2D1Bitmap>,
+    footer_hit_boxes: Vec<FooterHitBox>,
     last_pixel_size: (u32, u32),
 }
 
@@ -133,115 +155,118 @@ impl Renderer {
                 .map_err(|error| format!("the palette could not be bound to its window: {error}"))?
         };
 
+        // Resolve installed Windows font families once so Windows 10 never falls back
+        // from `Segoe UI Variable` / `Cascadia Mono` to Arial or proportional Segoe UI.
+        let ui_family = resolve_font_family(&dwrite, &[FONT_FAMILY, "Segoe UI"]);
+        let display_family =
+            resolve_font_family(&dwrite, &[DISPLAY_FONT_FAMILY, FONT_FAMILY, "Segoe UI"]);
+        let mono_family =
+            resolve_font_family(&dwrite, &[MONO_FONT_FAMILY, "Consolas", "Courier New"]);
+
+        // 1x DPI optical compensation (-0.1 DIP at 96 DPI prevents stem inflation).
+        let body_size = if dpi <= 96.0 { 12.9 } else { 13.0 };
         let name_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_NORMAL,
-            13.5,
+            body_size,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let detail_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_NORMAL,
-            13.0,
+            body_size,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let accessory_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_NORMAL,
-            13.0,
+            12.0,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
         let section_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_MEDIUM,
-            11.5,
+            11.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let pill_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            ui_family,
+            DWRITE_FONT_WEIGHT_MEDIUM,
             11.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let footer_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_NORMAL,
             12.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let footer_primary_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_MEDIUM,
             12.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let keycap_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_MEDIUM,
             10.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let icon_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             12.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let calc_expr_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            display_family,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             24.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let calc_expr_med_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            display_family,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             19.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let calc_expr_sm_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             15.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let calc_answer_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            display_family,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             24.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let calc_answer_med_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            display_family,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             19.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let calc_answer_sm_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            16.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        )?;
-        let calc_arrow_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
-            DWRITE_FONT_WEIGHT_NORMAL,
             16.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
@@ -254,53 +279,69 @@ impl Renderer {
         )?;
         let emoji_label_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_NORMAL,
             10.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let detail_body_format = dwrite_format_wrapped(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_NORMAL,
-            13.0,
+            body_size,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let detail_mono_format = dwrite_format_wrapped(
+            &dwrite,
+            mono_family,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            12.2,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let meta_label_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
-            DWRITE_FONT_WEIGHT_MEDIUM,
+            ui_family,
+            DWRITE_FONT_WEIGHT_NORMAL,
             11.5,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let meta_value_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_NORMAL,
             11.5,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
         let ramp_label_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_MEDIUM,
             9.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
         let action_title_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            ui_family,
             DWRITE_FONT_WEIGHT_NORMAL,
-            13.0,
+            body_size,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let editor_title_format = dwrite_format(
             &dwrite,
-            FONT_FAMILY,
+            display_family,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            15.5,
+            16.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
+
+        let tnum_typography = build_typography(&dwrite, &[DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES]);
+        let keycap_typography = build_typography(
+            &dwrite,
+            &[
+                DWRITE_FONT_FEATURE_TAG_SLASHED_ZERO,
+                DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+            ],
+        );
 
         let round_stroke = unsafe {
             let props = D2D1_STROKE_STYLE_PROPERTIES {
@@ -334,6 +375,9 @@ impl Renderer {
         let renderer = Self {
             target,
             dwrite,
+            dpi,
+            tnum_typography,
+            keycap_typography,
             name_format,
             detail_format,
             accessory_format,
@@ -349,10 +393,10 @@ impl Renderer {
             calc_answer_format,
             calc_answer_med_format,
             calc_answer_sm_format,
-            calc_arrow_format,
             emoji_glyph_format,
             emoji_label_format,
             detail_body_format,
+            detail_mono_format,
             meta_label_format,
             meta_value_format,
             ramp_label_format,
@@ -364,6 +408,7 @@ impl Renderer {
             solid_brush,
             effect_brush,
             bitmaps: HashMap::new(),
+            footer_hit_boxes: Vec::new(),
             last_pixel_size: (1, 1),
         };
         renderer.trim_ellipsis()?;
@@ -410,11 +455,26 @@ impl Renderer {
     }
 
     /// Synchronize the render target DPI with the monitor hosting the window.
-    pub fn set_dpi(&self, dpi: f32) {
+    pub fn set_dpi(&mut self, dpi: f32) {
         let dpi = dpi.max(96.0);
+        self.dpi = dpi;
         unsafe {
             self.target.SetDpi(dpi, dpi);
         }
+    }
+
+    /// Physical pixel-snapped hairline thickness (`0.5 DIP` at ≥2× HiDPI, `1.0 DIP` below).
+    pub(super) fn hairline(&self) -> f32 {
+        Theme::hairline(self.dpi)
+    }
+
+    /// Hit-test a DIP X coordinate inside the bottom footer against the exact button
+    /// boxes measured during the most recent `draw_footer` pass.
+    pub(crate) fn footer_hit_at(&self, x_dip: f32) -> Option<(usize, &str)> {
+        self.footer_hit_boxes
+            .iter()
+            .find(|b| x_dip >= b.left && x_dip <= b.right)
+            .map(|b| (b.index, b.keycap.as_str()))
     }
 
     /// The target's size in device-independent pixels.
@@ -494,7 +554,8 @@ impl Renderer {
         Some(bitmap)
     }
 
-    /// Draws the complete Raycast/Tinycast-inspired palette in pure 1:1 DIPs.
+    /// Draws the complete palette in pure 1:1 DIPs with 2-layer surface gradient,
+    /// HiDPI hairlines, scroll edge alpha fades, and optional indeterminate loader beam.
     /// Returns `false` if the Direct2D render target was lost and must be recreated.
     pub fn draw(
         &mut self,
@@ -508,16 +569,18 @@ impl Renderer {
         let height = size.height;
         let layout = model.layout(metrics);
         let pad = metrics.padding;
+        let hl = self.hairline();
 
         unsafe {
             self.target.BeginDraw();
             self.target.Clear(Some(&to_d2d(theme.background)));
         }
+        self.draw_window_surface(theme, width, height);
 
         // Native multi-line text editor surface (e.g. Edit Clipboard Entry).
         if let Some(editor) = model.editor.as_ref() {
             detail_state.reset();
-            self.draw_back_button(theme, 12.0, (metrics.field_height - 26.0) / 2.0);
+            self.draw_back_button(theme, 14.0, (metrics.field_height - 24.0) / 2.0);
             let title = if editor.title.is_empty() {
                 "Edit Text"
             } else {
@@ -555,7 +618,7 @@ impl Renderer {
                 1.0,
                 metrics.field_height,
                 (width - 1.0).max(1.0),
-                metrics.field_height + 1.0,
+                metrics.field_height + hl,
                 theme.border,
             );
 
@@ -575,20 +638,20 @@ impl Renderer {
                     self.target.FillRoundedRectangle(&card, &bg);
                 }
             }
-            if let Some(border) = self.brush(theme.border) {
+            if let Some(border) = self.brush(theme.fg_alpha(0.18)) {
                 unsafe {
-                    self.target.DrawRoundedRectangle(&card, &border, 1.0, None);
+                    self.target.DrawRoundedRectangle(&card, &border, hl, None);
                 }
             }
 
-            // Footer bar.
+            // Footer bar with subtle elevated lift tint.
             let footer_top = height - metrics.footer_height;
-            self.fill_rect(0.0, footer_top, width, height, theme.background_secondary);
+            self.fill_rect(0.0, footer_top, width, height, theme.footer_surface());
             self.fill_rect(
                 1.0,
                 footer_top,
                 (width - 1.0).max(1.0),
-                footer_top + 1.0,
+                footer_top + hl,
                 theme.border,
             );
             self.draw_footer(model, theme, footer_top, width, metrics.footer_height);
@@ -606,10 +669,10 @@ impl Renderer {
             };
         }
 
-        // 1. Header leading control: clickable `←` back button on sub-screens,
-        // or magnifying glass icon at root.
+        // 1. Header leading control: clickable vector `←` back button on sub-screens,
+        // or YAL's monochrome Launch Ring mark at root.
         if model.back_button {
-            self.draw_back_button(theme, 12.0, (metrics.field_height - 26.0) / 2.0);
+            self.draw_back_button(theme, 14.0, (metrics.field_height - 24.0) / 2.0);
         } else {
             self.draw_search_glyph(theme, 16.0, metrics.field_height / 2.0);
         }
@@ -623,8 +686,8 @@ impl Renderer {
                 &label,
                 pill_x,
                 pill_mid_y,
-                theme.accent.with_alpha(0.18),
-                theme.accent.with_alpha(0.42),
+                theme.accent.with_alpha(0.16),
+                theme.accent.with_alpha(0.38),
                 theme.accent,
             );
         }
@@ -653,9 +716,12 @@ impl Renderer {
             1.0,
             metrics.field_height,
             (width - 1.0).max(1.0),
-            metrics.field_height + 1.0,
+            metrics.field_height + hl,
             theme.border,
         );
+        if model.loading {
+            self.draw_header_loader_beam(theme, width, metrics.field_height);
+        }
 
         // Compute left list bounds (full width normally, or 38% master column in split mode).
         let split_x = if model.detail.is_some() && model.grid.is_none() {
@@ -676,6 +742,7 @@ impl Renderer {
                 .PushAxisAlignedClip(&viewport_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
+        let mut scrolled_viewport = false;
         if let Some(grid) = model.grid.as_ref() {
             if grid.cells.is_empty() {
                 if let Some(text_layout) = self.layout(
@@ -700,7 +767,8 @@ impl Renderer {
                 }
             } else {
                 let show_scrollbar = layout.max_scroll() > 1.0;
-                let right_margin = if show_scrollbar { pad + 8.0 } else { pad };
+                scrolled_viewport = show_scrollbar;
+                let right_margin = if show_scrollbar { pad + 9.0 } else { pad };
                 self.draw_emoji_grid(
                     grid,
                     theme,
@@ -711,7 +779,13 @@ impl Renderer {
                     model.scroll_offset,
                 );
                 if show_scrollbar {
-                    self.draw_scrollbar(&layout, model.scroll_offset, width, theme);
+                    self.draw_scrollbar(
+                        &layout,
+                        model.scroll_offset,
+                        width,
+                        theme,
+                        model.scrollbar_hovered,
+                    );
                 }
             }
         } else if model.rows.is_empty() {
@@ -757,7 +831,7 @@ impl Renderer {
                             self.target.DrawTextLayout(
                                 Vector2 {
                                     X: pad + 8.0,
-                                    Y: top + 4.0,
+                                    Y: top + 5.0,
                                 },
                                 &text_layout,
                                 &brush,
@@ -770,7 +844,8 @@ impl Renderer {
 
             // Rows (standard rows and Calculator hero cards).
             let show_scrollbar = layout.max_scroll() > 1.0;
-            let right_margin = if show_scrollbar { pad + 8.0 } else { pad };
+            scrolled_viewport = show_scrollbar;
+            let right_margin = if show_scrollbar { pad + 9.0 } else { pad };
 
             for item in &layout.rows {
                 let top = layout.list_top + item.y - scroll;
@@ -808,9 +883,34 @@ impl Renderer {
                 }
             }
 
-            // Slim rounded scrollbar when content overflows.
+            // Slim hover-widening overlay scrollbar when content overflows.
             if show_scrollbar {
-                self.draw_scrollbar(&layout, scroll, split_x, theme);
+                self.draw_scrollbar(&layout, scroll, split_x, theme, model.scrollbar_hovered);
+            }
+        }
+
+        // Dynamic top/bottom scroll-edge alpha fade masks when content extends beyond viewport.
+        if scrolled_viewport {
+            let fade_right = (split_x - 10.0).max(0.0);
+            if model.scroll_offset > 1.0 {
+                self.draw_vertical_fade(
+                    0.0,
+                    layout.list_top,
+                    fade_right,
+                    layout.list_top + 18.0,
+                    theme.background.with_alpha(0.84),
+                    theme.background.with_alpha(0.0),
+                );
+            }
+            if model.scroll_offset < layout.max_scroll() - 1.0 {
+                self.draw_vertical_fade(
+                    0.0,
+                    (layout.list_bottom - 18.0).max(layout.list_top),
+                    fade_right,
+                    layout.list_bottom,
+                    theme.background_secondary.with_alpha(0.0),
+                    theme.background_secondary.with_alpha(0.84),
+                );
             }
         }
 
@@ -821,14 +921,14 @@ impl Renderer {
         // 2b. Optional Master-Detail Split Preview & Metadata Pane on the right (465 DIPs).
         if let Some(detail) = model.detail.as_ref() {
             if model.grid.is_none() {
-                let pane_top = metrics.field_height + 1.0;
+                let pane_top = metrics.field_height + hl;
                 let pane_bottom = height - metrics.footer_height;
-                self.fill_rect(split_x, pane_top, split_x + 1.0, pane_bottom, theme.border);
+                self.fill_rect(split_x, pane_top, split_x + hl, pane_bottom, theme.border);
                 self.draw_detail_pane(
                     detail,
                     theme,
                     detail_state,
-                    split_x + 1.0,
+                    split_x + hl,
                     pane_top,
                     width,
                     pane_bottom,
@@ -840,14 +940,14 @@ impl Renderer {
             detail_state.reset();
         }
 
-        // 3. Seamless Footer Bar with minimal brand mark + Primary Action [↵] | Actions [Ctrl] [K].
+        // 3. Elevated Footer Bar (`5%` subtle tint lift + hairline + Primary Action [↵] | Actions [Ctrl] [K]).
         let footer_top = height - metrics.footer_height;
-        self.fill_rect(0.0, footer_top, width, height, theme.background_secondary);
+        self.fill_rect(0.0, footer_top, width, height, theme.footer_surface());
         self.fill_rect(
             1.0,
             footer_top,
             (width - 1.0).max(1.0),
-            footer_top + 1.0,
+            footer_top + hl,
             theme.border,
         );
         self.draw_footer(model, theme, footer_top, width, metrics.footer_height);
@@ -857,9 +957,6 @@ impl Renderer {
             self.draw_action_menu(menu, theme, width, height);
         }
 
-        // Note: Windows 11 DWM (`DWMWCP_ROUND` + `DWMWA_BORDER_COLOR`) draws the
-        // hardware-antialiased rounded 1px outer frame cleanly; drawing a square
-        // Direct2D rectangle here would cause a double-border/corner artifact.
         unsafe {
             match self.target.EndDraw(None, None) {
                 Ok(()) => true,
@@ -868,6 +965,221 @@ impl Renderer {
             }
         }
     }
+
+    /// Paint the 2-layer vertical theme surface gradient (`bg` -> `bg_secondary`) and
+    /// subtle top specular edge highlight.
+    fn draw_window_surface(&mut self, theme: &Theme, width: f32, height: f32) {
+        let header_h = theme.metrics.field_height.min(height);
+        if theme.background != theme.background_secondary && height > header_h {
+            // Keep the header band solid `theme.background` so the native Win32 `EDIT` control
+            // (`theme.field == theme.background`) blends 100% seamlessly, then glide smoothly
+            // down into `theme.background_secondary` across the body.
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: to_d2d(theme.background),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: to_d2d(theme.background_secondary),
+                },
+            ];
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 {
+                    X: 0.0,
+                    Y: header_h,
+                },
+                endPoint: Vector2 { X: 0.0, Y: height },
+            };
+            unsafe {
+                if let Ok(collection) = self.target.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    if let Ok(grad) =
+                        self.target
+                            .CreateLinearGradientBrush(&props, None, &collection)
+                    {
+                        let body = D2D_RECT_F {
+                            left: 0.0,
+                            top: header_h,
+                            right: width,
+                            bottom: height,
+                        };
+                        self.target.FillRectangle(&body, &grad);
+                    }
+                }
+            }
+        }
+        // Subtle top glass rim specular highlight (`fg@8%` Dark / crisp white Light).
+        let hl = self.hairline();
+        let top_rim = match theme.appearance {
+            Appearance::Dark => theme.fg_alpha(0.08),
+            Appearance::Light => Color::rgba(0xff, 0xff, 0xff, 0xb0),
+        };
+        self.fill_rect(0.0, 0.0, width, hl, top_rim);
+    }
+
+    /// Paint a vertical linear alpha gradient rectangle (used for scroll-edge soft fades).
+    pub(super) fn draw_vertical_fade(
+        &self,
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        top_color: Color,
+        bottom_color: Color,
+    ) {
+        if right <= left || bottom <= top {
+            return;
+        }
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_d2d(top_color),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_d2d(bottom_color),
+            },
+        ];
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: left, Y: top },
+            endPoint: Vector2 { X: left, Y: bottom },
+        };
+        unsafe {
+            if let Ok(collection) = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                if let Ok(grad) = self
+                    .target
+                    .CreateLinearGradientBrush(&props, None, &collection)
+                {
+                    let rect = D2D_RECT_F {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    self.target.FillRectangle(&rect, &grad);
+                }
+            }
+        }
+    }
+
+    /// Paint a soft `1px` indeterminate loader beam gliding across the header divider.
+    fn draw_header_loader_beam(&self, theme: &Theme, width: f32, divider_y: f32) {
+        // Reduce modulo 1500 in integer arithmetic BEFORE casting to `f32` to avoid
+        // IEEE-754 significand quantization of Unix epoch milliseconds.
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_millis() % 1500) as f32)
+            .unwrap_or(0.0);
+        // Smooth 1.5s sinusoidal oscillation between 15% and 85% width.
+        let t = (ms / 1500.0) * std::f32::consts::TAU;
+        let center_frac = 0.5 + 0.35 * t.sin();
+        let beam_w = width * 0.42;
+        let start_x = width * center_frac - beam_w * 0.5;
+        let end_x = start_x + beam_w;
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_d2d(theme.loader.with_alpha(0.0)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.5,
+                color: to_d2d(theme.loader.with_alpha(0.90)),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_d2d(theme.loader.with_alpha(0.0)),
+            },
+        ];
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 {
+                X: start_x,
+                Y: divider_y,
+            },
+            endPoint: Vector2 {
+                X: end_x,
+                Y: divider_y,
+            },
+        };
+        unsafe {
+            if let Ok(collection) = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                if let Ok(grad) = self
+                    .target
+                    .CreateLinearGradientBrush(&props, None, &collection)
+                {
+                    let rect = D2D_RECT_F {
+                        left: 1.0,
+                        top: divider_y,
+                        right: (width - 1.0).max(1.0),
+                        bottom: divider_y + 1.5,
+                    };
+                    self.target.FillRectangle(&rect, &grad);
+                }
+            }
+        }
+    }
+
+    /// Paint a soft radial ambient gradient glow (used in the footer toast wash).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_radial_glow(
+        &self,
+        clip_rect: D2D_RECT_F,
+        center_x: f32,
+        center_y: f32,
+        radius_x: f32,
+        radius_y: f32,
+        center_color: Color,
+    ) {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_d2d(center_color),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_d2d(center_color.with_alpha(0.0)),
+            },
+        ];
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: Vector2 {
+                X: center_x,
+                Y: center_y,
+            },
+            gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+            radiusX: radius_x,
+            radiusY: radius_y,
+        };
+        unsafe {
+            if let Ok(collection) = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                if let Ok(brush) = self
+                    .target
+                    .CreateRadialGradientBrush(&props, None, &collection)
+                {
+                    let _: &ID2D1RadialGradientBrush = &brush;
+                    self.target.FillRectangle(&clip_rect, &brush);
+                }
+            }
+        }
+    }
+
+    /// Keep `ID2D1LinearGradientBrush` import actively used and clean.
+    #[allow(dead_code)]
+    fn _assert_linear_brush_type(_: &ID2D1LinearGradientBrush) {}
 
     fn fill_rect(&mut self, left: f32, top: f32, right: f32, bottom: f32, color: Color) {
         let rect = D2D_RECT_F {
@@ -1196,6 +1508,104 @@ impl Renderer {
                 .ok()
         }
     }
+
+    pub(super) fn layout_tabular(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        width: f32,
+        height: f32,
+    ) -> Option<IDWriteTextLayout> {
+        let layout = self.layout(text, format, width, height)?;
+        if let Some(typo) = self.tnum_typography.as_ref() {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.encode_utf16().count() as u32,
+            };
+            unsafe {
+                let _ = layout.SetTypography(typo, range);
+            }
+        }
+        Some(layout)
+    }
+
+    pub(super) fn layout_keycap(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        width: f32,
+        height: f32,
+    ) -> Option<IDWriteTextLayout> {
+        let layout = self.layout(text, format, width, height)?;
+        if let Some(typo) = self.keycap_typography.as_ref() {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.encode_utf16().count() as u32,
+            };
+            unsafe {
+                let _ = layout.SetTypography(typo, range);
+            }
+        }
+        Some(layout)
+    }
+}
+
+fn build_typography(
+    dwrite: &IDWriteFactory,
+    tags: &[windows::Win32::Graphics::DirectWrite::DWRITE_FONT_FEATURE_TAG],
+) -> Option<IDWriteTypography> {
+    unsafe {
+        let typo = dwrite.CreateTypography().ok()?;
+        for &name_tag in tags {
+            let feature = DWRITE_FONT_FEATURE {
+                nameTag: name_tag,
+                parameter: 1,
+            };
+            let _ = typo.AddFontFeature(feature);
+        }
+        Some(typo)
+    }
+}
+
+/// Pick the first font family in `candidates` that is actually installed in the
+/// Windows DirectWrite system font collection (never silently degrading to Arial or
+/// proportional Segoe UI when a Windows 11 font is absent on Windows 10).
+pub(crate) fn resolve_font_family<'a>(dwrite: &IDWriteFactory, candidates: &[&'a str]) -> &'a str {
+    let mut collection = None;
+    let has_collection = unsafe {
+        dwrite
+            .GetSystemFontCollection(&mut collection, false)
+            .is_ok()
+    };
+    if has_collection {
+        if let Some(col) = collection {
+            for &family in candidates {
+                let wide: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut idx = 0u32;
+                let mut exists = windows::core::BOOL(0);
+                let ok = unsafe {
+                    col.FindFamilyName(PCWSTR(wide.as_ptr()), &mut idx, &mut exists)
+                        .is_ok()
+                };
+                if ok && exists.as_bool() {
+                    return family;
+                }
+            }
+        }
+    }
+    candidates.last().copied().unwrap_or("Segoe UI")
+}
+
+/// Cached process-wide check for whether `Segoe UI Variable Text` is installed (Windows 11+).
+pub(crate) fn system_has_segoe_ui_variable() -> bool {
+    static HAS_VAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_VAR.get_or_init(|| {
+        unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
+            .ok()
+            .is_some_and(|dwrite| {
+                resolve_font_family(&dwrite, &[FONT_FAMILY, "Segoe UI"]) == FONT_FAMILY
+            })
+    })
 }
 
 pub(crate) fn measure_width(layout: &IDWriteTextLayout) -> f32 {
@@ -1227,7 +1637,14 @@ pub(crate) fn dwrite_format_wrapped(
     size: f32,
     alignment: DWRITE_TEXT_ALIGNMENT,
 ) -> Result<IDWriteTextFormat, String> {
-    let family_wide: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+    let resolved = if family == FONT_FAMILY {
+        resolve_font_family(dwrite, &[FONT_FAMILY, "Segoe UI"])
+    } else if family == DISPLAY_FONT_FAMILY {
+        resolve_font_family(dwrite, &[DISPLAY_FONT_FAMILY, FONT_FAMILY, "Segoe UI"])
+    } else {
+        family
+    };
+    let family_wide: Vec<u16> = resolved.encode_utf16().chain(std::iter::once(0)).collect();
     let locale: Vec<u16> = "en-us".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let format = dwrite
@@ -1254,7 +1671,14 @@ pub(crate) fn dwrite_format(
     size: f32,
     alignment: DWRITE_TEXT_ALIGNMENT,
 ) -> Result<IDWriteTextFormat, String> {
-    let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+    let resolved = if family == FONT_FAMILY {
+        resolve_font_family(dwrite, &[FONT_FAMILY, "Segoe UI"])
+    } else if family == DISPLAY_FONT_FAMILY {
+        resolve_font_family(dwrite, &[DISPLAY_FONT_FAMILY, FONT_FAMILY, "Segoe UI"])
+    } else {
+        family
+    };
+    let wide_family: Vec<u16> = resolved.encode_utf16().chain(std::iter::once(0)).collect();
     let wide_locale: Vec<u16> = "en-us".encode_utf16().chain(std::iter::once(0)).collect();
     let format = unsafe {
         dwrite

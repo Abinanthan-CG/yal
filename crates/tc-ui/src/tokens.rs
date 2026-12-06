@@ -37,6 +37,9 @@ impl TokenColor {
     /// Reads a colour written as `#rgb`, `#rrggbb` or `#rrggbbaa`.
     pub fn parse(text: &str) -> Option<Color> {
         let hex = text.trim().trim_start_matches('#');
+        if !hex.is_ascii() {
+            return None;
+        }
         let mut bytes = [0u8; 4];
         match hex.len() {
             3 => {
@@ -286,6 +289,112 @@ impl Tokens {
         }
     }
 
+    /// Parse a standard 12-color community theme URL or query string:
+    /// `...version=1&name=MyTheme&appearance=dark&colors=bg,bg2,fg,sel,loader,red,orange,yellow,green,blue,purple,magenta`.
+    /// Automatically derives readable hover, border, and contrast-checked semantic palette hues.
+    pub fn from_theme_url(input: &str) -> Result<Self, String> {
+        let query = input
+            .split_once('?')
+            .map(|(_, q)| q)
+            .unwrap_or(input.trim());
+        let mut name: Option<String> = None;
+        let mut appearance: Option<AppearanceName> = None;
+        let mut colors_raw: Option<String> = None;
+        let mut version: Option<String> = None;
+
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let decoded = percent_decode_lossy(v);
+            match k.trim() {
+                "version" => version = Some(decoded),
+                "name" => name = Some(decoded.trim().to_string()),
+                "appearance" => {
+                    appearance = match decoded.trim().to_ascii_lowercase().as_str() {
+                        "dark" => Some(AppearanceName::Dark),
+                        "light" => Some(AppearanceName::Light),
+                        _ => None,
+                    };
+                }
+                "colors" => colors_raw = Some(decoded),
+                _ => {}
+            }
+        }
+
+        if let Some(v) = version.as_deref() {
+            if v != "1" {
+                return Err(format!("unsupported theme version: {v}"));
+            }
+        }
+        let name = name
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| "theme URL missing name".to_string())?;
+        let appearance = appearance.ok_or_else(|| "theme URL missing appearance".to_string())?;
+        let colors_raw = colors_raw.ok_or_else(|| "theme URL missing colors".to_string())?;
+        let parsed: Vec<Color> = colors_raw
+            .split(',')
+            .map(|c| TokenColor::parse(c.trim()).ok_or_else(|| format!("invalid colour: {c}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if parsed.len() != 12 {
+            return Err(format!("expected 12 theme colours, got {}", parsed.len()));
+        }
+
+        let (bg_raw, bg2_raw, fg_raw, sel_raw, loader_raw) =
+            (parsed[0], parsed[1], parsed[2], parsed[3], parsed[4]);
+        // Composite 40% theme tint over neutral desktop base so pure #000/#fff themes
+        // stay smoked charcoal / frosted porcelain instead of flat harsh black/white.
+        let base_surface = match appearance {
+            AppearanceName::Dark => Color::rgb(0x2d, 0x2d, 0x2e),
+            AppearanceName::Light => Color::rgb(0xf2, 0xf2, 0xf4),
+        };
+        let bg = bg_raw.with_alpha(0.40).blend_over(base_surface);
+        let bg2 = bg2_raw.with_alpha(0.40).blend_over(base_surface);
+        let bgs = [bg, bg2];
+        let fg = fg_raw.with_alpha(1.0).contrast_adjust(&bgs, 7.0);
+        let loader = loader_raw.with_alpha(1.0).contrast_adjust(&bgs, 3.2);
+        let base_theme = match appearance {
+            AppearanceName::Dark => Theme::dark(),
+            AppearanceName::Light => Theme::light(),
+        };
+        let palette: Vec<TokenColor> = parsed[5..12]
+            .iter()
+            .map(|c| TokenColor(c.contrast_adjust(&bgs, 3.2)))
+            .collect();
+        let accent = base_theme.accent.contrast_adjust(&bgs, 3.2);
+        let sel_alpha = if appearance == AppearanceName::Dark {
+            0.13
+        } else {
+            0.10
+        };
+        let hov_alpha = if appearance == AppearanceName::Dark {
+            0.065
+        } else {
+            0.05
+        };
+
+        Ok(Self {
+            name,
+            appearance,
+            colors: TokenColors {
+                background: TokenColor(bg),
+                background_secondary: Some(TokenColor(bg2)),
+                field: TokenColor(bg),
+                text: TokenColor(fg),
+                text_dim: TokenColor(fg.with_alpha(0.62)),
+                on_icon: TokenColor(Color::rgb(0xff, 0xff, 0xff)),
+                selection: TokenColor(sel_raw.with_alpha(sel_alpha)),
+                hover: Some(TokenColor(sel_raw.with_alpha(hov_alpha))),
+                accent: TokenColor(accent),
+                loader: Some(TokenColor(loader)),
+                border: TokenColor(fg.with_alpha(0.11)),
+                palette: Some(palette),
+            },
+            metrics: TokenMetrics::default(),
+            font: default_font(),
+        })
+    }
+
     /// The palette this style pack describes, over the one it inherits.
     ///
     /// A pack may name fewer colours than the palette holds - the rest are
@@ -300,6 +409,33 @@ impl Tokens {
         }
         palette
     }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// An accent colour at a low opacity, for the row under the pointer.
@@ -362,6 +498,9 @@ mod tests {
         assert!(TokenColor::parse("rebeccapurple").is_none());
         assert!(TokenColor::parse("#12345").is_none());
         assert!(TokenColor::parse("").is_none());
+        // Multi-byte UTF-8 with 6 or 8 byte length must never panic on char boundaries.
+        assert!(TokenColor::parse("#a😀b").is_none());
+        assert!(TokenColor::parse("#éaéa").is_none());
     }
 
     #[test]
@@ -577,5 +716,19 @@ mod tests {
         assert_eq!(theme.palette.len(), PALETTE);
         assert_eq!(theme.palette[4], Color::rgb(0x72, 0xba, 0xfb));
         assert_eq!(theme.palette[6], Color::rgb(0xff, 0xa2, 0xd4));
+    }
+
+    #[test]
+    fn twelve_color_theme_url_parses_and_enforces_contrast() {
+        let url = "https://themes.example/import?version=1&name=Ocean+Night&appearance=dark&colors=%230e1c3f,%23173036,%23d7f0f4,%236688ff,%2347ffff,%23551111,%23ed8659,%23edd559,%2347ff91,%231a9fff,%237759ed,%23ed59b2";
+        let tokens = Tokens::from_theme_url(url).expect("valid 12-color URL");
+        assert_eq!(tokens.name, "Ocean Night");
+        assert_eq!(tokens.appearance, AppearanceName::Dark);
+        let theme = tokens.theme();
+        assert!(
+            theme.palette[0].contrast_ratio(theme.background) >= 3.1,
+            "contrast solver should lift low-contrast red automatically"
+        );
+        assert!(Tokens::from_theme_url("version=2&name=x&appearance=dark&colors=#000").is_err());
     }
 }

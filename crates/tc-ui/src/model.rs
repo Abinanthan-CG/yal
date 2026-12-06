@@ -106,8 +106,10 @@ pub struct ActionMenuModel {
 }
 
 /// Action Panel layout constants shared by paint and hit-testing.
-pub const ACTION_MENU_WIDTH: f32 = 304.0;
-pub const ACTION_MENU_HEADER_H: f32 = 32.0;
+/// Uses the upward floating popover layout: grouped `32px` action rows above a
+/// `38px` bottom filter bar, `344 DIP` wide, anchored above the right footer.
+pub const ACTION_MENU_WIDTH: f32 = 344.0;
+pub const ACTION_MENU_HEADER_H: f32 = 38.0;
 pub const ACTION_MENU_ROW_H: f32 = 32.0;
 pub const ACTION_MENU_MAX_VISIBLE: usize = 8;
 
@@ -153,7 +155,7 @@ impl ActionMenuModel {
             .filtered_indices()
             .len()
             .clamp(1, ACTION_MENU_MAX_VISIBLE);
-        ACTION_MENU_HEADER_H + count as f32 * ACTION_MENU_ROW_H + 12.0
+        count as f32 * ACTION_MENU_ROW_H + 12.0 + ACTION_MENU_HEADER_H
     }
 
     /// Bounding rectangle `(left, top, right, bottom)` in DIPs anchored bottom-right above footer.
@@ -161,16 +163,17 @@ impl ActionMenuModel {
         let h = self.desired_height();
         let right = metrics.width - 10.0;
         let left = (right - ACTION_MENU_WIDTH).max(10.0);
-        let bottom = (window_height - metrics.footer_height - 8.0).max(metrics.field_height + 40.0);
+        let bottom = (window_height - metrics.footer_height - 8.0).max(metrics.field_height + 44.0);
         let top = (bottom - h).max(metrics.field_height + 8.0);
         (left, top, right, bottom)
     }
 
-    /// Number of action rows that physically fit inside the menu card for the given window height.
+    /// Number of action rows that physically fit inside the menu card above the bottom filter bar.
     pub fn visible_slots(&self, metrics: Metrics, window_height: f32) -> usize {
         let (_, top, _, bottom) = self.rect(metrics, window_height);
-        let rows_top = top + ACTION_MENU_HEADER_H + 4.0;
-        let avail = (bottom - rows_top).max(0.0);
+        let rows_top = top + 6.0;
+        let rows_bottom = (bottom - ACTION_MENU_HEADER_H - 6.0).max(rows_top);
+        let avail = (rows_bottom - rows_top).max(0.0);
         ((avail / ACTION_MENU_ROW_H).floor() as usize).clamp(1, ACTION_MENU_MAX_VISIBLE)
     }
 
@@ -196,8 +199,9 @@ impl ActionMenuModel {
         if x_dip < left || x_dip > right || y_dip < top || y_dip > bottom {
             return None;
         }
-        let rows_top = top + ACTION_MENU_HEADER_H + 4.0;
-        if y_dip < rows_top {
+        let rows_top = top + 6.0;
+        let rows_bottom = (bottom - ACTION_MENU_HEADER_H - 6.0).max(rows_top);
+        if y_dip < rows_top || y_dip >= rows_bottom {
             return None;
         }
         let idx = ((y_dip - rows_top) / ACTION_MENU_ROW_H).floor() as usize;
@@ -501,6 +505,14 @@ pub struct Model {
     /// When `true`, mask the native header `EDIT` control with password bullets (`•`)
     /// so pasted secrets (e.g. BYOK API keys) are never displayed in plaintext.
     pub masked_input: bool,
+    /// When `true`, render the subtle `1px` indeterminate loader beam gliding along
+    /// the header divider (zero idle CPU when `false`).
+    pub loading: bool,
+    /// Pointer currently hovering near the right overlay scrollbar track (widens pill cleanly).
+    pub scrollbar_hovered: bool,
+    /// Optional hovered footer hint index (`0` = primary action, `1` = `Actions`),
+    /// highlighting the button pill and fading the adjacent vertical separator.
+    pub footer_hovered: Option<usize>,
 }
 
 /// Positioned section header in content-space DIPs (relative to `list_top`).
@@ -568,9 +580,18 @@ impl PaletteLayout {
         let mut scroll = current_scroll.clamp(0.0, max_scroll);
         if let Some(row) = self.rows.get(selected) {
             let viewport = self.viewport_height();
-            // If this row sits immediately below a section header and we're scrolling up,
-            // include the section header for visual polish.
-            let row_top = if selected == 0 { 0.0 } else { row.y };
+            // Include any immediately preceding section header so jumping up via
+            // `Ctrl+Up` or arrowing up into a section never clips its section title.
+            let mut row_top = if selected == 0 { 0.0 } else { row.y };
+            if row_top < scroll {
+                if let Some(sec) = self
+                    .sections
+                    .iter()
+                    .find(|s| (row.y - (s.y + s.height)).abs() <= 2.0)
+                {
+                    row_top = sec.y;
+                }
+            }
             let row_bottom = row.y + row.height;
             if row_top < scroll {
                 scroll = row_top;
@@ -600,6 +621,53 @@ impl Model {
         if self.selected > 0 {
             self.selected -= 1;
         }
+    }
+
+    /// Jump selection forward to the first row of the next section (`Ctrl+Down`),
+    /// or to the final row if already in the last section.
+    pub fn select_next_section(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let sel = self.selected.min(self.rows.len() - 1);
+        let cur_section = self.rows[sel].section.as_str();
+        for idx in (sel + 1)..self.rows.len() {
+            if self.rows[idx].section != cur_section {
+                self.selected = idx;
+                return;
+            }
+        }
+        self.selected = self.rows.len() - 1;
+    }
+
+    /// Jump selection backward to the start of the current or previous section (`Ctrl+Up`).
+    pub fn select_previous_section(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let sel = self.selected.min(self.rows.len() - 1);
+        if sel == 0 {
+            self.selected = 0;
+            return;
+        }
+        let cur_section = self.rows[sel].section.as_str();
+        // First find the start of the current section.
+        let mut start = sel;
+        while start > 0 && self.rows[start - 1].section == cur_section {
+            start -= 1;
+        }
+        if start < sel {
+            self.selected = start;
+            return;
+        }
+        // Already at the start of this section: step to the start of the previous section.
+        let prev_end = start - 1;
+        let prev_section = self.rows[prev_end].section.as_str();
+        let mut prev_start = prev_end;
+        while prev_start > 0 && self.rows[prev_start - 1].section == prev_section {
+            prev_start -= 1;
+        }
+        self.selected = prev_start;
     }
 
     /// Compute the shared DIP layout geometry used by both painting and hit-testing.
@@ -1040,7 +1108,7 @@ mod tests {
     #[test]
     fn action_menu_clamps_slots_and_hit_tests_accurately_in_constrained_window() {
         let metrics = Metrics::default();
-        let constrained_h = 220.0;
+        let constrained_h = 240.0;
         let mut menu = sample_action_menu(10);
 
         let slots = menu.visible_slots(metrics, constrained_h);
@@ -1053,7 +1121,7 @@ mod tests {
 
         let (left, top, right, bottom) = menu.rect(metrics, constrained_h);
         let mid_x = (left + right) * 0.5;
-        let rows_top = top + ACTION_MENU_HEADER_H + 4.0;
+        let rows_top = top + 6.0;
 
         // Slot 0 and Slot 1 map to scrolled filtered indices 3 and 4.
         assert_eq!(
@@ -1070,13 +1138,42 @@ mod tests {
             Some(4)
         );
 
-        // Click inside the menu card below the clamped visible slots is rejected.
-        let below_slots_y = rows_top + slots as f32 * ACTION_MENU_ROW_H + 1.0;
-        assert!(below_slots_y < bottom);
+        // Click inside the bottom filter bar below the rows is rejected.
+        let filter_bar_y = bottom - ACTION_MENU_HEADER_H * 0.5;
+        assert!(filter_bar_y < bottom);
         assert_eq!(
-            menu.hit_test_dip(mid_x, below_slots_y, metrics, constrained_h),
+            menu.hit_test_dip(mid_x, filter_bar_y, metrics, constrained_h),
             None
         );
+    }
+
+    #[test]
+    fn section_navigation_jumps_cleanly_between_sections() {
+        let mut model = Model {
+            rows: vec![
+                Row::named("A1").with_section("Alpha"),
+                Row::named("A2").with_section("Alpha"),
+                Row::named("B1").with_section("Beta"),
+                Row::named("B2").with_section("Beta"),
+                Row::named("C1").with_section("Gamma"),
+            ],
+            ..Model::default()
+        };
+        model.select_next_section();
+        assert_eq!(model.selected, 2);
+        model.select_next_section();
+        assert_eq!(model.selected, 4);
+        model.select_previous_section();
+        assert_eq!(model.selected, 2);
+        model.selected = 3;
+        model.select_previous_section();
+        assert_eq!(model.selected, 2);
+        model.select_previous_section();
+        assert_eq!(model.selected, 0);
+        // Out-of-bounds selected index must clamp safely without panicking.
+        model.selected = 99;
+        model.select_previous_section();
+        assert_eq!(model.selected, 2);
     }
 
     #[test]

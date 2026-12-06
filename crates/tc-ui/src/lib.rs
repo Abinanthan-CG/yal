@@ -32,7 +32,7 @@ pub use onboarding::{
     OnboardingAppearance, OnboardingCallback, OnboardingConfig, OnboardingEvent, OnboardingOutcome,
     OnboardingReply, OnboardingStep, OnboardingWindow, OnboardingWindowMode, TourFeatureItem,
 };
-pub use theme::{Appearance, Color, Metrics, Theme, PALETTE};
+pub use theme::{Appearance, Color, Metrics, Theme, ThemePreset, PALETTE};
 pub use tokens::{TokenColor, TokenColors, TokenMetrics, Tokens};
 pub use window::{
     is_visible, post_close, post_command, post_quit, post_refresh, post_reset_position, post_show,

@@ -10,21 +10,24 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMNCRP_ENABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
     InvalidateRect, MonitorFromPoint, MonitorFromRect, ScreenToClient, SetBkColor, SetTextColor,
-    UpdateWindow, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-    PAINTSTRUCT,
+    UpdateWindow, FF_SWISS, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, SetWindowTheme, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, WM_MOUSELEAVE,
 };
@@ -43,22 +46,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL,
-    ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HHOOK,
-    HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MINMAXINFO, MSG, MSLLHOOKSTRUCT,
-    PM_REMOVE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCPAINT, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
+    ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT,
+    ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HHOOK, HTCAPTION, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
+    SPI_GETHIGHCONTRAST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE,
+    WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::event::{ActionKey, Handler, PaletteEvent, PaletteReply};
@@ -100,6 +104,10 @@ const WM_APP_RESET_POSITION: u32 = 0x8015;
 const WM_APP_OUTSIDE_CLICK: u32 = 0x8016;
 const WM_APP_COPY_SELECTION: u32 = 0x8017;
 const WM_APP_EDITOR_SUBMIT: u32 = 0x8018;
+const WM_APP_NEXT_SECTION: u32 = 0x8019;
+const WM_APP_PREV_SECTION: u32 = 0x801A;
+const LOADER_TIMER_ID: usize = 2;
+const LOADER_TIMER_MS: u32 = 33;
 
 thread_local! {
     /// Low-level mouse hook installed ONLY while the palette window is visible
@@ -262,6 +270,7 @@ struct State {
     custom_origin: Option<(i32, i32)>,
     in_size_move: bool,
     tracking_mouse_leave: bool,
+    loader_timer_active: bool,
     suppress_en_change: bool,
     handler: Handler,
 }
@@ -426,6 +435,7 @@ impl Palette {
             custom_origin: None,
             in_size_move: false,
             tracking_mouse_leave: false,
+            loader_timer_active: false,
             suppress_en_change: false,
             handler,
         }));
@@ -514,6 +524,7 @@ impl Palette {
             cancel_detail_drag_if_needed(self.state);
             let hidden = !IsWindowVisible(hwnd).as_bool();
             sync_editor_control(self.state, hwnd, metrics, hidden);
+            sync_loader_timer(self.state);
             let resized = resize_window_rect(hwnd, metrics, target_h);
             self.repaint();
             if resized && !hidden {
@@ -744,7 +755,7 @@ unsafe extern "system" fn window_procedure(
             let new_editor_font_raw = new_editor_font.raw();
             let (edit, editor_edit, _old_font, _old_editor_font, metrics, layout) = {
                 let state = &mut *state_ptr;
-                if let Some(renderer) = state.renderer.as_ref() {
+                if let Some(renderer) = state.renderer.as_mut() {
                     renderer.set_dpi(dpi as f32);
                 }
                 let old_font = state.font.replace(new_font);
@@ -908,20 +919,44 @@ unsafe extern "system" fn window_procedure(
             let y_dip = pt.y as f32 / dpi_scale;
             let state = &*state_ptr;
             let metrics = state.theme.metrics;
-            let win_h = state.model.layout(metrics).window_height;
+            let layout = state.model.layout(metrics);
+            let win_h = layout.window_height;
 
             if state.model.action_menu.is_some() {
                 return LRESULT(HTCLIENT as isize);
             }
 
-            // Keep header back button and footer right-side Actions button clickable.
+            // Keep header back button clickable.
             if (state.model.back_button || state.model.editor.is_some())
                 && x_dip <= 44.0
                 && y_dip <= metrics.field_height
             {
                 return LRESULT(HTCLIENT as isize);
             }
-            if y_dip >= win_h - metrics.footer_height && x_dip >= metrics.width - 135.0 {
+
+            // Keep overlay scrollbar hover/click zone inside client space (never HTCAPTION drag).
+            if state.model.editor.is_none() && layout.max_scroll() > 1.0 {
+                let scroll_edge_x = if state.model.detail.is_some() && state.model.grid.is_none() {
+                    (metrics.width * MASTER_SPLIT_RATIO).round()
+                } else {
+                    metrics.width
+                };
+                if y_dip >= layout.list_top
+                    && y_dip <= layout.list_bottom
+                    && x_dip >= scroll_edge_x - 14.0
+                    && x_dip <= scroll_edge_x
+                {
+                    return LRESULT(HTCLIENT as isize);
+                }
+            }
+
+            // Keep measured interactive footer buttons clickable/hoverable across all screens.
+            if y_dip >= win_h - metrics.footer_height
+                && state
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.footer_hit_at(x_dip).is_some())
+            {
                 return LRESULT(HTCLIENT as isize);
             }
 
@@ -1053,19 +1088,27 @@ unsafe extern "system" fn window_procedure(
             let needs_repaint = {
                 let state = &mut *state_ptr;
                 let metrics = state.theme.metrics;
-                let win_h = state.model.layout(metrics).window_height;
+                let layout = state.model.layout(metrics);
+                let win_h = layout.window_height;
 
                 if let Some(menu) = state.model.action_menu.as_mut() {
                     let hovered = menu.hit_test_dip(x_dip, y_dip, metrics, win_h);
+                    let mut changed = false;
                     if menu.hovered != hovered {
                         menu.hovered = hovered;
-                        true
-                    } else {
-                        false
+                        changed = true;
                     }
+                    if state.model.scrollbar_hovered {
+                        state.model.scrollbar_hovered = false;
+                        changed = true;
+                    }
+                    if state.model.footer_hovered.take().is_some() {
+                        changed = true;
+                    }
+                    changed
                 } else {
                     let hovered = state.model.hit_test_dip(x_dip, y_dip, metrics);
-                    if let Some(grid) = state.model.grid.as_mut() {
+                    let mut changed = if let Some(grid) = state.model.grid.as_mut() {
                         let c = grid.hovered != hovered;
                         grid.hovered = hovered;
                         c
@@ -1073,7 +1116,41 @@ unsafe extern "system" fn window_procedure(
                         let c = state.model.hovered != hovered;
                         state.model.hovered = hovered;
                         c
+                    };
+
+                    // Overlay scrollbar hover widening zone (14 DIP strip at right edge of active viewport).
+                    let scroll_edge_x =
+                        if state.model.detail.is_some() && state.model.grid.is_none() {
+                            (metrics.width * MASTER_SPLIT_RATIO).round()
+                        } else {
+                            metrics.width
+                        };
+                    let over_scrollbar = layout.max_scroll() > 1.0
+                        && y_dip >= layout.list_top
+                        && y_dip <= layout.list_bottom
+                        && x_dip >= scroll_edge_x - 14.0
+                        && x_dip <= scroll_edge_x;
+                    if state.model.scrollbar_hovered != over_scrollbar {
+                        state.model.scrollbar_hovered = over_scrollbar;
+                        changed = true;
                     }
+
+                    // Footer action button hover using exact measured button boxes from `draw_footer`.
+                    let footer_hovered = if y_dip >= win_h - metrics.footer_height {
+                        state
+                            .renderer
+                            .as_ref()
+                            .and_then(|r| r.footer_hit_at(x_dip))
+                            .map(|(idx, _)| idx)
+                    } else {
+                        None
+                    };
+                    if state.model.footer_hovered != footer_hovered {
+                        state.model.footer_hovered = footer_hovered;
+                        changed = true;
+                    }
+
+                    changed
                 }
             };
             if needs_repaint {
@@ -1084,13 +1161,20 @@ unsafe extern "system" fn window_procedure(
         WM_MOUSELEAVE => {
             let state = &mut *state_ptr;
             state.tracking_mouse_leave = false;
-            let cleared = if let Some(menu) = state.model.action_menu.as_mut() {
+            let mut cleared = if let Some(menu) = state.model.action_menu.as_mut() {
                 menu.hovered.take().is_some()
             } else if let Some(grid) = state.model.grid.as_mut() {
                 grid.hovered.take().is_some()
             } else {
                 state.model.hovered.take().is_some()
             };
+            if state.model.scrollbar_hovered {
+                state.model.scrollbar_hovered = false;
+                cleared = true;
+            }
+            if state.model.footer_hovered.take().is_some() {
+                cleared = true;
+            }
             if cleared {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -1237,23 +1321,27 @@ unsafe extern "system" fn window_procedure(
 
             // 1. Floating Action Panel click handling.
             if has_menu {
-                let action_id = {
+                let (action_id, inside_card) = {
                     let state = &mut *state_ptr;
                     if let Some(menu) = state.model.action_menu.as_mut() {
-                        if let Some(filtered_idx) = menu.hit_test_dip(x_dip, y_dip, metrics, win_h)
+                        let (ml, mt, mr, mb) = menu.rect(metrics, win_h);
+                        let in_card = x_dip >= ml && x_dip <= mr && y_dip >= mt && y_dip <= mb;
+                        let hit = if let Some(filtered_idx) =
+                            menu.hit_test_dip(x_dip, y_dip, metrics, win_h)
                         {
                             menu.selected = filtered_idx;
                             menu.selected_item().map(|i| i.id.clone())
                         } else {
                             None
-                        }
+                        };
+                        (hit, in_card)
                     } else {
-                        None
+                        (None, false)
                     }
                 };
                 if let Some(id) = action_id {
                     let _ = dispatch(state_ptr, PaletteEvent::ActionMenuActivated(id));
-                } else {
+                } else if !inside_card {
                     let target_h = {
                         let state = &mut *state_ptr;
                         let _ = state.model.action_menu.take();
@@ -1269,17 +1357,24 @@ unsafe extern "system" fn window_procedure(
                 return LRESULT(0);
             }
 
-            // 2. Header clickable `←` back button.
-            if has_back && x_dip <= 42.0 && y_dip <= metrics.field_height {
+            // 2. Header clickable `←` back button (aligned 1:1 with WM_NCHITTEST `x_dip <= 44.0`).
+            if has_back && x_dip <= 44.0 && y_dip <= metrics.field_height {
                 dispatch(state_ptr, PaletteEvent::Escape);
                 return LRESULT(0);
             }
 
-            // 3. Footer right-side Actions click zone (`Ctrl+K`).
-            if y_dip >= win_h - metrics.footer_height && x_dip >= metrics.width - 125.0 {
-                let selected = active_selected_index(&(*state_ptr).model);
-                dispatch(state_ptr, PaletteEvent::Action(ActionKey::CtrlK, selected));
-                return LRESULT(0);
+            // 3. Measured footer action button clicks across 1-, 2-, and multi-hint screens.
+            if y_dip >= win_h - metrics.footer_height {
+                let hit_keycap = (*state_ptr)
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.footer_hit_at(x_dip))
+                    .map(|(_, k)| k.to_string());
+                if let Some(keycap) = hit_keycap {
+                    let selected = active_selected_index(&(*state_ptr).model);
+                    dispatch_footer_keycap(state_ptr, &keycap, selected);
+                    return LRESULT(0);
+                }
             }
 
             // 4. List row or Emoji Grid tile click.
@@ -1508,6 +1603,49 @@ unsafe extern "system" fn window_procedure(
                         || (state.model.scroll_offset - prev_scroll).abs() > f32::EPSILON
                         || cleared_hover;
                     (changed, state.model.detail.is_some() && next != prev, next)
+                }
+            };
+            if notify_sel {
+                if !dispatch(state_ptr, PaletteEvent::SelectionChanged(new_sel)) && changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_APP_NEXT_SECTION | WM_APP_PREV_SECTION => {
+            let forward = message == WM_APP_NEXT_SECTION;
+            let is_compact = (*state_ptr).model.compact
+                && (*state_ptr).model.action_menu.is_none()
+                && (*state_ptr).model.grid.is_none();
+            if is_compact {
+                if forward {
+                    let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::Expand, 0));
+                }
+                return LRESULT(0);
+            }
+            let (changed, notify_sel, new_sel) = {
+                let state = &mut *state_ptr;
+                if state.model.action_menu.is_none() && state.model.grid.is_none() {
+                    let prev = state.model.selected;
+                    let prev_scroll = state.model.scroll_offset;
+                    if forward {
+                        state.model.select_next_section();
+                    } else {
+                        state.model.select_previous_section();
+                    }
+                    let metrics = state.theme.metrics;
+                    state.model.ensure_selected_visible(metrics);
+                    let next = state.model.selected;
+                    if next != prev {
+                        state.detail_text.selection = None;
+                    }
+                    let changed = next != prev
+                        || (state.model.scroll_offset - prev_scroll).abs() > f32::EPSILON;
+                    (changed, state.model.detail.is_some() && next != prev, next)
+                } else {
+                    (false, false, 0)
                 }
             };
             if notify_sel {
@@ -1765,7 +1903,23 @@ unsafe extern "system" fn window_procedure(
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == LOADER_TIMER_ID {
+                let keep = IsWindowVisible(hwnd).as_bool() && (*state_ptr).model.loading;
+                if keep {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    sync_loader_timer(state_ptr);
+                }
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            if (*state_ptr).loader_timer_active {
+                let _ = KillTimer(Some(hwnd), LOADER_TIMER_ID);
+                (*state_ptr).loader_timer_active = false;
+            }
+            let _ = RemovePropW(hwnd, w!("YalExcludeFg"));
             uninstall_outside_click_hook();
             PostQuitMessage(0);
             LRESULT(0)
@@ -1986,6 +2140,10 @@ unsafe extern "system" fn edit_procedure(
             && key == VK_RIGHT.0
         {
             Some((WM_APP_RIGHT, 0))
+        } else if ctrl_down && !alt_down && !shift_down && !in_grid && key == VK_DOWN.0 {
+            Some((WM_APP_NEXT_SECTION, 0))
+        } else if ctrl_down && !alt_down && !shift_down && !in_grid && key == VK_UP.0 {
+            Some((WM_APP_PREV_SECTION, 0))
         } else if !alt_down {
             match key {
                 value if value == VK_UP.0 => Some((WM_APP_UP, 0)),
@@ -2195,6 +2353,69 @@ unsafe fn present_palette_window(state_ptr: *mut State, reset_caret: bool) {
     };
     bring_to_foreground_and_focus(hwnd, active_focus_hwnd, reset_caret && !in_editor);
     install_outside_click_hook(hwnd);
+    sync_loader_timer(state_ptr);
+}
+
+unsafe fn sync_loader_timer(state_ptr: *mut State) {
+    let hwnd = (*state_ptr).hwnd;
+    let want = !hwnd.0.is_null()
+        && IsWindow(Some(hwnd)).as_bool()
+        && IsWindowVisible(hwnd).as_bool()
+        && (*state_ptr).model.loading;
+    let active = (*state_ptr).loader_timer_active;
+    if want && !active {
+        if SetTimer(Some(hwnd), LOADER_TIMER_ID, LOADER_TIMER_MS, None) != 0 {
+            (*state_ptr).loader_timer_active = true;
+        }
+    } else if !want && active {
+        let _ = KillTimer(Some(hwnd), LOADER_TIMER_ID);
+        (*state_ptr).loader_timer_active = false;
+    }
+}
+
+unsafe fn dispatch_footer_keycap(state_ptr: *mut State, keycap: &str, selected: usize) {
+    match keycap.trim().to_ascii_lowercase().as_str() {
+        "↵" | "enter" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Activated(selected));
+        }
+        "ctrl+k" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::CtrlK, selected));
+        }
+        "esc" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Escape);
+        }
+        "tab" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::Tab, selected));
+        }
+        "ctrl+i" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::CtrlI, selected));
+        }
+        "ctrl+p" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::CtrlP, selected));
+        }
+        "ctrl+e" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::CtrlE, selected));
+        }
+        "ctrl+d" => {
+            let _ = dispatch(
+                state_ptr,
+                PaletteEvent::Action(ActionKey::CtrlDelete, selected),
+            );
+        }
+        "ctrl+r" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::CtrlR, selected));
+        }
+        "ctrl+h" => {
+            let _ = dispatch(state_ptr, PaletteEvent::Action(ActionKey::CtrlH, selected));
+        }
+        "ctrl+↵" => {
+            let _ = dispatch(state_ptr, PaletteEvent::SecondaryActivated(selected));
+        }
+        "alt+↵" => {
+            let _ = dispatch(state_ptr, PaletteEvent::TertiaryActivated(selected));
+        }
+        _ => {}
+    }
 }
 
 /// Hide the palette window cleanly without triggering `ShowWindow(SW_HIDE)`'s
@@ -2207,6 +2428,23 @@ unsafe fn hide_palette_window(state_ptr: *mut State, restore_previous: bool) {
     if (*state_ptr).detail_text.dragging {
         (*state_ptr).detail_text.dragging = false;
         let _ = ReleaseCapture();
+    }
+    {
+        let state = &mut *state_ptr;
+        state.tracking_mouse_leave = false;
+        state.model.hovered = None;
+        state.model.scrollbar_hovered = false;
+        state.model.footer_hovered = None;
+        if let Some(grid) = state.model.grid.as_mut() {
+            grid.hovered = None;
+        }
+        if let Some(menu) = state.model.action_menu.as_mut() {
+            menu.hovered = None;
+        }
+    }
+    if (*state_ptr).loader_timer_active {
+        let _ = KillTimer(Some(hwnd), LOADER_TIMER_ID);
+        (*state_ptr).loader_timer_active = false;
     }
     uninstall_outside_click_hook();
     let prev = (*state_ptr).previous_foreground.take();
@@ -2510,7 +2748,27 @@ unsafe fn apply_theme_live(state_ptr: *mut State, new_theme: Theme) {
 }
 
 pub(crate) unsafe fn apply_dwm_chrome(hwnd: HWND, theme: &Theme) {
-    let corner = DWMWCP_ROUND;
+    // Tag auxiliary launcher window so foreground tracking never mistakes YAL for the user's app.
+    let _ = SetPropW(
+        hwnd,
+        w!("YalExcludeFg"),
+        Some(HANDLE(std::ptr::dangling_mut::<c_void>())),
+    );
+
+    // Keep native DWM non-client drop shadow alive on frameless Windows 11 popups.
+    let nc_policy = DWMNCRP_ENABLED;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_NCRENDERING_POLICY,
+        &nc_policy as *const _ as *const c_void,
+        std::mem::size_of_val(&nc_policy) as u32,
+    );
+
+    let corner = if is_high_contrast_enabled() {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -2526,16 +2784,28 @@ pub(crate) unsafe fn apply_dwm_chrome(hwnd: HWND, theme: &Theme) {
         std::mem::size_of_val(&dark) as u32,
     );
 
-    let border_rgb = match theme.appearance {
-        Appearance::Dark => colorref(Color::rgb(0x38, 0x38, 0x38)),
-        Appearance::Light => colorref(Color::rgb(0xd6, 0xd6, 0xd6)),
-    };
+    let border_rgb = colorref(theme.window_border_rgb());
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_BORDER_COLOR,
         &border_rgb as *const _ as *const c_void,
         std::mem::size_of_val(&border_rgb) as u32,
     );
+}
+
+unsafe fn is_high_contrast_enabled() -> bool {
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    SystemParametersInfoW(
+        SPI_GETHIGHCONTRAST,
+        hc.cbSize,
+        Some(&mut hc as *mut _ as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_ok()
+        && (hc.dwFlags & HCF_HIGHCONTRASTON) != Default::default()
 }
 
 /// Lazily initializes the Direct2D `Renderer` on first reveal or paint, sized
@@ -2690,6 +2960,11 @@ unsafe fn dispatch_refresh(state_ptr: *mut State) {
             let max_idx = model.rows.len().saturating_sub(1);
             model.selected = state.model.selected.min(max_idx);
             model.hovered = state.model.hovered.filter(|&i| i < model.rows.len());
+            model.scrollbar_hovered = state.model.scrollbar_hovered;
+            model.footer_hovered = state
+                .model
+                .footer_hovered
+                .filter(|&i| i < model.footer_hints.len());
             model.scroll_offset = state.model.scroll_offset;
             model.ensure_selected_visible(metrics);
             let target_h = model.layout(metrics).window_height;
@@ -2755,6 +3030,7 @@ unsafe fn apply_model_update(state_ptr: *mut State, hwnd: HWND, edit: HWND, mut 
         inline_pill_w,
     );
     sync_editor_control(state_ptr, hwnd, metrics, false);
+    sync_loader_timer(state_ptr);
     let resized = resize_window_rect(hwnd, metrics, target_h);
     let _ = InvalidateRect(Some(hwnd), None, false);
     // When `SetWindowPos` changed the visible window height, paint synchronously
@@ -2867,15 +3143,22 @@ unsafe fn dismiss(state_ptr: *mut State, restore_previous: bool) {
 }
 
 fn create_edit_font(dpi: u32) -> HFONT {
-    // 18 DIP (~13.5pt) crisp Segoe UI matching Raycast's 18px header search input.
-    let height = -((18.0 * (dpi.max(96) as f32 / 96.0)).round() as i32);
+    // 17.5 DIP SemiLight (`350`) Segoe UI Variable Text on Windows 11, cleanly falling back
+    // to Regular (`400`) Segoe UI on Windows 10 so GDI never degrades to Arial.
+    let has_var = crate::paint::system_has_segoe_ui_variable();
+    let (face, weight) = if has_var {
+        (w!("Segoe UI Variable Text"), 350)
+    } else {
+        (w!("Segoe UI"), 400)
+    };
+    let height = -((17.5 * (dpi.max(96) as f32 / 96.0)).round() as i32);
     unsafe {
         CreateFontW(
             height,
             0,
             0,
             0,
-            400,
+            weight,
             0,
             0,
             0,
@@ -2883,14 +3166,19 @@ fn create_edit_font(dpi: u32) -> HFONT {
             windows::Win32::Graphics::Gdi::OUT_TT_PRECIS,
             windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
             windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
+            FF_SWISS.0 as u32,
+            face,
         )
     }
 }
 
 fn create_editor_font(dpi: u32) -> HFONT {
-    // 14 DIP crisp Segoe UI for the multi-line text editor surface.
+    // 14 DIP crisp Segoe UI Variable Text (or Segoe UI fallback on Windows 10).
+    let face = if crate::paint::system_has_segoe_ui_variable() {
+        w!("Segoe UI Variable Text")
+    } else {
+        w!("Segoe UI")
+    };
     let height = -((14.0 * (dpi.max(96) as f32 / 96.0)).round() as i32);
     unsafe {
         CreateFontW(
@@ -2906,8 +3194,8 @@ fn create_editor_font(dpi: u32) -> HFONT {
             windows::Win32::Graphics::Gdi::OUT_TT_PRECIS,
             windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
             windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
+            FF_SWISS.0 as u32,
+            face,
         )
     }
 }
@@ -3105,9 +3393,8 @@ unsafe fn place_field_rect(
     let left = (left_dip * scale).round() as i32;
     let right_reserve = if has_badge { 132.0 } else { 18.0 };
     let width = (window_width_px - left - (right_reserve * scale).round() as i32).max(60);
-    // 18 DIP Segoe UI line box is ~24 DIPs tall; centering inside 60 DIPs puts the
-    // baseline dead-center with the header icon / back button.
-    let edit_h_dip = 25.0_f32;
+    // Generous 28 DIP box prevents descender clipping across both Segoe UI Variable and Windows 10 Segoe UI.
+    let edit_h_dip = 28.0_f32;
     let top_dip = ((metrics.field_height - edit_h_dip) / 2.0).max(4.0);
     let top = (top_dip * scale).round() as i32;
     let height = (edit_h_dip * scale).round() as i32;

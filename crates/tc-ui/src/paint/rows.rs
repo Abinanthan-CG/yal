@@ -217,13 +217,22 @@ impl Renderer {
                     cursor_right,
                     top + row_height / 2.0,
                     theme,
+                    false,
                 );
                 cursor_right -= kc_w + 10.0;
+            } else if row.shortcut == "On" || row.shortcut == "Off" {
+                let sw_w = self.draw_windows_toggle_switch(
+                    row.shortcut == "On",
+                    cursor_right,
+                    top + row_height / 2.0,
+                    theme,
+                );
+                cursor_right -= sw_w + 10.0;
             } else {
-                let pill_bg = match theme.appearance {
-                    Appearance::Dark => Color::rgba(0xff, 0xff, 0xff, 0x12),
-                    Appearance::Light => Color::rgba(0x00, 0x00, 0x00, 0x0d),
-                };
+                let pill_bg = theme.fg_alpha(match theme.appearance {
+                    Appearance::Dark => 0.09,
+                    Appearance::Light => 0.07,
+                });
                 let pill_fg = if is_selected {
                     theme.text
                 } else {
@@ -351,10 +360,7 @@ impl Renderer {
         let fill = if is_selected {
             theme.selection
         } else {
-            match theme.appearance {
-                Appearance::Dark => Color::rgba(0xff, 0xff, 0xff, 0x08),
-                Appearance::Light => Color::rgba(0x00, 0x00, 0x00, 0x08),
-            }
+            theme.selection.with_alpha(0.03)
         };
         if let Some(bg) = self.brush(fill) {
             unsafe {
@@ -362,57 +368,24 @@ impl Renderer {
             }
         }
 
-        // Full-height subtle 1px vertical divider interrupted cleanly by a centered `→` arrow.
+        // Full-height subtle hairline vertical divider interrupted cleanly by a vector `→` arrow.
+        let hl = self.hairline();
         let mid_x = (left + (right - left) * 0.50).round();
         let mid_y = top + height * 0.50;
         let div_col = if is_selected {
-            theme.border
+            theme.fg_alpha(0.11)
         } else {
-            theme.border.with_alpha(0.5)
+            theme.fg_alpha(0.055)
         };
-        self.fill_rect(mid_x, top + 1.0, mid_x + 1.0, mid_y - 14.0, div_col);
-        self.fill_rect(
-            mid_x,
-            mid_y + 14.0,
-            mid_x + 1.0,
-            top + height - 1.0,
-            div_col,
-        );
-        if let Some(arrow) = self.layout("→", &self.calc_arrow_format, 24.0, 22.0) {
-            let arrow_col = if is_selected {
-                theme.text
-            } else {
-                theme.text_dim
-            };
-            if let Some(brush) = self.brush(arrow_col) {
-                unsafe {
-                    self.target.DrawTextLayout(
-                        Vector2 {
-                            X: mid_x - 11.5,
-                            Y: mid_y - 11.0,
-                        },
-                        &arrow,
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
-                }
-            }
-        }
+        self.fill_rect(mid_x, top + 1.0, mid_x + hl, mid_y - 14.0, div_col);
+        self.fill_rect(mid_x, mid_y + 14.0, mid_x + hl, top + height - 1.0, div_col);
+        self.draw_calc_arrow(mid_x + hl * 0.5, mid_y, theme, is_selected);
 
-        // Neutral borderless Raycast token pills on BOTH left and right halves.
-        let pill_bg = match theme.appearance {
-            Appearance::Dark => Color::rgba(0xff, 0xff, 0xff, 0x1a),
-            Appearance::Light => Color::rgba(0x00, 0x00, 0x00, 0x14),
-        };
+        // Neutral borderless token pills on BOTH left and right halves (`fg @ 10%`).
+        let pill_bg = theme.fg_alpha(0.10);
         let pill_border = Color::rgba(0, 0, 0, 0);
-        let pill_fg = match theme.appearance {
-            Appearance::Dark => Color::rgba(0xff, 0xff, 0xff, 0xd9),
-            Appearance::Light => Color::rgba(0x00, 0x00, 0x00, 0xd9),
-        };
-        let dim_token_col = match theme.appearance {
-            Appearance::Dark => Color::rgba(0xff, 0xff, 0xff, 0x66),
-            Appearance::Light => Color::rgba(0x00, 0x00, 0x00, 0x66),
-        };
+        let pill_fg = theme.fg_alpha(0.82);
+        let dim_token_col = theme.text_tertiary();
 
         // Left half: optional Color Swatch + syntax-dimmed centered expression + bottom pill.
         let mut lhs_left = left + 16.0;
@@ -462,10 +435,11 @@ impl Renderer {
                     self.target.FillRoundedRectangle(&swatch_rect, &fill);
                 }
             }
-            if let Some(ring) = self.brush(Color::rgba(0xff, 0xff, 0xff, 0x30)) {
+            let swatch_border = super::detail::color_ramp_border([r, g, b, a], theme.appearance);
+            if let Some(ring) = self.brush(swatch_border) {
                 unsafe {
                     self.target
-                        .DrawRoundedRectangle(&swatch_rect, &ring, 1.0, None);
+                        .DrawRoundedRectangle(&swatch_rect, &ring, self.hairline(), None);
                 }
             }
             lhs_left += sw + 12.0;
@@ -475,12 +449,12 @@ impl Renderer {
         let lhs_center = lhs_left + expr_w / 2.0;
         let (formatted_expr, dim_ranges) = format_calc_expression_spans(&row.detail);
         let (expr_fmt, expr_y_off) = {
-            let probe = self.layout(&formatted_expr, &self.calc_expr_format, 2000.0, 38.0);
+            let probe = self.layout_tabular(&formatted_expr, &self.calc_expr_format, 2000.0, 38.0);
             if probe.as_ref().is_some_and(|l| measure_width(l) <= expr_w) {
                 (&self.calc_expr_format, 32.0_f32)
             } else {
                 let probe_med =
-                    self.layout(&formatted_expr, &self.calc_expr_med_format, 2000.0, 34.0);
+                    self.layout_tabular(&formatted_expr, &self.calc_expr_med_format, 2000.0, 34.0);
                 if probe_med
                     .as_ref()
                     .is_some_and(|l| measure_width(l) <= expr_w)
@@ -491,7 +465,7 @@ impl Renderer {
                 }
             }
         };
-        if let Some(layout) = self.layout(&formatted_expr, expr_fmt, expr_w, 38.0) {
+        if let Some(layout) = self.layout_tabular(&formatted_expr, expr_fmt, expr_w, 38.0) {
             if !dim_ranges.is_empty() {
                 if let Some(dim_brush) = self.effect_brush(dim_token_col) {
                     if let Ok(effect) = dim_brush.cast::<IUnknown>() {
@@ -535,17 +509,18 @@ impl Renderer {
             pill_fg,
         );
 
-        // Right half: symmetric 24px SemiBold answer + neutral bottom pill.
+        // Right half: symmetric 24px SemiBold answer with tabular figures + neutral bottom pill.
         let ans_left = mid_x + 16.0;
         let ans_right = right - 16.0;
         let ans_w = (ans_right - ans_left).max(0.0);
         let rhs_center = ans_left + ans_w / 2.0;
         let (ans_format, ans_y_offset) = {
-            let probe = self.layout(&row.name, &self.calc_answer_format, 2000.0, 38.0);
+            let probe = self.layout_tabular(&row.name, &self.calc_answer_format, 2000.0, 38.0);
             if probe.as_ref().is_some_and(|l| measure_width(l) <= ans_w) {
                 (&self.calc_answer_format, 32.0_f32)
             } else {
-                let probe_med = self.layout(&row.name, &self.calc_answer_med_format, 2000.0, 34.0);
+                let probe_med =
+                    self.layout_tabular(&row.name, &self.calc_answer_med_format, 2000.0, 34.0);
                 if probe_med
                     .as_ref()
                     .is_some_and(|l| measure_width(l) <= ans_w)
@@ -556,7 +531,7 @@ impl Renderer {
                 }
             }
         };
-        if let Some(layout) = self.layout(&row.name, ans_format, ans_w, 38.0) {
+        if let Some(layout) = self.layout_tabular(&row.name, ans_format, ans_w, 38.0) {
             if let Some(brush) = self.brush(theme.text) {
                 unsafe {
                     self.target.DrawTextLayout(
@@ -584,6 +559,132 @@ impl Renderer {
             pill_border,
             pill_fg,
         );
+    }
+
+    /// Precision Direct2D vector `→` arrow centered in the split hero card divider.
+    fn draw_calc_arrow(&mut self, cx: f32, cy: f32, theme: &Theme, is_selected: bool) {
+        let col = if is_selected {
+            theme.text
+        } else {
+            theme.text_dim
+        };
+        let stroke = self.round_stroke.clone();
+        if let Some(brush) = self.brush(col) {
+            unsafe {
+                self.target.DrawLine(
+                    Vector2 { X: cx - 5.5, Y: cy },
+                    Vector2 { X: cx + 5.0, Y: cy },
+                    &brush,
+                    1.5,
+                    stroke.as_ref(),
+                );
+                self.target.DrawLine(
+                    Vector2 {
+                        X: cx + 1.5,
+                        Y: cy - 3.6,
+                    },
+                    Vector2 { X: cx + 5.2, Y: cy },
+                    &brush,
+                    1.5,
+                    stroke.as_ref(),
+                );
+                self.target.DrawLine(
+                    Vector2 {
+                        X: cx + 1.5,
+                        Y: cy + 3.6,
+                    },
+                    Vector2 { X: cx + 5.2, Y: cy },
+                    &brush,
+                    1.5,
+                    stroke.as_ref(),
+                );
+            }
+        }
+    }
+
+    /// Native Windows `28 × 16` Direct2D toggle switch rendered on boolean Settings rows.
+    fn draw_windows_toggle_switch(
+        &mut self,
+        on: bool,
+        right: f32,
+        center_y: f32,
+        theme: &Theme,
+    ) -> f32 {
+        let w = 28.0_f32;
+        let h = 16.0_f32;
+        let left = right - w;
+        let top = center_y - h * 0.5;
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom: top + h,
+            },
+            radiusX: h * 0.5,
+            radiusY: h * 0.5,
+        };
+        let track_col = if on {
+            theme.accent
+        } else {
+            theme.fg_alpha(0.18)
+        };
+        if let Some(b) = self.brush(track_col) {
+            unsafe {
+                self.target.FillRoundedRectangle(&track, &b);
+            }
+        }
+        if !on {
+            let hl = self.hairline();
+            if let Some(border) = self.brush(theme.fg_alpha(0.24)) {
+                unsafe {
+                    self.target.DrawRoundedRectangle(&track, &border, hl, None);
+                }
+            }
+        }
+        let thumb_r = 5.0_f32;
+        let thumb_cx = if on {
+            right - 3.0 - thumb_r
+        } else {
+            left + 3.0 + thumb_r
+        };
+        let shadow = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+            point: Vector2 {
+                X: thumb_cx,
+                Y: center_y + 0.6,
+            },
+            radiusX: thumb_r + 0.4,
+            radiusY: thumb_r + 0.4,
+        };
+        if let Some(sh) = self.brush(Color::rgba(0x00, 0x00, 0x00, 0x36)) {
+            unsafe {
+                self.target.FillEllipse(&shadow, &sh);
+            }
+        }
+        let thumb = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+            point: Vector2 {
+                X: thumb_cx,
+                Y: center_y,
+            },
+            radiusX: thumb_r,
+            radiusY: thumb_r,
+        };
+        let thumb_col = if on {
+            // Choose crisp dark or white thumb based on active track luminance (>= 4.5:1 even on bright orange accents).
+            if theme.accent.relative_luminance() > 0.36 {
+                Color::rgb(0x16, 0x16, 0x18)
+            } else {
+                Color::rgb(0xff, 0xff, 0xff)
+            }
+        } else {
+            theme.fg_alpha(0.88)
+        };
+        if let Some(tb) = self.brush(thumb_col) {
+            unsafe {
+                self.target.FillEllipse(&thumb, &tb);
+            }
+        }
+        w
     }
 }
 

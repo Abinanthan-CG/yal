@@ -1761,16 +1761,47 @@ fn paint_toolbar(
     };
     let bar_rr = D2D1_ROUNDED_RECT {
         rect: bar_rect.to_d2d(),
-        radiusX: 12.0,
-        radiusY: 12.0,
+        radiusX: 8.0,
+        radiusY: 8.0,
     };
 
     let mut out_buttons = Vec::with_capacity(measured_btns.len());
     unsafe {
-        let bg = gfx.brush(rgba_f(18, 20, 28, 0.93));
+        // Multi-pass soft elevation shadow beneath the floating Lens toolbar.
+        for (spread, dy, alpha) in [(10.0_f32, 8.0_f32, 0.16_f32), (4.0, 3.0, 0.24)] {
+            let sh_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bar_rect.left - spread * 0.4,
+                    top: bar_rect.top + dy - spread * 0.2,
+                    right: bar_rect.right + spread * 0.4,
+                    bottom: bar_rect.bottom + dy + spread * 0.4,
+                },
+                radiusX: 8.0 + spread * 0.3,
+                radiusY: 8.0 + spread * 0.3,
+            };
+            gfx.target
+                .FillRoundedRectangle(&sh_rr, gfx.brush(rgba_f(0, 0, 0, alpha)));
+        }
+
+        let bg = gfx.brush(rgba_f(30, 30, 32, 0.94));
         gfx.target.FillRoundedRectangle(&bar_rr, bg);
-        let border = gfx.brush(rgba_f(255, 255, 255, 0.16));
-        gfx.target.DrawRoundedRectangle(&bar_rr, border, 1.0, None);
+        // Double-bevel popover rim: crisp 1px outer dark keyline + 1px inner specular highlight.
+        let outer_keyline = gfx.brush(rgba_f(0, 0, 0, 0.86));
+        gfx.target
+            .DrawRoundedRectangle(&bar_rr, outer_keyline, 1.0, None);
+        let inner_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: bar_rect.left + 1.0,
+                top: bar_rect.top + 1.0,
+                right: bar_rect.right - 1.0,
+                bottom: bar_rect.bottom - 1.0,
+            },
+            radiusX: 7.0,
+            radiusY: 7.0,
+        };
+        let inner_rim = gfx.brush(rgba_f(255, 255, 255, 0.14));
+        gfx.target
+            .DrawRoundedRectangle(&inner_rr, inner_rim, 1.0, None);
 
         if let Some(ref tl) = title_layout {
             let fg = gfx.brush(rgba_f(242, 244, 248, 0.98));
@@ -2204,9 +2235,12 @@ fn create_text_format(
     align: DWRITE_TEXT_ALIGNMENT,
     wrap: bool,
 ) -> Result<IDWriteTextFormat, String> {
+    let ui_family =
+        crate::paint::resolve_font_family(dwrite, &[crate::paint::FONT_FAMILY, "Segoe UI"]);
+    let ui_family_wide: Vec<u16> = ui_family.encode_utf16().chain(std::iter::once(0)).collect();
     let fmt = unsafe {
         dwrite.CreateTextFormat(
-            w!("Segoe UI"),
+            PCWSTR(ui_family_wide.as_ptr()),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,

@@ -219,11 +219,12 @@ impl Renderer {
                 .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
-        // Reserve bottom space for Raycast-style key-value metadata table.
-        let meta_row_h = 26.0_f32;
+        // Reserve bottom space for `28px`-row key-value metadata data-list.
+        let hl = self.hairline();
+        let meta_row_h = 28.0_f32;
         let meta_count = detail.metadata.len().min(6);
         let meta_total_h = if meta_count > 0 {
-            meta_count as f32 * meta_row_h + 22.0
+            meta_count as f32 * meta_row_h + 24.0
         } else {
             0.0
         };
@@ -234,31 +235,82 @@ impl Renderer {
         // Top preview surface: Color banner > Preview bitmap > Multi-line wrapped text.
         if let Some([r, g, b, a]) = detail.color_swatch {
             let sw_h = if detail.color_ramp.is_empty() {
-                (preview_h * 0.58).clamp(72.0, 140.0)
+                (preview_h * 0.58).clamp(72.0, 132.0)
             } else {
                 let ramp_section_h = 10.0 + COLOR_RAMP_TOTAL_HEIGHT;
                 let body_reserve = if detail.body.is_empty() { 4.0 } else { 28.0 };
                 let max_sw = (preview_h - ramp_section_h - body_reserve).max(48.0);
                 (preview_h * 0.44).clamp(48.0, 108.0).min(max_sw)
             };
-            let card = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: left + pad,
-                    top: preview_top,
-                    right: right - pad,
-                    bottom: preview_top + sw_h,
-                },
-                radiusX: 10.0,
-                radiusY: 10.0,
+            let sw_rect = D2D_RECT_F {
+                left: left + pad,
+                top: preview_top,
+                right: right - pad,
+                bottom: preview_top + sw_h,
             };
+            let card = D2D1_ROUNDED_RECT {
+                rect: sw_rect,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            // Render crisp 8px alpha checkerboard behind semi-transparent swatches.
+            if a < 255 {
+                let (ck_dark, ck_light) = match theme.appearance {
+                    Appearance::Dark => {
+                        (Color::rgb(0x2e, 0x2e, 0x30), Color::rgb(0x46, 0x46, 0x4a))
+                    }
+                    Appearance::Light => {
+                        (Color::rgb(0xd4, 0xd4, 0xd8), Color::rgb(0xee, 0xee, 0xf0))
+                    }
+                };
+                if let Some(base) = self.brush(ck_dark) {
+                    unsafe {
+                        self.target.FillRoundedRectangle(&card, &base);
+                    }
+                }
+                let cell = 8.0_f32;
+                let inset_clip = D2D_RECT_F {
+                    left: sw_rect.left + 2.0,
+                    top: sw_rect.top + 2.0,
+                    right: sw_rect.right - 2.0,
+                    bottom: sw_rect.bottom - 2.0,
+                };
+                unsafe {
+                    self.target
+                        .PushAxisAlignedClip(&inset_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+                if let Some(light) = self.brush(ck_light) {
+                    let cols = ((inset_clip.right - inset_clip.left) / cell).ceil() as i32;
+                    let rows = ((inset_clip.bottom - inset_clip.top) / cell).ceil() as i32;
+                    for gy in 0..rows {
+                        for gx in 0..cols {
+                            if (gx + gy) % 2 == 0 {
+                                let tile = D2D_RECT_F {
+                                    left: inset_clip.left + gx as f32 * cell,
+                                    top: inset_clip.top + gy as f32 * cell,
+                                    right: inset_clip.left + (gx + 1) as f32 * cell,
+                                    bottom: inset_clip.top + (gy + 1) as f32 * cell,
+                                };
+                                unsafe {
+                                    self.target.FillRectangle(&tile, &light);
+                                }
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    self.target.PopAxisAlignedClip();
+                }
+            }
             if let Some(fill) = self.brush(Color::rgba(r, g, b, a)) {
                 unsafe {
                     self.target.FillRoundedRectangle(&card, &fill);
                 }
             }
-            if let Some(ring) = self.brush(theme.border) {
+            let sw_border = color_ramp_border([r, g, b, a], theme.appearance);
+            if let Some(ring) = self.brush(sw_border) {
                 unsafe {
-                    self.target.DrawRoundedRectangle(&card, &ring, 1.0, None);
+                    self.target.DrawRoundedRectangle(&card, &ring, hl, None);
                 }
             }
             let body_top = if detail.color_ramp.is_empty() {
@@ -283,6 +335,7 @@ impl Renderer {
                     (left + pad, body_top, right - pad, preview_bottom),
                     0.0,
                     0.0,
+                    false,
                 );
             } else {
                 detail_state.reset();
@@ -345,14 +398,14 @@ impl Renderer {
                     radiusX: 8.0,
                     radiusY: 8.0,
                 };
-                if let Some(bg) = self.brush(theme.background_secondary) {
+                if let Some(bg) = self.brush(theme.fg_alpha(0.03)) {
                     unsafe {
                         self.target.FillRoundedRectangle(&card, &bg);
                     }
                 }
                 if let Some(border) = self.brush(theme.border) {
                     unsafe {
-                        self.target.DrawRoundedRectangle(&card, &border, 1.0, None);
+                        self.target.DrawRoundedRectangle(&card, &border, hl, None);
                     }
                 }
                 let text_content = detail_preview_text(detail);
@@ -366,21 +419,22 @@ impl Renderer {
                         card_rect.right - 1.0,
                         card_rect.bottom - 1.0,
                     ),
-                    11.0,
-                    9.0,
+                    12.0,
+                    10.0,
+                    true,
                 );
             } else {
                 detail_state.reset();
             }
         }
 
-        // Bottom metadata table (`Information` header + crisp hairline rows).
+        // Bottom metadata data-list (`Information` header + `28px` hairline rows with `tnum` values).
         if meta_count > 0 {
             let mut y = bottom - meta_total_h;
-            self.fill_rect(left + pad, y, right - pad, y + 1.0, theme.border);
-            y += 6.0;
+            self.fill_rect(left + pad, y, right - pad, y + hl, theme.border);
+            y += 7.0;
             if let Some(hdr) = self.layout("Information", &self.section_format, content_w, 16.0) {
-                if let Some(dim) = self.brush(theme.text_dim.with_alpha(0.85)) {
+                if let Some(dim) = self.brush(theme.text_tertiary()) {
                     unsafe {
                         self.target.DrawTextLayout(
                             Vector2 {
@@ -394,27 +448,21 @@ impl Renderer {
                     }
                 }
             }
-            y += 18.0;
+            y += 17.0;
 
             for (i, (label, val)) in detail.metadata.iter().take(6).enumerate() {
                 if i > 0 {
-                    self.fill_rect(
-                        left + pad,
-                        y,
-                        right - pad,
-                        y + 1.0,
-                        theme.border.with_alpha(0.5),
-                    );
+                    self.fill_rect(left + pad, y, right - pad, y + hl, theme.fg_alpha(0.065));
                 }
-                let label_w = (content_w * 0.34).min(110.0);
+                let label_w = (content_w * 0.34).min(115.0);
                 let val_w = (content_w - label_w - 8.0).max(40.0);
                 if let Some(l_layout) = self.layout(label, &self.meta_label_format, label_w, 18.0) {
-                    if let Some(dim) = self.brush(theme.text_dim) {
+                    if let Some(dim) = self.brush(theme.fg_alpha(0.48)) {
                         unsafe {
                             self.target.DrawTextLayout(
                                 Vector2 {
                                     X: left + pad,
-                                    Y: y + 5.0,
+                                    Y: y + 6.0,
                                 },
                                 &l_layout,
                                 &dim,
@@ -423,13 +471,15 @@ impl Renderer {
                         }
                     }
                 }
-                if let Some(v_layout) = self.layout(val, &self.meta_value_format, val_w, 18.0) {
+                if let Some(v_layout) =
+                    self.layout_tabular(val, &self.meta_value_format, val_w, 18.0)
+                {
                     if let Some(fg) = self.brush(theme.text) {
                         unsafe {
                             self.target.DrawTextLayout(
                                 Vector2 {
                                     X: right - pad - val_w,
-                                    Y: y + 5.0,
+                                    Y: y + 6.0,
                                 },
                                 &v_layout,
                                 &fg,
@@ -458,6 +508,7 @@ impl Renderer {
         clip_rect: (f32, f32, f32, f32),
         pad_x: f32,
         pad_y: f32,
+        on_card: bool,
     ) {
         detail_state.sync_body(text);
         let (clip_l, clip_t, clip_r, clip_b) = clip_rect;
@@ -473,8 +524,12 @@ impl Renderer {
         }
 
         let mut text_w = base_text_w.max(20.0);
-        let Some(mut layout) = self.layout(text, &self.detail_body_format, text_w, 100_000.0)
-        else {
+        let body_fmt = if looks_like_code_or_mono(text) {
+            &self.detail_mono_format
+        } else {
+            &self.detail_body_format
+        };
+        let Some(mut layout) = self.layout(text, body_fmt, text_w, 100_000.0) else {
             detail_state.viewport_rect = None;
             detail_state.content_height = 0.0;
             detail_state.scroll_offset = 0.0;
@@ -483,9 +538,7 @@ impl Renderer {
         let mut content_h = measure_height(&layout);
         if content_h > inner_h + 1.0 {
             let narrower_w = (base_text_w - 10.0).max(20.0);
-            if let Some(narrower) =
-                self.layout(text, &self.detail_body_format, narrower_w, 100_000.0)
-            {
+            if let Some(narrower) = self.layout(text, body_fmt, narrower_w, 100_000.0) {
                 text_w = narrower_w;
                 content_h = measure_height(&narrower);
                 layout = narrower;
@@ -580,6 +633,53 @@ impl Renderer {
             }
         }
 
+        // Subtle top/bottom scroll-edge fade matching the local vertical surface gradient.
+        if detail_state.max_scroll() > 1.0 {
+            let win_h = unsafe { self.target.GetSize().height }.max(1.0);
+            let hdr_h = theme.metrics.field_height;
+            let surface_at = |y: f32| -> Color {
+                let denom = (win_h - hdr_h).max(1.0);
+                let t = ((y - hdr_h) / denom).clamp(0.0, 1.0);
+                let base = Color {
+                    red: theme.background.red
+                        + (theme.background_secondary.red - theme.background.red) * t,
+                    green: theme.background.green
+                        + (theme.background_secondary.green - theme.background.green) * t,
+                    blue: theme.background.blue
+                        + (theme.background_secondary.blue - theme.background.blue) * t,
+                    alpha: 1.0,
+                };
+                if on_card {
+                    theme.fg_alpha(0.03).blend_over(base)
+                } else {
+                    base
+                }
+            };
+            let fade_r = (clip_r - 10.0).max(clip_l);
+            if detail_state.scroll_offset > 1.0 {
+                let top_bg = surface_at(clip_t);
+                self.draw_vertical_fade(
+                    clip_l,
+                    clip_t,
+                    fade_r,
+                    (clip_t + 14.0).min(clip_b),
+                    top_bg.with_alpha(0.86),
+                    top_bg.with_alpha(0.0),
+                );
+            }
+            if detail_state.scroll_offset < detail_state.max_scroll() - 1.0 {
+                let bot_bg = surface_at(clip_b);
+                self.draw_vertical_fade(
+                    clip_l,
+                    (clip_b - 14.0).max(clip_t),
+                    fade_r,
+                    clip_b,
+                    bot_bg.with_alpha(0.0),
+                    bot_bg.with_alpha(0.86),
+                );
+            }
+        }
+
         unsafe {
             self.target.PopAxisAlignedClip();
         }
@@ -643,7 +743,12 @@ impl Renderer {
         if text.is_empty() || text_width <= 0.0 {
             return None;
         }
-        let layout = self.layout(text, &self.detail_body_format, text_width, 100_000.0)?;
+        let body_fmt = if looks_like_code_or_mono(text) {
+            &self.detail_mono_format
+        } else {
+            &self.detail_body_format
+        };
+        let layout = self.layout(text, body_fmt, text_width, 100_000.0)?;
         let mut is_trailing = BOOL(0);
         let mut is_inside = BOOL(0);
         let mut metrics = DWRITE_HIT_TEST_METRICS::default();
@@ -794,4 +899,84 @@ pub(super) fn color_ramp_border(rgba: [u8; 4], appearance: Appearance) -> Color 
             Appearance::Light => Color::rgba(0x0f, 0x17, 0x2a, 0x1f),
         }
     }
+}
+
+/// Heuristic to pick `Cascadia Mono` / `Consolas` for code, JSON, CLI commands,
+/// hex color literals, or structured syntax while keeping prose & notes proportional.
+pub(super) fn looks_like_code_or_mono(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('#')
+            && matches!(trimmed.len(), 4 | 5 | 7 | 9)
+            && trimmed[1..].chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    // Single-line CLI invocations (`cargo ...`, `git ...`, `curl ...`, `npm ...`, `docker ...`).
+    if !trimmed.contains('\n') {
+        for cli in [
+            "cargo ",
+            "git ",
+            "curl ",
+            "npm ",
+            "npx ",
+            "pnpm ",
+            "docker ",
+            "kubectl ",
+            "python ",
+            "uv ",
+            "powershell ",
+            "winget ",
+        ] {
+            if trimmed.starts_with(cli) {
+                return true;
+            }
+        }
+    }
+    // High-signal programming syntax markers (avoid common English words like "let "/"class ").
+    let code_markers = [
+        "fn ",
+        "pub fn ",
+        "const ",
+        "impl ",
+        "struct ",
+        "enum ",
+        "async fn ",
+        "function ",
+        "SELECT ",
+        "CREATE TABLE",
+        "=>",
+        "->",
+        "::",
+        "===",
+        "!==",
+        "&&",
+        "||",
+        "#!/",
+    ];
+    let mut hits = 0usize;
+    for marker in code_markers {
+        if trimmed.contains(marker) {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
+    }
+    let mut punct = 0usize;
+    let mut total = 0usize;
+    for ch in trimmed.chars().take(240) {
+        total += 1;
+        if matches!(
+            ch,
+            '{' | '}' | '[' | ']' | ';' | '<' | '>' | '=' | '_' | '\\' | '|' | '`'
+        ) {
+            punct += 1;
+        }
+    }
+    total >= 12 && (punct as f32 / total as f32) >= 0.14
 }

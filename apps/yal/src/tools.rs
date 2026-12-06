@@ -272,8 +272,15 @@ pub fn configured_color_format(settings: &impl Settings) -> PickerColorFormat {
         .unwrap_or(PickerColorFormat::Hex)
 }
 
-/// Resolve whether HUD toasts should render in dark mode based on YAL's appearance setting.
+/// Resolve whether HUD toasts should render in dark mode based on YAL's theme preset & appearance.
 pub fn settings_prefers_dark(settings: &impl Settings) -> bool {
+    let sys_dark = tc_platform_win::apps_use_dark_theme();
+    if let Some(raw_preset) = settings.get(tc_ui::ThemePreset::SETTING_KEY) {
+        let preset = tc_ui::ThemePreset::parse(&raw_preset);
+        if preset != tc_ui::ThemePreset::Auto {
+            return preset.is_dark(sys_dark);
+        }
+    }
     match settings
         .get(tc_palette::KEY_APPEARANCE)
         .as_deref()
@@ -281,7 +288,7 @@ pub fn settings_prefers_dark(settings: &impl Settings) -> bool {
     {
         Some(v) if v.eq_ignore_ascii_case("light") => false,
         Some(v) if v.eq_ignore_ascii_case("dark") => true,
-        _ => tc_platform_win::apps_use_dark_theme(),
+        _ => sys_dark,
     }
 }
 

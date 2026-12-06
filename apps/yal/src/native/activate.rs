@@ -1260,7 +1260,7 @@ pub(super) fn handle_activate(
             shown.selected = clamped;
             let mut model = settings_model_for(&query, &updated, clamped);
             model.toast = toast;
-            if key == tc_palette::KEY_APPEARANCE {
+            if key == tc_palette::KEY_APPEARANCE || key == super::settings::KEY_THEME_PRESET {
                 PaletteReply::UpdateTheme(Box::new(theme_from_settings(&ctx.settings)), model)
             } else {
                 PaletteReply::Update(model)

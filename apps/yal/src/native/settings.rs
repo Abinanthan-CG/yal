@@ -6,7 +6,11 @@ use std::sync::{Arc, Mutex};
 use tc_clipboard::OcrFormatMode;
 use tc_platform::Settings;
 use tc_platform_win::{HotkeyTrigger, WindowsSettings};
-use tc_ui::{Color, Icon, Model, PaletteHandle, Row, Theme, ToastKind, ToastModel};
+use tc_ui::{Color, Icon, Model, PaletteHandle, Row, Theme, ThemePreset, ToastKind, ToastModel};
+
+/// Persisted curated mood theme preset (`auto`, `obsidian`, `porcelain`, `nordic`, `ember`,
+/// `midnight`, `rose-mist`, `glacier`, `amber-dusk`).
+pub(super) const KEY_THEME_PRESET: &str = ThemePreset::SETTING_KEY;
 
 use crate::hotkeys::{self, KEY_HOTKEY_HYPERKEY, KEY_HOTKEY_LAUNCHER, KEY_SNIPPETS_AUTO_EXPAND};
 use crate::launcher::LauncherState;
@@ -25,19 +29,21 @@ use super::state::{
 };
 
 pub(super) fn theme_from_settings(settings: &WindowsSettings) -> Theme {
+    let sys_dark = tc_platform_win::apps_use_dark_theme();
+    let preset = settings
+        .get(KEY_THEME_PRESET)
+        .map(|s| ThemePreset::parse(&s))
+        .unwrap_or(ThemePreset::Auto);
+    if preset != ThemePreset::Auto {
+        return Theme::from_preset(preset, sys_dark);
+    }
     let appearance = settings
         .get(tc_palette::KEY_APPEARANCE)
         .unwrap_or_else(|| "System".to_string());
     match appearance.trim().to_ascii_lowercase().as_str() {
         "light" => Theme::light(),
         "dark" => Theme::dark(),
-        _ => {
-            if tc_platform_win::apps_use_dark_theme() {
-                Theme::dark()
-            } else {
-                Theme::light()
-            }
-        }
+        _ => Theme::from_preset(ThemePreset::Auto, sys_dark),
     }
 }
 
@@ -227,6 +233,25 @@ pub(super) fn collect_settings_rows(ctx: &NativeContext, query: &str) -> Vec<Set
         rows.insert(idx, item);
     }
 
+    let theme_preset = ctx
+        .settings
+        .get(KEY_THEME_PRESET)
+        .map(|s| ThemePreset::parse(&s))
+        .unwrap_or(ThemePreset::Auto);
+
+    rows.insert(
+        0,
+        SettingRow {
+            key: KEY_THEME_PRESET.to_string(),
+            label: "Theme Preset".to_string(),
+            value: theme_preset.label().to_string(),
+            options: ThemePreset::ALL
+                .iter()
+                .map(|p| p.label().to_string())
+                .collect(),
+        },
+    );
+
     rows.push(SettingRow {
         key: KEY_RESET_WINDOW_POSITION.to_string(),
         label: "Reset Window Position".to_string(),
@@ -266,6 +291,20 @@ pub(super) fn advance_native_setting(
     handle_slot: &Arc<Mutex<Option<PaletteHandle>>>,
     key: &str,
 ) -> Option<ToastModel> {
+    if key == KEY_THEME_PRESET {
+        let current = ctx
+            .settings
+            .get(KEY_THEME_PRESET)
+            .map(|s| ThemePreset::parse(&s))
+            .unwrap_or(ThemePreset::Auto);
+        let next = current.next();
+        let _ = ctx.settings.set(KEY_THEME_PRESET, next.id());
+        return Some(ToastModel {
+            kind: ToastKind::Success,
+            message: format!("Theme: {}", next.label()),
+        });
+    }
+
     if key == KEY_HOTKEY_LAUNCHER || key == KEY_LAUNCHER_HOTKEY {
         let current = hotkeys::configured_launcher_hotkey(&*ctx.settings).format();
         let pos = HOTKEY_PRESETS
@@ -400,6 +439,11 @@ pub(super) fn advance_native_setting(
 
     if let Some(next) = ctx.palette.advance_setting(key) {
         let _ = ctx.settings.set(key, &next);
+        // Switching Appearance (System / Dark / Light) resets any fixed mood preset
+        // back to Auto so the Appearance choice always takes visible effect immediately.
+        if key == tc_palette::KEY_APPEARANCE {
+            let _ = ctx.settings.set(KEY_THEME_PRESET, ThemePreset::Auto.id());
+        }
     }
     None
 }
@@ -453,6 +497,7 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
                     FILE_SEARCH_ENABLED | FILE_SEARCH_SHOW => "F",
                     KEY_RESET_WINDOW_POSITION => "⌖",
                     KEY_POP_TO_ROOT_SECS => "◷",
+                    KEY_THEME_PRESET => "◐",
                     _ => "⚙",
                 }
             };
@@ -466,6 +511,9 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
             } else {
                 match row.key.as_str() {
                     KEY_RECORD_LAUNCHER_HOTKEY => "Press Enter, then press any chord or double-tap",
+                    KEY_THEME_PRESET => {
+                        "Cycle 9 curated dark & light mood palettes (contrast-calibrated live)"
+                    }
                     KEY_HOTKEY_LAUNCHER | KEY_LAUNCHER_HOTKEY => {
                         "Cycle built-in global shortcut presets"
                     }
@@ -522,7 +570,7 @@ pub(super) fn settings_model_for(query: &str, rows: &[SettingRow], selected: usi
                 name: row.label.clone(),
                 detail: description.to_string(),
                 shortcut: display_value,
-                icon: Some(Icon::new(glyph, Color::rgb(0x5e, 0x8b, 0xff))),
+                icon: Some(Icon::new(glyph, Color::rgb(0x3b, 0x82, 0xf6))),
                 section: section.to_string(),
                 ..Row::default()
             }

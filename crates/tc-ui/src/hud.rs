@@ -13,13 +13,18 @@ use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::{
-    Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F},
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    Common::{
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+        D2D_RECT_F,
+    },
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RadialGradientBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -38,13 +43,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, IsWindow, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW,
-    GWLP_USERDATA, MSG, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_NCCREATE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    RemovePropW, SetPropW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, MSG, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -154,10 +162,10 @@ pub(crate) fn hud_alpha_for_elapsed(elapsed_ms: u64) -> Option<u8> {
 
 /// Show a brief floating HUD pill near the lower center of the active monitor.
 ///
-/// Non-blocking, focus-safe, click-through, and zero-flicker.
+/// Non-blocking, focus-safe, click-through, fullscreen-game-aware, and zero-flicker.
 pub fn show_hud(message: impl Into<String>, dark: bool) {
     let text = message.into();
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || is_fullscreen_busy() {
         return;
     }
     let _ = std::thread::Builder::new()
@@ -165,6 +173,18 @@ pub fn show_hud(message: impl Into<String>, dark: bool) {
         .spawn(move || {
             let _ = run_hud_window(&text, dark);
         });
+}
+
+/// Suppress floating HUD notifications while the user is in a D3D fullscreen game
+/// or presentation mode (`SHQueryUserNotificationState`).
+fn is_fullscreen_busy() -> bool {
+    unsafe {
+        SHQueryUserNotificationState().is_ok_and(|state| {
+            state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_BUSY
+                || state == QUNS_PRESENTATION_MODE
+        })
+    }
 }
 
 fn dismiss_previous_hud(except_raw: isize) {
@@ -218,10 +238,13 @@ fn run_hud_window(text: &str, dark: bool) -> Result<(), String> {
             .map_err(|e| format!("DWrite factory failed: {e}"))?
     };
 
+    let ui_family =
+        crate::paint::resolve_font_family(&dwrite, &[crate::paint::FONT_FAMILY, "Segoe UI"]);
+    let ui_family_wide: Vec<u16> = ui_family.encode_utf16().chain(std::iter::once(0)).collect();
     let fmt = unsafe {
         dwrite
             .CreateTextFormat(
-                w!("Segoe UI"),
+                PCWSTR(ui_family_wide.as_ptr()),
                 None,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -357,6 +380,13 @@ fn run_hud_window(text: &str, dark: bool) -> Result<(), String> {
     };
 
     let prev = ACTIVE_HUD_HWND.swap(hwnd.0 as isize, Ordering::SeqCst);
+    unsafe {
+        let _ = SetPropW(
+            hwnd,
+            w!("YalExcludeFg"),
+            Some(HANDLE(std::ptr::dangling_mut::<c_void>())),
+        );
+    }
     if prev != 0 && prev != hwnd.0 as isize {
         let prev_hwnd = HWND(prev as *mut c_void);
         unsafe {
@@ -540,32 +570,87 @@ unsafe fn render_hud_to_dc(
         }
     }
 
-    // Crisp translucent capsule fill + hairline rim.
+    // Crisp translucent capsule fill + subtle top-center ambient glow + double-bevel rim.
+    let pill_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        radiusX: radius,
+        radiusY: radius,
+    };
     if let Ok(bg_brush) = target.CreateSolidColorBrush(&bg, None) {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left,
-                top,
-                right,
-                bottom,
+        target.FillRoundedRectangle(&pill_rr, &bg_brush);
+    }
+    // Soft top-center ambient specular sheen (`opacity: 0.14` dark / `0.24` light).
+    let glow_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: if dark { 0.10 } else { 0.35 },
             },
-            radiusX: radius,
-            radiusY: radius,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.0,
+            },
+        },
+    ];
+    let glow_props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+        center: Vector2 {
+            X: left + pill_w_dip * 0.5,
+            Y: top,
+        },
+        gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+        radiusX: pill_w_dip * 0.55,
+        radiusY: pill_h_dip * 0.85,
+    };
+    if let Ok(collection) =
+        target.CreateGradientStopCollection(&glow_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+    {
+        if let Ok(glow_brush) = target.CreateRadialGradientBrush(&glow_props, None, &collection) {
+            let _: &ID2D1RadialGradientBrush = &glow_brush;
+            target.FillRoundedRectangle(&pill_rr, &glow_brush);
+        }
+    }
+    // Outer subtle dark keyline on Dark mode + crisp inner hairline rim.
+    if dark {
+        let outer_dark = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.65,
         };
-        target.FillRoundedRectangle(&rr, &bg_brush);
+        if let Ok(ob) = target.CreateSolidColorBrush(&outer_dark, None) {
+            target.DrawRoundedRectangle(&pill_rr, &ob, 1.0, None);
+        }
     }
     if let Ok(border_brush) = target.CreateSolidColorBrush(&border_col, None) {
         let rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: left + 0.5,
-                top: top + 0.5,
-                right: right - 0.5,
-                bottom: bottom - 0.5,
+                left: left + 0.75,
+                top: top + 0.75,
+                right: right - 0.75,
+                bottom: bottom - 0.75,
             },
-            radiusX: (radius - 0.5).max(1.0),
-            radiusY: (radius - 0.5).max(1.0),
+            radiusX: (radius - 0.75).max(1.0),
+            radiusY: (radius - 0.75).max(1.0),
         };
-        target.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+        target.DrawRoundedRectangle(
+            &rr,
+            &border_brush,
+            if dpi >= 192.0 { 0.5 } else { 1.0 },
+            None,
+        );
     }
 
     // Centered crisp text.
@@ -658,6 +743,7 @@ unsafe extern "system" fn hud_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), HUD_TIMER_ANIM);
+            let _ = RemovePropW(hwnd, w!("YalExcludeFg"));
             let _ = ACTIVE_HUD_HWND.compare_exchange(
                 hwnd.0 as isize,
                 0,

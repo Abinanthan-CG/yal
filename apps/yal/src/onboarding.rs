@@ -399,6 +399,10 @@ pub fn commit_onboarding_outcome(
             if *appearance_changed {
                 let label = appearance_setting_label(*appearance);
                 batch.push((tc_palette::KEY_APPEARANCE, label));
+                batch.push((
+                    tc_ui::ThemePreset::SETTING_KEY,
+                    tc_ui::ThemePreset::Auto.id(),
+                ));
                 palette_state.set_setting(tc_palette::KEY_APPEARANCE, label);
             }
 
