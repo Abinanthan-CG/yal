@@ -227,7 +227,7 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(name)) => {
                 // A currency followed by an amount starts a quantity; a unit does not,
                 // so `1hr 30` waits for the unit that is still being typed.
-                catalog.currency(name).is_some() && self.number_at(self.position + 1).is_some()
+                catalog.has_currency(name) && self.number_at(self.position + 1).is_some()
             }
             _ => false,
         }
@@ -941,7 +941,7 @@ impl<'a> Parser<'a> {
 /// unsupported too.
 fn check_dimension(name: &str, catalog: &dyn Catalog) -> Result<(), ParseError> {
     let lowered = name.to_lowercase();
-    if catalog.unit(name).is_some() || catalog.unit(&lowered).is_some() {
+    if catalog.has_unit(name) || catalog.has_unit(&lowered) {
         return Err(ParseError::Unsupported(UnsupportedArea::units(
             name.to_string(),
         )));
@@ -951,7 +951,7 @@ fn check_dimension(name: &str, catalog: &dyn Catalog) -> Result<(), ParseError> 
     {
         return Ok(());
     }
-    if catalog.currency(name).is_some() || catalog.currency(&lowered).is_some() {
+    if catalog.has_currency(name) || catalog.has_currency(&lowered) {
         return Err(ParseError::Unsupported(UnsupportedArea::currency(
             name.to_string(),
         )));

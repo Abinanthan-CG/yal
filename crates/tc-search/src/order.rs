@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 use crate::entry_naming::SearchProfile;
 use crate::fuzzy::{self, Tier};
-use crate::matcher::{Outcome, SearchSensitivity, SearchText};
+use crate::matcher::{MatchScratch, Outcome, SearchSensitivity, SearchText};
 use crate::ranking::LauncherUsage;
 
 /// A query, folded once, in both the forms the fields compare against.
@@ -31,6 +31,19 @@ pub struct Query {
 impl Query {
     pub fn new(raw: &str) -> Query {
         let trimmed = raw.trim();
+        if trimmed.is_ascii() {
+            let mut units = Vec::with_capacity(trimmed.len());
+            let mut term = String::with_capacity(trimmed.len());
+            for &b in trimmed.as_bytes() {
+                let low = b.to_ascii_lowercase();
+                term.push(low as char);
+                units.push(u16::from(low));
+            }
+            let humps = crate::matcher::humps_in(trimmed);
+            let typed = SearchText::from_parts(units.clone(), humps.clone());
+            let latin = SearchText::from_parts(units, humps);
+            return Query { latin, term, typed };
+        }
         let typed = SearchText::new(trimmed, false);
         Query {
             latin: SearchText::new(trimmed, true),
@@ -167,72 +180,83 @@ impl LauncherOrder {
         if query.is_empty() {
             return Vec::new();
         }
-        let mut scored: Vec<(usize, &'a T, Scored)> = items
-            .iter()
-            .enumerate()
-            .filter_map(|(position, item)| {
-                let mut signals = item.signals().clone();
-                signals.usage.frecency = sanitize_frecency(signals.usage.frecency);
-                let facts = Facts::new(item.profile(), &signals, query, sensitivity)?;
-                Some((
-                    position,
-                    item,
-                    Scored {
-                        facts: Some(facts),
-                        signals,
-                    },
-                ))
-            })
-            .collect();
+        let mut scratch = MatchScratch::new();
+        let mut scored: Vec<(usize, &'a T, Scored<'a>)> = Vec::with_capacity(limit.max(64));
+        for (position, item) in items.iter().enumerate() {
+            let signals = item.signals();
+            let Some(facts) = Facts::new(item.profile(), signals, query, sensitivity, &mut scratch)
+            else {
+                continue;
+            };
+            let frecency = sanitize_frecency(signals.usage.frecency);
+            scored.push((
+                position,
+                item,
+                Scored {
+                    facts: Some(facts),
+                    frecency,
+                    has_alias: signals.alias.is_some(),
+                    priority: signals.priority,
+                    title: &signals.title,
+                },
+            ));
+        }
 
         let max_unboosted_frecency = scored
             .iter()
             .filter(|(_, _, s)| !s.facts.as_ref().is_some_and(|f| f.is_boosted))
-            .map(|(_, _, s)| s.signals.usage.frecency)
+            .map(|(_, _, s)| s.frecency)
             .fold(1.0_f64, f64::max);
 
         for (_, _, s) in &mut scored {
             if let Some(facts) = &mut s.facts {
                 if facts.is_boosted
                     && max_unboosted_frecency > 1.0
-                    && max_unboosted_frecency > s.signals.usage.frecency
+                    && max_unboosted_frecency > s.frecency
                 {
                     facts.is_boosted = false;
                 }
             }
         }
 
+        if limit == 0 {
+            return Vec::new();
+        }
         let length = query.latin.units().len();
-        scored.sort_by(|a, b| {
+        let cmp = |a: &(usize, &'a T, Scored<'a>), b: &(usize, &'a T, Scored<'a>)| {
             let order = compare(&a.2, &b.2, length);
             if order != 0 {
                 return order.cmp(&0);
             }
             a.0.cmp(&b.0)
-        });
+        };
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit - 1, cmp);
+            scored.truncate(limit);
+        }
+        scored.sort_unstable_by(cmp);
 
-        scored
-            .into_iter()
-            .take(limit)
-            .map(|(_, item, _)| item)
-            .collect()
+        scored.into_iter().map(|(_, item, _)| item).collect()
     }
 
     /// The empty list: most frecent first, then aliased entries, then by kind
     /// and name.
     pub fn by_usage<'a, T: Rankable>(items: &'a [T]) -> Vec<&'a T> {
-        let mut scored: Vec<(usize, &'a T, Scored)> = items
+        let mut scored: Vec<(usize, &'a T, Scored<'a>)> = items
             .iter()
             .enumerate()
             .map(|(position, item)| {
-                let mut signals = item.signals().clone();
-                signals.usage.frecency = sanitize_frecency(signals.usage.frecency);
+                let signals = item.signals();
+                let frecency = sanitize_frecency(signals.usage.frecency);
                 (
                     position,
                     item,
                     Scored {
                         facts: None,
-                        signals,
+                        frecency,
+                        has_alias: signals.alias.is_some(),
+                        priority: signals.priority,
+                        title: &signals.title,
                     },
                 )
             })
@@ -251,9 +275,13 @@ impl LauncherOrder {
 }
 
 /// One entry's match.
-struct Scored {
+#[derive(Clone, Copy)]
+struct Scored<'a> {
     facts: Option<Facts>,
-    signals: Signals,
+    frecency: f64,
+    has_alias: bool,
+    priority: i32,
+    title: &'a str,
 }
 
 /// How the alias matched.
@@ -299,6 +327,7 @@ impl TermHit {
 }
 
 /// Everything the ordering knows about one entry's match.
+#[derive(Clone, Copy)]
 struct Facts {
     alias: AliasHit,
     is_boosted: bool,
@@ -318,7 +347,18 @@ impl Facts {
         signals: &Signals,
         query: &Query,
         sensitivity: SearchSensitivity,
+        scratch: &mut MatchScratch,
     ) -> Option<Facts> {
+        let alias_mask = signals.alias.as_ref().map_or(0, SearchText::mask);
+        let entry_mask = profile.combined_mask() | alias_mask;
+        let q_latin_mask = query.latin.mask();
+        let q_typed_mask = query.typed.mask();
+        if (entry_mask & q_latin_mask) != q_latin_mask
+            && (entry_mask & q_typed_mask) != q_typed_mask
+        {
+            return None;
+        }
+
         let latin_length = query.latin.units().len();
         let typed_length = query.typed.units().len();
 
@@ -327,23 +367,6 @@ impl Facts {
             .as_ref()
             .map(|text| alias_hit(text, &query.typed))
             .unwrap_or(AliasHit::None);
-        let is_boosted = signals.boosted_terms.contains(&query.term);
-
-        let title_match = crate::matcher::match_text(&query.latin, &profile.title);
-        let mut alternate_titles = profile.alternate_titles.clone();
-        if alias == AliasHit::None {
-            if let Some(text) = &signals.alias {
-                alternate_titles.push(text.clone());
-            }
-        }
-        let alternates: Vec<Option<Outcome>> = alternate_titles
-            .iter()
-            .map(|title| crate::matcher::match_text(&query.typed, title))
-            .collect();
-        let subtitle_match = profile
-            .subtitle
-            .as_ref()
-            .and_then(|subtitle| crate::matcher::match_text(&query.latin, subtitle));
 
         let passes = |outcome: Option<Outcome>, length: usize| {
             outcome
@@ -351,42 +374,153 @@ impl Facts {
                 .unwrap_or(false)
         };
 
+        let title_match =
+            crate::matcher::match_text_with_scratch(&query.latin, &profile.title, scratch);
+
+        let extra_alias = if alias == AliasHit::None {
+            signals.alias.as_ref()
+        } else {
+            None
+        };
+
+        let mut any_alternate_passes = false;
+        let mut any_alternate_exact = false;
+        let mut any_alternate_prefix = false;
+        let mut best_title = value(title_match);
+        let typed_units = query.typed.units();
+
+        for alt in profile.alternate_titles.iter().chain(extra_alias) {
+            let Some(outcome) = crate::matcher::match_text_with_scratch(&query.typed, alt, scratch)
+            else {
+                continue;
+            };
+            if sensitivity.accepts(&outcome, typed_length) {
+                any_alternate_passes = true;
+            }
+            if outcome == Outcome::Exact {
+                any_alternate_exact = true;
+            }
+            best_title = best_title.max(outcome.value());
+            if !any_alternate_prefix && alt.units().starts_with(typed_units) {
+                any_alternate_prefix = true;
+            }
+        }
+
+        let subtitle_match = profile.subtitle.as_ref().and_then(|subtitle| {
+            crate::matcher::match_text_with_scratch(&query.latin, subtitle, scratch)
+        });
+
         let is_matching = alias != AliasHit::None
             || passes(title_match, latin_length)
-            || alternates
-                .iter()
-                .any(|outcome| passes(*outcome, typed_length))
+            || any_alternate_passes
             || passes(subtitle_match, latin_length)
-            || profile.keywords.iter().any(|keyword| {
-                passes(
-                    crate::matcher::match_text(&query.latin, keyword),
-                    latin_length,
-                )
-            });
+            || Self::keywords_match(profile, query, latin_length, sensitivity, scratch);
         if !is_matching {
             return None;
         }
 
-        let title_exact =
-            title_match == Some(Outcome::Exact) || alternates.contains(&Some(Outcome::Exact));
-        let title = alternates.iter().fold(value(title_match), |best, outcome| {
-            best.max(value(*outcome))
-        });
-        let title_prefix = profile.title.units().starts_with(query.latin.units())
-            || alternate_titles
-                .iter()
-                .any(|title| title.units().starts_with(query.typed.units()));
+        let is_boosted =
+            !signals.boosted_terms.is_empty() && signals.boosted_terms.contains(&query.term);
+        let title_exact = title_match == Some(Outcome::Exact) || any_alternate_exact;
+        let title_prefix =
+            profile.title.units().starts_with(query.latin.units()) || any_alternate_prefix;
 
         Some(Facts {
             alias,
             is_boosted,
             title_exact,
-            title,
+            title: best_title,
             title_prefix,
             subtitle_exact: subtitle_match == Some(Outcome::Exact),
             subtitle: value(subtitle_match),
             term: term_hit(&signals.usage.search_terms, query.latin.units()),
         })
+    }
+
+    #[inline]
+    fn keywords_match(
+        profile: &SearchProfile,
+        query: &Query,
+        latin_length: usize,
+        sensitivity: SearchSensitivity,
+        scratch: &mut MatchScratch,
+    ) -> bool {
+        let keywords = &profile.keywords;
+        if keywords.is_empty() {
+            return false;
+        }
+        let q_latin = &query.latin;
+        let q_units = q_latin.units();
+        // When `subtitle` is present, `EntryNaming::profile` appends `title + subtitle`
+        // and `subtitle + title` as the last two keywords. If `query.latin` has no
+        // separators (`letters == latin_length`), a match on `A + " " + B` can only
+        // beat `max(score(A), score(B))` if it crosses from `A` into `B`, which
+        // requires a prefix of `Q` in `A` and the remaining suffix of `Q` in `B`.
+        if let Some(sub) = &profile.subtitle {
+            if keywords.len() >= 2 && q_latin.letters() == latin_length && latin_length >= 2 {
+                let base_len = keywords.len() - 2;
+                for kw in &keywords[..base_len] {
+                    if crate::matcher::matches_with_sensitivity(q_latin, kw, sensitivity, scratch) {
+                        return true;
+                    }
+                }
+                let t_mask = profile.title.mask();
+                let s_mask = sub.mask();
+                let q_mask = q_latin.mask();
+                if ((t_mask | s_mask) & q_mask) != q_mask {
+                    return false;
+                }
+                let can_cross = |mask_a: u64, mask_b: u64| -> bool {
+                    let mut pref_a = 0usize;
+                    while pref_a < latin_length
+                        && (mask_a & crate::matcher::unit_bit(q_units[pref_a])) != 0
+                    {
+                        pref_a += 1;
+                    }
+                    if pref_a == 0 {
+                        return false;
+                    }
+                    let mut suf_b = 0usize;
+                    while suf_b < latin_length
+                        && (mask_b & crate::matcher::unit_bit(q_units[latin_length - 1 - suf_b]))
+                            != 0
+                    {
+                        suf_b += 1;
+                    }
+                    suf_b > 0 && pref_a + suf_b >= latin_length
+                };
+                // Check `title + " " + subtitle` (`keywords[base_len]`)
+                if can_cross(t_mask, s_mask)
+                    && crate::matcher::matches_with_sensitivity(
+                        q_latin,
+                        &keywords[base_len],
+                        sensitivity,
+                        scratch,
+                    )
+                {
+                    return true;
+                }
+                // Check `subtitle + " " + title` (`keywords[base_len + 1]`)
+                if can_cross(s_mask, t_mask)
+                    && crate::matcher::matches_with_sensitivity(
+                        q_latin,
+                        &keywords[base_len + 1],
+                        sensitivity,
+                        scratch,
+                    )
+                {
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        for kw in keywords {
+            if crate::matcher::matches_with_sensitivity(q_latin, kw, sensitivity, scratch) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -421,9 +555,64 @@ fn alias_hit(alias: &SearchText, query: &SearchText) -> AliasHit {
 
 /// Newest term first: an exact one wins outright, then the newest prefix.
 fn term_hit(terms: &[String], query: &[u16]) -> TermHit {
+    if terms.is_empty() {
+        return TermHit::None;
+    }
     let mut best = TermHit::None;
+    let mut stack_buf = [0u16; 64];
     for term in terms.iter().rev() {
-        let stored: Vec<u16> = term.encode_utf16().collect();
+        if term.is_empty() {
+            continue;
+        }
+        if term.is_ascii() {
+            let bytes = term.as_bytes();
+            let stored_len = bytes.len();
+            if stored_len > query.len() {
+                if !ascii_starts_with_u16(bytes, query) {
+                    continue;
+                }
+                if !best.is_prefix() {
+                    best = TermHit::Prefix { length: stored_len };
+                }
+            } else if stored_len == query.len() {
+                if ascii_eq_u16(bytes, query) {
+                    return TermHit::Exact { length: stored_len };
+                }
+            } else if u16_starts_with_ascii(query, bytes) {
+                let extra = query.len() - stored_len;
+                if extra > OVERBOUNDS_REACH {
+                    continue;
+                }
+                best = match best {
+                    TermHit::None => TermHit::Overbounds { length: stored_len },
+                    TermHit::Overbounds { length } if stored_len > length => {
+                        TermHit::Overbounds { length: stored_len }
+                    }
+                    other => other,
+                };
+            }
+            continue;
+        }
+
+        let mut len = 0usize;
+        let mut overflow: Option<Vec<u16>> = None;
+        for u in term.encode_utf16() {
+            if let Some(vec) = &mut overflow {
+                vec.push(u);
+            } else if len < stack_buf.len() {
+                stack_buf[len] = u;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(stack_buf.len() * 2);
+                vec.extend_from_slice(&stack_buf);
+                vec.push(u);
+                overflow = Some(vec);
+            }
+        }
+        let stored: &[u16] = match &overflow {
+            Some(vec) => vec.as_slice(),
+            None => &stack_buf[..len],
+        };
         if stored.is_empty() {
             continue;
         }
@@ -442,7 +631,7 @@ fn term_hit(terms: &[String], query: &[u16]) -> TermHit {
                     length: stored.len(),
                 };
             }
-        } else if query.starts_with(&stored) {
+        } else if query.starts_with(stored) {
             let extra = query.len() - stored.len();
             if extra > OVERBOUNDS_REACH {
                 continue;
@@ -459,6 +648,25 @@ fn term_hit(terms: &[String], query: &[u16]) -> TermHit {
         }
     }
     best
+}
+
+#[inline]
+fn ascii_eq_u16(ascii: &[u8], u16s: &[u16]) -> bool {
+    ascii.len() == u16s.len()
+        && ascii
+            .iter()
+            .zip(u16s.iter())
+            .all(|(&b, &u)| u16::from(b) == u)
+}
+
+#[inline]
+fn ascii_starts_with_u16(ascii: &[u8], prefix: &[u16]) -> bool {
+    ascii.len() >= prefix.len() && ascii_eq_u16(&ascii[..prefix.len()], prefix)
+}
+
+#[inline]
+fn u16_starts_with_ascii(u16s: &[u16], prefix: &[u8]) -> bool {
+    u16s.len() >= prefix.len() && ascii_eq_u16(prefix, &u16s[..prefix.len()])
 }
 
 /// Negative puts `a` first; the first rule that separates the two decides.
@@ -536,20 +744,16 @@ fn compare(a: &Scored, b: &Scored, length: usize) -> i32 {
         frecency(a, b),
         descending(x.title, y.title),
         descending(x.title_prefix, y.title_prefix),
-        descending(a.signals.priority, b.signals.priority),
+        descending(a.priority, b.priority),
     ])
     .unwrap_or_else(|| collate(a, b))
 }
 
 /// What decides two entries the query cannot tell apart.
 fn tiebreak(a: &Scored, b: &Scored) -> i32 {
-    let aliased = descending(a.signals.alias.is_some(), b.signals.alias.is_some());
-    first([
-        frecency(a, b),
-        aliased,
-        descending(a.signals.priority, b.signals.priority),
-    ])
-    .unwrap_or_else(|| collate(a, b))
+    let aliased = descending(a.has_alias, b.has_alias);
+    first([frecency(a, b), aliased, descending(a.priority, b.priority)])
+        .unwrap_or_else(|| collate(a, b))
 }
 
 fn term_strength(x: TermHit, y: TermHit) -> i32 {
@@ -575,15 +779,12 @@ fn sanitize_frecency(f: f64) -> f64 {
 }
 
 fn frecency(a: &Scored, b: &Scored) -> i32 {
-    descending_f64(
-        sanitize_frecency(a.signals.usage.frecency),
-        sanitize_frecency(b.signals.usage.frecency),
-    )
+    descending_f64(sanitize_frecency(a.frecency), sanitize_frecency(b.frecency))
 }
 
 /// Numeric and case-blind: `Item 2` before `Item 10`.
 fn collate(a: &Scored, b: &Scored) -> i32 {
-    match natural_compare(&a.signals.title, &b.signals.title) {
+    match natural_compare(a.title, b.title) {
         Ordering::Less => -1,
         Ordering::Greater => 1,
         Ordering::Equal => 0,
@@ -639,7 +840,7 @@ pub fn natural_compare(left: &str, right: &str) -> Ordering {
                     (Chunk::Digits(x), Chunk::Digits(y)) => compare_digits(x, y),
                     (Chunk::Digits(_), Chunk::Text(_)) => Ordering::Less,
                     (Chunk::Text(_), Chunk::Digits(_)) => Ordering::Greater,
-                    (Chunk::Text(x), Chunk::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+                    (Chunk::Text(x), Chunk::Text(y)) => compare_text_case_insensitive(x, y),
                 };
                 if order != Ordering::Equal {
                     return order;
@@ -647,6 +848,32 @@ pub fn natural_compare(left: &str, right: &str) -> Ordering {
             }
         }
     }
+}
+
+/// Case-insensitive text chunk comparison without heap allocations in the ASCII fast path.
+#[inline]
+fn compare_text_case_insensitive(x: &str, y: &str) -> Ordering {
+    let xb = x.as_bytes();
+    let yb = y.as_bytes();
+    let n = xb.len().min(yb.len());
+    let mut i = 0usize;
+    while i < n {
+        let a = xb[i];
+        let b = yb[i];
+        if a >= 0x80 || b >= 0x80 {
+            return x[i..]
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(y[i..].chars().flat_map(char::to_lowercase));
+        }
+        let la = a.to_ascii_lowercase();
+        let lb = b.to_ascii_lowercase();
+        if la != lb {
+            return la.cmp(&lb);
+        }
+        i += 1;
+    }
+    xb.len().cmp(&yb.len())
 }
 
 /// Compare two runs of digits as numbers.
@@ -676,29 +903,31 @@ impl<'a> Chunks<'a> {
 impl<'a> Iterator for Chunks<'a> {
     type Item = Chunk<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Chunk<'a>> {
         let rest = self.rest.trim_start();
         if rest.is_empty() {
             self.rest = "";
             return None;
         }
-        let digits = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        let (chunk, tail) = if digits > 0 {
-            rest.split_at(digits)
+        let bytes = rest.as_bytes();
+        if bytes[0].is_ascii_digit() {
+            let digits = bytes
+                .iter()
+                .position(|&b| !b.is_ascii_digit())
+                .unwrap_or(bytes.len());
+            let (chunk, tail) = rest.split_at(digits);
+            self.rest = tail;
+            Some(Chunk::Digits(chunk))
         } else {
-            let letters = rest
-                .find(|c: char| c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            rest.split_at(letters)
-        };
-        self.rest = tail;
-        Some(if digits > 0 {
-            Chunk::Digits(chunk)
-        } else {
-            Chunk::Text(chunk)
-        })
+            let letters = bytes
+                .iter()
+                .position(|&b| b.is_ascii_digit())
+                .unwrap_or(bytes.len());
+            let (chunk, tail) = rest.split_at(letters);
+            self.rest = tail;
+            Some(Chunk::Text(chunk))
+        }
     }
 }
 
@@ -1211,20 +1440,30 @@ mod tests {
         let c = Item::new("test").frecency(1.0);
 
         let query = Query::new("test");
-        let make_scored = |item: &Item| {
+        fn make_scored<'a>(item: &'a Item, query: &Query) -> Scored<'a> {
             let mut signals = item.signals();
             signals.usage.frecency = sanitize_frecency(signals.usage.frecency);
-            let facts = Facts::new(&item.profile(), &signals, &query, SearchSensitivity::High)
-                .expect("matches query");
+            let mut scratch = MatchScratch::new();
+            let facts = Facts::new(
+                &item.profile(),
+                &signals,
+                query,
+                SearchSensitivity::High,
+                &mut scratch,
+            )
+            .expect("matches query");
             Scored {
                 facts: Some(facts),
-                signals,
+                frecency: signals.usage.frecency,
+                has_alias: signals.alias.is_some(),
+                priority: signals.priority,
+                title: &item.name,
             }
-        };
+        }
 
-        let sa = make_scored(&a);
-        let sb = make_scored(&b);
-        let sc = make_scored(&c);
+        let sa = make_scored(&a, &query);
+        let sb = make_scored(&b, &query);
+        let sc = make_scored(&c, &query);
         let candidates = [&sa, &sb, &sc];
 
         for x in &candidates {
@@ -1311,22 +1550,22 @@ mod tests {
             ]
         }
 
-        fn arb_scored() -> impl Strategy<
-            Value = (
-                AliasHit,
-                bool,
-                bool,
-                i64,
-                bool,
-                bool,
-                i64,
-                TermHit,
-                bool,
-                f64,
-                i32,
-                String,
-            ),
-        > {
+        type ArbScoredTuple = (
+            AliasHit,
+            bool,
+            bool,
+            i64,
+            bool,
+            bool,
+            i64,
+            TermHit,
+            bool,
+            f64,
+            i32,
+            String,
+        );
+
+        fn arb_scored() -> impl Strategy<Value = ArbScoredTuple> {
             (
                 arb_alias_hit(),
                 any::<bool>(),
@@ -1350,23 +1589,8 @@ mod tests {
             )
         }
 
-        fn to_scored(
-            t: (
-                AliasHit,
-                bool,
-                bool,
-                i64,
-                bool,
-                bool,
-                i64,
-                TermHit,
-                bool,
-                f64,
-                i32,
-                String,
-            ),
-        ) -> Scored {
-            let (
+        fn to_scored(t: &ArbScoredTuple) -> Scored<'_> {
+            let &(
                 alias,
                 is_boosted,
                 title_exact,
@@ -1378,7 +1602,7 @@ mod tests {
                 has_alias,
                 frecency,
                 priority,
-                name,
+                ref name,
             ) = t;
             Scored {
                 facts: Some(Facts {
@@ -1391,20 +1615,10 @@ mod tests {
                     subtitle,
                     term,
                 }),
-                signals: Signals {
-                    alias: if has_alias || alias != AliasHit::None {
-                        Some(SearchText::new("a", false))
-                    } else {
-                        None
-                    },
-                    usage: LauncherUsage {
-                        frecency,
-                        search_terms: Vec::new(),
-                    },
-                    priority,
-                    title: name,
-                    boosted_terms: BTreeSet::new(),
-                },
+                frecency,
+                has_alias: has_alias || alias != AliasHit::None,
+                priority,
+                title: name.as_str(),
             }
         }
 
@@ -1422,9 +1636,9 @@ mod tests {
                 raw_c in arb_scored(),
                 query_len in 1usize..=8usize,
             ) {
-                let a = to_scored(raw_a);
-                let b = to_scored(raw_b);
-                let c = to_scored(raw_c);
+                let a = to_scored(&raw_a);
+                let b = to_scored(&raw_b);
+                let c = to_scored(&raw_c);
 
                 for x in [&a, &b, &c] {
                     prop_assert_eq!(compare(x, x, query_len), 0);

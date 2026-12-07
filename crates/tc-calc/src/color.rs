@@ -75,29 +75,66 @@ enum ColorFormat {
 
 impl ColorFormat {
     fn parse(text: &str) -> Option<Self> {
-        let norm = text
-            .trim()
-            .to_ascii_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        Some(match norm.as_str() {
-            "hex" => Self::Hex,
-            "hexa" | "hex8" | "hex with alpha" | "hex alpha" => Self::HexAlpha,
-            "rgb" => Self::Rgb,
-            "rgba" => Self::Rgba,
-            "hsl" => Self::Hsl,
-            "hsla" => Self::Hsla,
-            "hwb" => Self::Hwb,
-            "hsv" => Self::Hsv,
-            "hsb" => Self::Hsb,
-            "lab" | "cielab" => Self::Lab,
-            "lch" | "cielch" => Self::Lch,
-            "oklab" => Self::Oklab,
-            "oklch" => Self::Oklch,
-            "cmyk" => Self::Cmyk,
-            _ => return None,
-        })
+        let t = text.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if !t.contains(char::is_whitespace) {
+            return Some(if t.eq_ignore_ascii_case("hex") {
+                Self::Hex
+            } else if t.eq_ignore_ascii_case("hexa") || t.eq_ignore_ascii_case("hex8") {
+                Self::HexAlpha
+            } else if t.eq_ignore_ascii_case("rgb") {
+                Self::Rgb
+            } else if t.eq_ignore_ascii_case("rgba") {
+                Self::Rgba
+            } else if t.eq_ignore_ascii_case("hsl") {
+                Self::Hsl
+            } else if t.eq_ignore_ascii_case("hsla") {
+                Self::Hsla
+            } else if t.eq_ignore_ascii_case("hwb") {
+                Self::Hwb
+            } else if t.eq_ignore_ascii_case("hsv") {
+                Self::Hsv
+            } else if t.eq_ignore_ascii_case("hsb") {
+                Self::Hsb
+            } else if t.eq_ignore_ascii_case("lab") || t.eq_ignore_ascii_case("cielab") {
+                Self::Lab
+            } else if t.eq_ignore_ascii_case("lch") || t.eq_ignore_ascii_case("cielch") {
+                Self::Lch
+            } else if t.eq_ignore_ascii_case("oklab") {
+                Self::Oklab
+            } else if t.eq_ignore_ascii_case("oklch") {
+                Self::Oklch
+            } else if t.eq_ignore_ascii_case("cmyk") {
+                Self::Cmyk
+            } else {
+                return None;
+            });
+        }
+        let mut words = t.split_whitespace();
+        let w1 = words.next()?;
+        let w2 = words.next()?;
+        match words.next() {
+            None => {
+                if w1.eq_ignore_ascii_case("hex") && w2.eq_ignore_ascii_case("alpha") {
+                    Some(Self::HexAlpha)
+                } else {
+                    None
+                }
+            }
+            Some(w3) if words.next().is_none() => {
+                if w1.eq_ignore_ascii_case("hex")
+                    && w2.eq_ignore_ascii_case("with")
+                    && w3.eq_ignore_ascii_case("alpha")
+                {
+                    Some(Self::HexAlpha)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     fn label(self) -> &'static str {
@@ -124,6 +161,14 @@ impl ColorFormat {
 pub fn evaluate(query: &str) -> Option<CalcResult> {
     let trimmed = query.trim();
     if trimmed.is_empty() || trimmed.len() > 160 {
+        return None;
+    }
+
+    let first = trimmed.as_bytes()[0];
+    if first != b'#'
+        && !trimmed.contains('(')
+        && (!first.is_ascii_alphabetic() || !has_color_target_or_alpha(trimmed))
+    {
         return None;
     }
 
@@ -176,6 +221,31 @@ pub fn evaluate(query: &str) -> Option<CalcResult> {
     Some(card)
 }
 
+#[inline]
+fn has_color_target_or_alpha(s: &str) -> bool {
+    let last_word = s.split_whitespace().next_back().unwrap_or("");
+    if ColorFormat::parse(last_word).is_some() || last_word.eq_ignore_ascii_case("alpha") {
+        return true;
+    }
+    // Check `<named_color> at <pct>%`
+    last_word.ends_with('%') || contains_ascii_ci(s, " at ")
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if hb.len() < nb.len() {
+        return false;
+    }
+    for i in 0..=hb.len() - nb.len() {
+        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+    }
+    false
+}
+
 fn split_target_format(input: &str) -> Option<(&str, ColorFormat)> {
     // Check arrow `->` first.
     if let Some(pos) = input.rfind("->") {
@@ -189,9 +259,8 @@ fn split_target_format(input: &str) -> Option<(&str, ColorFormat)> {
     }
 
     // Split on the last standalone connector word (`as`, `in`, `to`).
-    let lower = input.to_ascii_lowercase();
     for connector in [" as ", " in ", " to "] {
-        if let Some(pos) = lower.rfind(connector) {
+        if let Some(pos) = rfind_ascii_ci(input, connector) {
             let lhs = input[..pos].trim();
             let rhs = input[pos + connector.len()..].trim();
             if !lhs.is_empty() {
@@ -210,8 +279,7 @@ fn parse_color_expression(input: &str, allow_bare_named: bool) -> Option<(Rgba, 
     let trimmed = input.trim();
 
     // Check `<color> at <alpha%>` (e.g., `tomato at 50%`, `#ff6363 at 25%`).
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(pos) = lower.rfind(" at ") {
+    if let Some(pos) = rfind_ascii_ci(trimmed, " at ") {
         let base_str = trimmed[..pos].trim();
         let alpha_str = trimmed[pos + 4..].trim();
         if let Some(alpha) = parse_alpha(alpha_str) {
@@ -222,6 +290,24 @@ fn parse_color_expression(input: &str, allow_bare_named: bool) -> Option<(Rgba, 
     }
 
     parse_single_color(trimmed, allow_bare_named)
+}
+
+#[inline]
+fn rfind_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if hb.len() < nb.len() {
+        return None;
+    }
+    for i in (0..=hb.len() - nb.len()).rev() {
+        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+            && haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + nb.len())
+        {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Parse CSS/design color manipulation functions:
@@ -657,12 +743,13 @@ fn fmt_f(v: f64, decimals: usize) -> String {
     let scale = 10_f64.powi(decimals as i32);
     let rounded = (v * scale).round() / scale;
     let clean = if rounded.abs() < 1e-9 { 0.0 } else { rounded };
-    let s = format!("{clean:.decimals$}");
-    if decimals == 0 {
-        s
-    } else {
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    let mut s = format!("{clean:.decimals$}");
+    if decimals > 0 {
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        let new_len = trimmed.len();
+        s.truncate(new_len);
     }
+    s
 }
 
 fn format_color(color: Rgba, target: ColorFormat) -> String {

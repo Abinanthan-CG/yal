@@ -2,11 +2,12 @@
 //! calculator cards, icons, and row formatting).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use tc_clipboard::{ClipboardItem, ItemKind};
 use tc_core::CommandId;
 use tc_platform::Settings;
+use tc_platform_win::HotkeyTrigger;
 use tc_snippets::StoredSnippet;
 use tc_ui::{Color, Icon, IconBitmap, Model, Row, ToastModel};
 
@@ -17,11 +18,14 @@ use crate::launcher::{
     FILE_SECTION, SYSTEM_ACTION_SECTION, WINDOW_COMMAND_SECTION,
 };
 use crate::screens::{
-    calc_history_model, clipboard_model, color_history_model, create_note_model,
-    create_quicklink_model, create_snippet_model, edit_setting_value_model, emoji_model,
-    fallback_search_rows, files_model, notes_model, ocr_preview_model, parse_clipboard_file_paths,
-    quicklink_arg_model, quicklinks_model, run_shell_model, set_alias_model, shorten_home_path,
-    snippets_model, windows_model, FALLBACK_CMD_PREFIX, FALLBACK_URL_PREFIX,
+    calc_history_detail, calc_history_model, calc_live_detail, clipboard_detail_with_image,
+    clipboard_model, collapse_preview_line, color_history_detail, color_history_model,
+    create_note_model, create_quicklink_model, create_snippet_model, edit_setting_value_model,
+    emoji_model, fallback_search_rows, file_detail, files_model, note_detail, notes_model,
+    ocr_preview_model, parse_clipboard_file_paths, quicklink_arg_model, quicklink_detail,
+    quicklinks_model, run_shell_model, set_alias_model, shorten_home_path, shows_create_note_row,
+    shows_create_quicklink_row, shows_create_snippet_row, snippet_detail, snippets_model,
+    windows_model, FALLBACK_CMD_PREFIX, FALLBACK_URL_PREFIX,
 };
 use crate::tools;
 use crate::win_settings::{self, WIN_SETTING_SECTION};
@@ -124,6 +128,212 @@ pub(super) fn build_clipboard_screen_model(
         items,
         selected,
     )
+}
+
+pub(super) fn supports_selection_detail_fast_path(mode: &Mode) -> bool {
+    matches!(
+        mode,
+        Mode::Files
+            | Mode::Clipboard
+            | Mode::Snippets
+            | Mode::Notes
+            | Mode::Quicklinks
+            | Mode::CalcHistory
+            | Mode::ColorHistory
+    )
+}
+
+/// Fast-path selection update for split/master-detail modes (`Files`, `Clipboard`,
+/// `Snippets`, `Notes`, `Quicklinks`, `CalcHistory`, `ColorHistory`).
+///
+/// Updates `model.selected` and recomputes ONLY `model.detail` (plus any
+/// selection-dependent footer hint/primary label or on-demand clipboard image
+/// thumbnail) without rebuilding every row in the list. Returns `false` if the
+/// cached model cannot be safely reused and the caller should fall back to
+/// `rebuild_current_model`.
+pub(super) fn update_model_for_selection(
+    model: &mut Model,
+    ctx: Option<&NativeContext>,
+    shown: &mut Shown,
+) -> bool {
+    if shown.recording_hotkey.is_some() || shown.action_menu_open {
+        return false;
+    }
+    let show_detail = shown.show_detail;
+    let expected_rows = match &shown.mode {
+        Mode::Clipboard => shown.clipboard_items.len(),
+        Mode::Files => shown.file_rows.len(),
+        Mode::Snippets => {
+            shown.snippets.len() + usize::from(shows_create_snippet_row(&shown.query))
+        }
+        Mode::Notes => shown.notes.len() + usize::from(shows_create_note_row(&shown.query)),
+        Mode::Quicklinks => {
+            shown.quicklinks.len() + usize::from(shows_create_quicklink_row(&shown.query))
+        }
+        Mode::CalcHistory => shown.calc_entries.len() + usize::from(shown.calc_live.is_some()),
+        Mode::ColorHistory => {
+            if shown.color_entries.is_empty() {
+                usize::from(shown.query.trim().is_empty())
+            } else {
+                shown.color_entries.len()
+            }
+        }
+        _ => return false,
+    };
+    if model.rows.len() != expected_rows {
+        return false;
+    }
+    let clamped = shown.selected.min(model.rows.len().saturating_sub(1));
+    model.selected = clamped;
+    model.hovered = None;
+    model.scroll_offset = 0.0;
+    model.toast = None;
+    model.action_menu = None;
+
+    match &shown.mode {
+        Mode::Clipboard => {
+            let Some(ctx) = ctx else {
+                return false;
+            };
+            let mut selected_image_info = None;
+            if let Some(item) = shown.clipboard_items.get(clamped) {
+                if item.kind == ItemKind::Image {
+                    if let Some((w, h, detail_bmp, row_thumb)) = lookup_clipboard_thumb_in(
+                        &mut shown.clipboard_thumbs,
+                        &ctx.features,
+                        item,
+                        true,
+                    ) {
+                        selected_image_info = Some((w, h, detail_bmp));
+                        if let Some(row) = model.rows.get_mut(clamped) {
+                            if row.bitmap.is_none() {
+                                row.name = format!("Image · {w}×{h}");
+                                row.icon_key = Some(format!("clip-row:{}", item.id));
+                                row.bitmap = Some(row_thumb);
+                            }
+                        }
+                    }
+                }
+                model.detail = if show_detail {
+                    Some(clipboard_detail_with_image(item, selected_image_info))
+                } else {
+                    None
+                };
+            } else {
+                model.detail = None;
+            }
+            true
+        }
+        Mode::Files => {
+            model.detail = if show_detail {
+                shown.file_rows.get(clamped).map(file_detail)
+            } else {
+                None
+            };
+            if shown.file_dir.is_none() {
+                let selected_is_dir =
+                    shown.file_rows.get(clamped).and_then(|r| r.is_dir) == Some(true);
+                let mut hints = Vec::with_capacity(4);
+                hints.push(("↵".to_string(), "Open".to_string()));
+                if selected_is_dir {
+                    hints.push(("Tab".to_string(), "Browse Folder".to_string()));
+                }
+                hints.push(("Ctrl+K".to_string(), "Actions".to_string()));
+                hints.push(("Ctrl+I".to_string(), "Preview".to_string()));
+                model.footer_hints = hints;
+            }
+            true
+        }
+        Mode::Snippets => {
+            let Some(ctx) = ctx else {
+                return false;
+            };
+            model.detail = if show_detail {
+                shown.snippets.get(clamped).map(|record| {
+                    let expanded = ctx.features.expand_snippet(record);
+                    snippet_detail(record, &expanded)
+                })
+            } else {
+                None
+            };
+            let primary = if clamped < shown.snippets.len() {
+                "Paste"
+            } else {
+                "Create"
+            };
+            model.primary_action = Some(primary.to_string());
+            if let Some(first_hint) = model.footer_hints.first_mut() {
+                first_hint.1 = primary.to_string();
+            }
+            true
+        }
+        Mode::Notes => {
+            model.detail = if show_detail {
+                shown.notes.get(clamped).map(note_detail)
+            } else {
+                None
+            };
+            let primary = if clamped < shown.notes.len() {
+                "Copy"
+            } else {
+                "Create"
+            };
+            model.primary_action = Some(primary.to_string());
+            if let Some(first_hint) = model.footer_hints.first_mut() {
+                first_hint.1 = primary.to_string();
+            }
+            true
+        }
+        Mode::Quicklinks => {
+            model.detail = if show_detail {
+                shown.quicklinks.get(clamped).map(quicklink_detail)
+            } else {
+                None
+            };
+            let primary = if clamped < shown.quicklinks.len() {
+                "Open"
+            } else {
+                "Create"
+            };
+            model.primary_action = Some(primary.to_string());
+            if let Some(first_hint) = model.footer_hints.first_mut() {
+                first_hint.1 = primary.to_string();
+            }
+            true
+        }
+        Mode::CalcHistory => {
+            model.detail = if show_detail {
+                if let Some(calc) = shown.calc_live.as_ref() {
+                    if clamped == 0 {
+                        Some(calc_live_detail(calc))
+                    } else {
+                        shown.calc_entries.get(clamped - 1).map(calc_history_detail)
+                    }
+                } else {
+                    shown.calc_entries.get(clamped).map(calc_history_detail)
+                }
+            } else {
+                None
+            };
+            true
+        }
+        Mode::ColorHistory => {
+            let Some(ctx) = ctx else {
+                return false;
+            };
+            let fmt = tools::configured_color_format(&*ctx.settings);
+            model.detail = if show_detail {
+                shown
+                    .color_entries
+                    .get(clamped)
+                    .map(|entry| color_history_detail(entry, fmt))
+            } else {
+                None
+            };
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Rebuild the active screen's `Model` cleanly at `shown.selected` (used by live
@@ -416,15 +626,7 @@ pub(super) fn inline_snippet_row(record: &StoredSnippet) -> ResultRow {
         Some(k) => format!("{}  (!{})", record.snippet.name, k.trim_start_matches('!')),
         None => record.snippet.name.clone(),
     };
-    let preview: String = record
-        .snippet
-        .text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(64)
-        .collect();
+    let preview = collapse_preview_line(&record.snippet.text, 64);
     ResultRow {
         id: format!("{INLINE_SNIPPET_PREFIX}{}", record.id()),
         name,
@@ -469,6 +671,18 @@ pub(super) fn is_compact_window_mode(ctx: Option<&NativeContext>) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("expanded"))
 }
 
+fn default_command_hotkey_labels() -> &'static HashMap<&'static str, String> {
+    static TABLE: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        hotkeys::DEFAULT_COMMAND_HOTKEYS
+            .iter()
+            .filter_map(|&(id, _, chord)| {
+                HotkeyTrigger::parse(chord).map(|trigger| (id, trigger.format()))
+            })
+            .collect()
+    })
+}
+
 pub(super) fn model_for_with_icons(
     query: &str,
     rows: &[ResultRow],
@@ -478,29 +692,72 @@ pub(super) fn model_for_with_icons(
     shown: &Shown,
 ) -> Model {
     let clamped_sel = selected.min(rows.len().saturating_sub(1));
+    // Snapshot favorites, aliases, command hotkeys, and window mode ONCE per model
+    // build instead of acquiring settings/favorites locks and re-parsing hotkeys per row.
+    let mut favorites: HashSet<String> = HashSet::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut explicit_hotkeys: HashMap<String, Option<String>> = HashMap::new();
+    let mut window_mode_expanded = false;
+    if let Some(ctx) = ctx {
+        if rows.iter().any(|r| r.kind == APPLICATIONS) {
+            favorites = ctx.features.favorite_ids().into_iter().collect();
+        }
+        for (key, value) in ctx.settings.all() {
+            if key == tc_palette::KEY_WINDOW_MODE {
+                window_mode_expanded = value.trim().eq_ignore_ascii_case("expanded");
+            } else if let Some(entry_id) = key.strip_prefix(hotkeys::ALIAS_PREFIX) {
+                if !entry_id.is_empty() {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        aliases.insert(entry_id.to_string(), trimmed.to_string());
+                    }
+                }
+            } else if let Some(entry_id) = key.strip_prefix(hotkeys::HOTKEY_COMMAND_PREFIX) {
+                if !entry_id.is_empty() {
+                    let trimmed = value.trim();
+                    if trimmed.eq_ignore_ascii_case(hotkeys::DISABLED_HOTKEY_VALUE) {
+                        explicit_hotkeys.insert(entry_id.to_string(), None);
+                    } else if !trimmed.is_empty() {
+                        explicit_hotkeys.insert(
+                            entry_id.to_string(),
+                            HotkeyTrigger::parse(trimmed).map(|hk| hk.format()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let default_hotkeys = if ctx.is_some() {
+        Some(default_command_hotkey_labels())
+    } else {
+        None
+    };
+
     let ui_rows: Vec<Row> = rows
         .iter()
         .enumerate()
         .map(|(idx, result)| {
             let mut row = row_of(result, query, is_suggestions);
-            if result.kind == APPLICATIONS
-                && ctx.is_some_and(|c| c.features.is_favorite(&result.id))
-            {
+            if result.kind == APPLICATIONS && favorites.contains(&result.id) {
                 if is_suggestions {
                     row.section = "Favorites".to_string();
                 }
                 row.shortcut = "★".to_string();
             }
-            if let Some(ctx) = ctx {
-                if let Some(alias) = hotkeys::get_alias(&*ctx.settings, &result.id) {
+            if let Some(defaults) = default_hotkeys {
+                if let Some(alias) = aliases.get(&result.id) {
                     if row.detail.is_empty() {
                         row.detail = format!("alias: {alias}");
                     } else {
                         row.detail = format!("{} · alias: {alias}", row.detail);
                     }
                 }
-                if let Some(hk) = hotkeys::get_command_hotkey(&*ctx.settings, &result.id) {
-                    row.shortcut = hk.format();
+                let hk_label = match explicit_hotkeys.get(&result.id) {
+                    Some(opt) => opt.as_deref(),
+                    None => defaults.get(result.id.as_str()).map(String::as_str),
+                };
+                if let Some(label) = hk_label {
+                    row.shortcut = label.to_string();
                 }
             }
             if idx < 30 && matches!(result.kind.as_str(), APPLICATIONS | FILE_SECTION) {
@@ -524,7 +781,8 @@ pub(super) fn model_for_with_icons(
         ("Ctrl+K".to_string(), "Actions".to_string()),
     ];
 
-    let compact = is_suggestions && !shown.compact_expanded && is_compact_window_mode(ctx);
+    let compact =
+        is_suggestions && !shown.compact_expanded && ctx.is_some() && !window_mode_expanded;
 
     Model {
         query: query.to_string(),
@@ -675,11 +933,13 @@ pub(super) fn row_of(result: &ResultRow, query: &str, is_suggestions: bool) -> R
 }
 
 pub(super) fn icon_of(result: &ResultRow) -> Icon {
-    if result.id == format!("{FALLBACK_CMD_PREFIX}search-files") {
-        return Icon::new("F", Color::rgb(0x56, 0xc2, 0xff));
-    }
-    if result.id == format!("{FALLBACK_CMD_PREFIX}search-snippets") {
-        return Icon::new("✂", Color::rgb(0x59, 0xd4, 0x99));
+    if let Some(cmd) = result.id.strip_prefix(FALLBACK_CMD_PREFIX) {
+        if cmd == "search-files" {
+            return Icon::new("F", Color::rgb(0x56, 0xc2, 0xff));
+        }
+        if cmd == "search-snippets" {
+            return Icon::new("✂", Color::rgb(0x59, 0xd4, 0x99));
+        }
     }
     if result.id.starts_with(FALLBACK_URL_PREFIX) {
         return Icon::new("↗", Color::rgb(0x56, 0xc2, 0xff));

@@ -118,11 +118,13 @@ impl ExchangeRates {
 
     /// Look up units per 1 USD for an ISO/crypto code (case-insensitive).
     pub fn rate(&self, code: &str) -> Option<f64> {
-        let key = code.trim().to_ascii_uppercase();
-        self.per_usd
-            .get(&key)
-            .copied()
-            .filter(|r| r.is_finite() && *r > 0.0)
+        let trimmed = code.trim();
+        let val = if trimmed.bytes().all(|b| !b.is_ascii_lowercase()) {
+            self.per_usd.get(trimmed).copied()
+        } else {
+            self.per_usd.get(&trimmed.to_ascii_uppercase()).copied()
+        };
+        val.filter(|r| r.is_finite() && *r > 0.0)
     }
 
     /// Convert `amount` from `from_code` into `to_code`.

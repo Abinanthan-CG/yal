@@ -106,8 +106,11 @@ const FRENCH: LocaleData = LocaleData {
 /// the French locale, and any locale the table does not know falls back to
 /// English.
 pub fn for_identifier(identifier: &str) -> &'static LocaleData {
-    let normalized = identifier.replace('_', "-").to_lowercase();
-    if normalized.starts_with("fr") {
+    if identifier
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"fr"))
+    {
         &FRENCH
     } else {
         &ENGLISH

@@ -156,19 +156,92 @@ impl StoredSnippet {
 /// Mirrors upstream's `standardizedFileURL`, which is what a stored snippet's
 /// identity is built from.
 pub(crate) fn standardized_path(path: &Path) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = path.to_str() {
+        let mut stack_parts = [""; 16];
+        let mut len = 0usize;
+        let mut fits = true;
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    len = len.saturating_sub(1);
+                }
+                std::path::Component::RootDir => {
+                    if len >= 16 {
+                        fits = false;
+                        break;
+                    }
+                    stack_parts[len] = "";
+                    len += 1;
+                }
+                std::path::Component::Prefix(prefix) => {
+                    let Some(p_str) = prefix.as_os_str().to_str() else {
+                        fits = false;
+                        break;
+                    };
+                    if len >= 16 {
+                        fits = false;
+                        break;
+                    }
+                    stack_parts[len] = p_str;
+                    len += 1;
+                }
+                std::path::Component::Normal(part) => {
+                    let Some(p_str) = part.to_str() else {
+                        fits = false;
+                        break;
+                    };
+                    if len >= 16 {
+                        fits = false;
+                        break;
+                    }
+                    stack_parts[len] = p_str;
+                    len += 1;
+                }
+            }
+        }
+        if fits {
+            if len == 0 {
+                return String::new();
+            }
+            let sep = std::path::MAIN_SEPARATOR_STR;
+            let mut out = String::with_capacity(s.len());
+            for (i, &part) in stack_parts[..len].iter().enumerate() {
+                if i > 0 {
+                    out.push_str(sep);
+                }
+                out.push_str(part);
+            }
+            return out;
+        }
+    }
+
+    let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(8);
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 parts.pop();
             }
-            std::path::Component::RootDir => parts.push(String::new()),
+            std::path::Component::RootDir => parts.push(std::borrow::Cow::Borrowed("")),
             std::path::Component::Prefix(prefix) => {
-                parts.push(prefix.as_os_str().to_string_lossy().into_owned())
+                parts.push(prefix.as_os_str().to_string_lossy())
             }
-            std::path::Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            std::path::Component::Normal(part) => parts.push(part.to_string_lossy()),
         }
     }
-    parts.join(std::path::MAIN_SEPARATOR_STR)
+    if parts.is_empty() {
+        return String::new();
+    }
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let total_len: usize =
+        parts.iter().map(|p| p.len()).sum::<usize>() + (parts.len() - 1) * sep.len();
+    let mut out = String::with_capacity(total_len);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(part);
+    }
+    out
 }

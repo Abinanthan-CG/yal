@@ -23,7 +23,11 @@ use crate::result::{CalcResult, Payload};
 /// Strip natural-language question leads such as `"what is ..."` or `"convert ..."`.
 pub fn unwrap_question(query: &str) -> Option<&str> {
     let trimmed = query.trim().trim_end_matches('?').trim();
-    let lower = trimmed.to_ascii_lowercase();
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    if !matches!(first | 0x20, b'w' | b'h' | b'c' | b'f') {
+        return None;
+    }
     const PREFIXES: &[&str] = &[
         "what is ",
         "what's ",
@@ -35,8 +39,10 @@ pub fn unwrap_question(query: &str) -> Option<&str> {
         "compute ",
         "find ",
     ];
-    for prefix in PREFIXES {
-        if lower.starts_with(prefix) {
+    for &prefix in PREFIXES {
+        if bytes.len() > prefix.len()
+            && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
             let rest = trimmed[prefix.len()..].trim();
             if !rest.is_empty() {
                 return Some(rest);
@@ -53,47 +59,259 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
         return None;
     }
 
+    if raw.contains('"') {
+        if let Some(c) = eval_text_utility(raw) {
+            return Some(c);
+        }
+    }
+
+    let has_prime = raw.contains('\'') || raw.contains('′');
+    if !has_prime && !may_be_specialty_query(raw) {
+        return None;
+    }
+
+    let lower = collapse_ws_lower(raw);
+    let conn = split_connector(&lower);
+
     // Order from most syntactically specific to most general.
-    if let Some(c) = eval_text_utility(raw) {
+    if lower.starts_with("distance ") {
+        if let Some(c) = eval_city_distance(raw) {
+            return Some(c);
+        }
+    }
+    if lower.starts_with("molar ") || lower.starts_with("molecular ") {
+        if let Some(c) = eval_molar_mass(raw, &lower) {
+            return Some(c);
+        }
+    }
+    if lower.contains(" at ") || lower.contains(" over ") || lower.contains(" @ ") {
+        if let Some(c) = eval_transfer_time(raw, &lower) {
+            return Some(c);
+        }
+    }
+    if let Some((lhs, rhs)) = conn {
+        if let Some(c) = eval_pace(raw, lhs, rhs) {
+            return Some(c);
+        }
+        if let Some(c) = eval_pitch(raw, lhs, rhs) {
+            return Some(c);
+        }
+    }
+    if let Some(c) = eval_physical_constants(raw, &lower, conn) {
         return Some(c);
     }
-    if let Some(c) = eval_city_distance(raw) {
+    if let Some(c) = eval_pixel_density_and_css(raw, &lower, conn, ctx) {
         return Some(c);
     }
-    if let Some(c) = eval_molar_mass(raw) {
-        return Some(c);
+    if has_prime {
+        if let Some(c) = eval_prime_height(raw, &lower, conn) {
+            return Some(c);
+        }
     }
-    if let Some(c) = eval_transfer_time(raw) {
-        return Some(c);
-    }
-    if let Some(c) = eval_pace(raw) {
-        return Some(c);
-    }
-    if let Some(c) = eval_pitch(raw) {
-        return Some(c);
-    }
-    if let Some(c) = eval_physical_constants(raw) {
-        return Some(c);
-    }
-    if let Some(c) = eval_pixel_density_and_css(raw, ctx) {
-        return Some(c);
-    }
-    if let Some(c) = eval_prime_height(raw) {
-        return Some(c);
-    }
-    if let Some(c) = eval_cooking(raw) {
-        return Some(c);
-    }
-    if let Some(c) = eval_minor_currency(raw) {
-        return Some(c);
-    }
-    if let Some(c) = eval_fraction_forms(raw) {
-        return Some(c);
-    }
-    if let Some(c) = eval_specialized_units(raw) {
-        return Some(c);
+    if let Some((lhs, rhs)) = conn {
+        if let Some(c) = eval_cooking(raw, lhs, rhs) {
+            return Some(c);
+        }
+        if let Some(c) = eval_minor_currency(raw, lhs, rhs) {
+            return Some(c);
+        }
+        if let Some(c) = eval_fraction_forms(raw, lhs, rhs) {
+            return Some(c);
+        }
+        if let Some(c) = eval_specialized_units(raw, lhs, rhs) {
+            return Some(c);
+        }
     }
     None
+}
+
+fn collapse_ws_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+#[inline]
+fn may_be_specialty_query(raw: &str) -> bool {
+    if raw.contains(':') || raw.contains(" @ ") {
+        return true;
+    }
+    for tok in raw.split_whitespace() {
+        let w = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '°');
+        if w.is_empty() {
+            continue;
+        }
+        let b0 = w.as_bytes()[0];
+        if b0.is_ascii_digit() {
+            let suf_idx = w
+                .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+                .unwrap_or(w.len());
+            if suf_idx < w.len() && is_specialty_attached_suffix(&w[suf_idx..]) {
+                return true;
+            }
+        } else if is_specialty_trigger_word(w) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_specialty_attached_suffix(s: &str) -> bool {
+    let Some(low) = stack_lower_16(s) else {
+        return false;
+    };
+    matches!(
+        low.as_str(),
+        "rem"
+            | "em"
+            | "px"
+            | "ppi"
+            | "dpi"
+            | "dbm"
+            | "g"
+            | "kg"
+            | "oz"
+            | "lb"
+            | "lbs"
+            | "ml"
+            | "l"
+            | "tsp"
+            | "tbsp"
+            | "cup"
+            | "cups"
+            | "floz"
+            | "h"
+            | "hr"
+            | "hrs"
+            | "d"
+            | "w"
+            | "wk"
+            | "wks"
+    )
+}
+
+#[inline]
+fn is_specialty_trigger_word(w: &str) -> bool {
+    if w.eq_ignore_ascii_case("°r") {
+        return true;
+    }
+    let Some(low) = stack_lower_16(w) else {
+        return false;
+    };
+    matches!(
+        low.as_str(),
+        "at" | "over"
+            | "distance"
+            | "molar"
+            | "molecular"
+            | "transfer"
+            | "download"
+            | "upload"
+            | "min/km"
+            | "/km"
+            | "min/mile"
+            | "min/mi"
+            | "/mi"
+            | "/mile"
+            | "hz"
+            | "hertz"
+            | "note"
+            | "pitch"
+            | "speed"
+            | "light"
+            | "astronomical"
+            | "planck"
+            | "plancks"
+            | "avogadro"
+            | "gravity"
+            | "golden"
+            | "aspect"
+            | "ppi"
+            | "dpi"
+            | "px"
+            | "pixel"
+            | "pixels"
+            | "rem"
+            | "em"
+            | "water"
+            | "milk"
+            | "flour"
+            | "sugar"
+            | "butter"
+            | "oil"
+            | "honey"
+            | "salt"
+            | "oats"
+            | "rice"
+            | "cocoa"
+            | "baking"
+            | "cent"
+            | "cents"
+            | "pence"
+            | "penny"
+            | "paise"
+            | "paisa"
+            | "improper"
+            | "mixed"
+            | "dbm"
+            | "r"
+            | "rankine"
+            | "chain"
+            | "chains"
+            | "furlong"
+            | "furlongs"
+            | "fortnight"
+            | "fortnights"
+            | "workday"
+            | "workdays"
+            | "workweek"
+            | "workweeks"
+            | "nibble"
+            | "nibbles"
+            | "l/s"
+            | "l/min"
+            | "gpm"
+            | "cfm"
+    )
+}
+
+struct StackStr16 {
+    buf: [u8; 16],
+    len: usize,
+}
+
+impl StackStr16 {
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+#[inline]
+fn stack_lower_16(s: &str) -> Option<StackStr16> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x80 {
+            return None;
+        }
+        buf[i] = b.to_ascii_lowercase();
+    }
+    Some(StackStr16 {
+        buf,
+        len: bytes.len(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -406,17 +624,20 @@ fn lookup_city_coords(key: &str) -> Option<(&'static str, f64, f64)> {
 // 2. Chemistry Molar Mass (full 118-element IUPAC atomic weights)
 // ---------------------------------------------------------------------------
 
-fn eval_molar_mass(raw: &str) -> Option<CalcResult> {
-    let lower = raw.to_ascii_lowercase();
-    let formula_raw = if let Some(pos) = lower.strip_prefix("molar mass of ") {
+fn eval_molar_mass(raw: &str, lower: &str) -> Option<CalcResult> {
+    // Use `raw.to_ascii_lowercase()` for slice offset alignment when raw has multiple spaces.
+    let raw_lower = raw.to_ascii_lowercase();
+    let formula_raw = if let Some(pos) = raw_lower.strip_prefix("molar mass of ") {
         &raw[raw.len() - pos.len()..]
-    } else if let Some(pos) = lower.strip_prefix("molar mass ") {
+    } else if let Some(pos) = raw_lower.strip_prefix("molar mass ") {
         &raw[raw.len() - pos.len()..]
-    } else if let Some(pos) = lower.strip_prefix("molecular weight of ") {
+    } else if let Some(pos) = raw_lower.strip_prefix("molecular weight of ") {
+        &raw[raw.len() - pos.len()..]
+    } else if let Some(pos) = raw_lower.strip_prefix("molecular mass of ") {
         &raw[raw.len() - pos.len()..]
     } else {
-        let pos = lower.strip_prefix("molecular mass of ")?;
-        &raw[raw.len() - pos.len()..]
+        let _ = lower;
+        return None;
     };
 
     let formula = formula_raw.trim();
@@ -646,8 +867,7 @@ fn atomic_weight(symbol: &str) -> Option<f64> {
 // 3. Data Transfer / Download / Upload Time
 // ---------------------------------------------------------------------------
 
-fn eval_transfer_time(raw: &str) -> Option<CalcResult> {
-    let lower = raw.to_ascii_lowercase();
+fn eval_transfer_time(raw: &str, lower: &str) -> Option<CalcResult> {
     let body = lower
         .strip_prefix("how long to download ")
         .or_else(|| lower.strip_prefix("how long to upload "))
@@ -661,7 +881,7 @@ fn eval_transfer_time(raw: &str) -> Option<CalcResult> {
         .or_else(|| lower.strip_prefix("transfer "))
         .or_else(|| lower.strip_prefix("download "))
         .or_else(|| lower.strip_prefix("upload "))
-        .unwrap_or(&lower);
+        .unwrap_or(lower);
     let (size_part, speed_part) = body
         .split_once(" at ")
         .or_else(|| body.split_once(" over "))
@@ -729,9 +949,10 @@ fn parse_bitrate_bps(s: &str) -> Option<f64> {
 // 4. Running / Cycling Pace Conversions
 // ---------------------------------------------------------------------------
 
-fn eval_pace(raw: &str) -> Option<CalcResult> {
-    let lower = raw.to_ascii_lowercase();
-    let (lhs, rhs) = split_connector(&lower)?;
+fn eval_pace(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
+    if !lhs.contains(':') && !matches!(rhs, "min/km" | "min/mile" | "min/mi") {
+        return None;
+    }
 
     // Pace -> Speed or Pace: `5:00 min/km in km/h`, `13:24 min/mile in mph`
     if let Some((pace_mins, is_mile)) = parse_pace_expr(lhs) {
@@ -853,10 +1074,7 @@ fn format_pace_mmss(total_mins: f64, suffix: &str) -> String {
 // 5. Musical Pitch <-> Frequency (12-TET, A4 = 440 Hz)
 // ---------------------------------------------------------------------------
 
-fn eval_pitch(raw: &str) -> Option<CalcResult> {
-    let lower = raw.to_ascii_lowercase();
-    let (lhs, rhs) = split_connector(&lower)?;
-
+fn eval_pitch(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     if matches!(rhs, "hz" | "hertz") {
         let (canonical, midi) = parse_musical_note(lhs)?;
         let freq = 440.0 * 2.0_f64.powf((midi as f64 - 69.0) / 12.0);
@@ -945,13 +1163,11 @@ fn parse_musical_note(s: &str) -> Option<(String, i32)> {
 // 6. Physical Constants & Constant Expressions
 // ---------------------------------------------------------------------------
 
-fn eval_physical_constants(raw: &str) -> Option<CalcResult> {
-    let lower = raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-
+fn eval_physical_constants(
+    raw: &str,
+    lower: &str,
+    conn: Option<(&str, &str)>,
+) -> Option<CalcResult> {
     const C_MPS: f64 = 299_792_458.0;
     const AU_M: f64 = 149_597_870_700.0;
 
@@ -960,7 +1176,7 @@ fn eval_physical_constants(raw: &str) -> Option<CalcResult> {
         && lower.contains("speed of light")
         && lower.contains('/')
     {
-        let (expr_part, target) = split_connector(&lower).unwrap_or((&lower, "minutes"));
+        let (expr_part, target) = conn.unwrap_or((lower, "minutes"));
         let (lhs, rhs) = expr_part.split_once('/')?;
         if rhs.trim() != "speed of light" {
             return None;
@@ -1007,7 +1223,7 @@ fn eval_physical_constants(raw: &str) -> Option<CalcResult> {
             },
         ));
     }
-    if let Some((lhs, rhs)) = split_connector(&lower) {
+    if let Some((lhs, rhs)) = conn {
         if lhs == "speed of light" {
             let (val, sym) = match rhs {
                 "m/s" => (C_MPS, "m/s"),
@@ -1030,7 +1246,7 @@ fn eval_physical_constants(raw: &str) -> Option<CalcResult> {
         }
     }
 
-    match lower.as_str() {
+    match lower {
         "planck constant" | "plancks constant" => Some(CalcResult::with_badges(
             raw.to_string(),
             "Constant",
@@ -1063,13 +1279,12 @@ fn eval_physical_constants(raw: &str) -> Option<CalcResult> {
 // 7. CSS Units, PPI / Print Pixel Density, and Aspect Ratio
 // ---------------------------------------------------------------------------
 
-fn eval_pixel_density_and_css(raw: &str, ctx: &CalcContext) -> Option<CalcResult> {
-    let lower = raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-
+fn eval_pixel_density_and_css(
+    raw: &str,
+    lower: &str,
+    conn: Option<(&str, &str)>,
+    ctx: &CalcContext,
+) -> Option<CalcResult> {
     // Aspect ratio: `1920x1080 aspect ratio` / `aspect ratio of 1920x1080`
     if lower.contains("aspect ratio") {
         let cleaned = lower
@@ -1144,7 +1359,10 @@ fn eval_pixel_density_and_css(raw: &str, ctx: &CalcContext) -> Option<CalcResult
     }
 
     // CSS `rem` / `em` <-> `px` using `ctx.rem_px` (default 16px).
-    if let Some((lhs, rhs)) = split_connector(&lower) {
+    if let Some((lhs, rhs)) = conn {
+        if !matches!(rhs, "px" | "pixel" | "pixels" | "rem" | "em") {
+            return None;
+        }
         let (val, src_u) = parse_qty_unit(lhs)?;
         if matches!(src_u, "rem" | "em") && matches!(rhs, "px" | "pixel" | "pixels") {
             let px = val * ctx.rem_px;
@@ -1216,9 +1434,8 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 // 8. Height Prime / Double-Prime Notation (`6'2" to m`, `6′2″ to m`, `5'10"`)
 // ---------------------------------------------------------------------------
 
-fn eval_prime_height(raw: &str) -> Option<CalcResult> {
-    let lower = raw.to_ascii_lowercase();
-    let (lhs, target) = split_connector(&lower).unwrap_or((&lower, "m"));
+fn eval_prime_height(_raw: &str, lower: &str, conn: Option<(&str, &str)>) -> Option<CalcResult> {
+    let (lhs, target) = conn.unwrap_or((lower, "m"));
     let lhs = lhs.trim();
 
     let prime_idx = lhs.find(['\'', '′'])?;
@@ -1262,14 +1479,7 @@ fn eval_prime_height(raw: &str) -> Option<CalcResult> {
 // 9. Cooking Ingredient Mass <-> Volume
 // ---------------------------------------------------------------------------
 
-fn eval_cooking(raw: &str) -> Option<CalcResult> {
-    let lower = raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let (lhs, rhs) = split_connector(&lower)?;
-
+fn eval_cooking(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     // Parse `<qty> <unit> [of] <ingredient>`
     let parts: Vec<&str> = lhs.split_whitespace().collect();
     if parts.len() < 2 {
@@ -1402,14 +1612,7 @@ fn cooking_mass_grams(u: &str) -> Option<(f64, &'static str)> {
 // 10. Minor Currency Units (`$12 in cents`, `£5 in pence`, `€2.50 in euro cents`)
 // ---------------------------------------------------------------------------
 
-fn eval_minor_currency(raw: &str) -> Option<CalcResult> {
-    let lower = raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let (lhs, rhs) = split_connector(&lower)?;
-
+fn eval_minor_currency(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     // Major -> Minor (`$12 in cents`, `12 usd in cents`, `£5 in pence`, `€2.50 in euro cents`, `₹10 in paise`)
     if matches!(
         rhs,
@@ -1440,6 +1643,13 @@ fn eval_minor_currency(raw: &str) -> Option<CalcResult> {
     }
 
     // Minor -> Major (`1200 cents in usd`, `500 pence in gbp`)
+    if !lhs.ends_with("cent")
+        && !lhs.ends_with("cents")
+        && !lhs.ends_with("pence")
+        && !lhs.ends_with("paise")
+    {
+        return None;
+    }
     if let Some((amt, unit)) = parse_qty_unit(lhs) {
         if matches!(unit, "cent" | "cents" | "pence" | "paise") {
             let code = match rhs {
@@ -1497,13 +1707,7 @@ fn parse_major_currency_amount(s: &str) -> Option<f64> {
 // 11. Fraction Forms (`1.75 as improper`, `7/4 as mixed`, `1.75 as fraction`)
 // ---------------------------------------------------------------------------
 
-fn eval_fraction_forms(raw: &str) -> Option<CalcResult> {
-    let lower = raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let (lhs, rhs) = split_connector(&lower)?;
+fn eval_fraction_forms(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     if !matches!(
         rhs,
         "improper" | "improper fraction" | "mixed" | "mixed number" | "mixed fraction"
@@ -1602,13 +1806,10 @@ fn format_vulgar_or_slash(n: u64, d: u64) -> String {
 // 12. Specialized Units (`dBm`, `Rankine`, `chain`, `fortnight`, `nibble`, `workdays`, `L/s -> gpm`)
 // ---------------------------------------------------------------------------
 
-fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
-    let lower = raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let (lhs, rhs) = split_connector(&lower)?;
+fn eval_specialized_units(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
+    if !is_possible_specialized_target_or_source(lhs, rhs) {
+        return None;
+    }
     let (val, src) = parse_qty_unit(lhs)?;
 
     // dBm <-> Watts / mW (logarithmic power scale: P_W = 10^((dBm - 30) / 10))
@@ -1841,6 +2042,36 @@ fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
 // ---------------------------------------------------------------------------
 // Shared parsing helpers
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn is_possible_specialized_target_or_source(lhs: &str, rhs: &str) -> bool {
+    const SPECIAL: &[&str] = &[
+        "dbm",
+        "r",
+        "rankine",
+        "°r",
+        "chain",
+        "chains",
+        "furlong",
+        "furlongs",
+        "fortnight",
+        "fortnights",
+        "workday",
+        "workdays",
+        "workweek",
+        "workweeks",
+        "nibble",
+        "nibbles",
+        "l/s",
+        "l/min",
+        "gpm",
+        "cfm",
+    ];
+    if SPECIAL.contains(&rhs) {
+        return true;
+    }
+    SPECIAL.iter().any(|&s| lhs.ends_with(s))
+}
 
 fn split_connector(s: &str) -> Option<(&str, &str)> {
     for sep in [" to ", " in ", " into ", " as ", " -> "] {

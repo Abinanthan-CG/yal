@@ -2589,6 +2589,10 @@ unsafe fn hide_palette_window(state_ptr: *mut State, restore_previous: bool) {
     }
     (*state_ptr).hiding = false;
     let _ = AllowSetForegroundWindow(ASFW_ANY);
+    // Release heavy D2D render target + cached GPU bitmaps while hidden in the tray
+    // (`ensure_renderer` recreates seamlessly on next reveal via the shared factories).
+    (*state_ptr).renderer = None;
+    crate::d2d_shared::trim_idle_working_set();
 }
 
 /// Reliably promotes a non-topmost YAL window (such as Settings or Onboarding)

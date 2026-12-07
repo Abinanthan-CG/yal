@@ -59,6 +59,8 @@ pub struct SearchProfile {
     pub subtitle: Option<SearchText>,
     /// Match to appear, never to rank.
     pub keywords: Vec<SearchText>,
+    /// Union of all unit masks across `title`, `alternate_titles`, `subtitle`, and `keywords`.
+    combined_mask: u64,
 }
 
 impl SearchProfile {
@@ -70,7 +72,14 @@ impl SearchProfile {
             alternate_titles: Vec::new(),
             subtitle: None,
             keywords: Vec::new(),
+            combined_mask: 0,
         }
+    }
+
+    /// Bitwise OR of all non-separator unit masks across every field in this profile.
+    #[inline]
+    pub fn combined_mask(&self) -> u64 {
+        self.combined_mask
     }
 }
 
@@ -108,11 +117,23 @@ impl EntryNaming {
             keywords.push(subtitle.joined_with(&title));
         }
 
+        let mut combined_mask = title.mask();
+        for alt in &alternates {
+            combined_mask |= alt.mask();
+        }
+        if let Some(sub) = &subtitle {
+            combined_mask |= sub.mask();
+        }
+        for kw in &keywords {
+            combined_mask |= kw.mask();
+        }
+
         SearchProfile {
             title,
             alternate_titles: alternates,
             subtitle,
             keywords,
+            combined_mask,
         }
     }
 

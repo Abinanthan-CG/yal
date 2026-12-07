@@ -1061,6 +1061,7 @@ unsafe fn wizard_wnd_proc_inner(
                 (*raw).freed_by_destroy.set(true);
                 drop(Box::from_raw(raw));
             }
+            crate::d2d_shared::trim_idle_working_set();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),

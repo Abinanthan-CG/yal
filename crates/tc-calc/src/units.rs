@@ -395,6 +395,11 @@ pub fn knows(name: &str) -> bool {
     by_name(name).is_some()
 }
 
+/// Iterator over all registered unit keys in the static table.
+pub(crate) fn table_keys() -> impl Iterator<Item = &'static str> {
+    table().keys().map(String::as_str)
+}
+
 /// Builds the table, as upstream's `CalcUnitCatalog.makeIndex`.
 fn build_table() -> HashMap<String, UnitDef> {
     let mut table: HashMap<String, UnitDef> = HashMap::with_capacity(1024);
@@ -766,18 +771,20 @@ pub fn parse_conversion(tokens: &[Token], catalog: &dyn Catalog) -> Option<Conve
     let Token::Ident(to_name) = &tokens[tokens.len() - 1] else {
         return None;
     };
-    let to = catalog.unit_definition(to_name)?;
     let Token::Ident(from_name) = &tokens[tokens.len() - 3] else {
         return None;
     };
-    let from = catalog.unit_definition(from_name)?;
-
+    if !catalog.has_unit(to_name) || !catalog.has_unit(from_name) {
+        return None;
+    }
     let value_tokens = &tokens[..tokens.len() - 3];
     let input = if value_tokens.is_empty() {
         1.0
     } else {
         scalar(value_tokens)?
     };
+    let to = catalog.unit_definition(to_name)?;
+    let from = catalog.unit_definition(from_name)?;
 
     if from.category != to.category && reciprocal(&from, &to) {
         let output = reciprocal_value(input, &from, &to)?;
@@ -817,10 +824,13 @@ pub fn parse_unit_pair_conversion(
     let Token::Ident(from_name) = &tokens[0] else {
         return None;
     };
-    let from = catalog.unit_definition(from_name)?;
     let Token::Ident(to_name) = &tokens[1] else {
         return None;
     };
+    if !catalog.has_unit(from_name) || !catalog.has_unit(to_name) {
+        return None;
+    }
+    let from = catalog.unit_definition(from_name)?;
     let to = catalog.unit_definition(to_name)?;
     if from.category != to.category {
         return None;
@@ -864,14 +874,14 @@ pub fn parse_bare_conversion(tokens: &[Token], catalog: &dyn Catalog) -> Option<
     let Token::Ident(from_name) = &tokens[tokens.len() - 1] else {
         return None;
     };
-    if matches!(from_name.as_str(), "c" | "f" | "k") {
+    if matches!(from_name.as_str(), "c" | "f" | "k") || !catalog.has_unit(from_name) {
         return None;
     }
+    let value_tokens = &tokens[..tokens.len() - 1];
+    let input = scalar(value_tokens)?;
     let from = catalog.unit_definition(from_name)?;
     let (target, compound) = auto_target(&from.symbol)?;
     let to = catalog.unit_definition(target)?;
-    let value_tokens = &tokens[..tokens.len() - 1];
-    let input = scalar(value_tokens)?;
     let output = convert(input, &from, &to);
     if !output.is_finite() {
         return None;
@@ -972,12 +982,15 @@ fn target_name(tokens: &[Token]) -> String {
 ///
 /// `1.75 m to feet and inches` is one amount told in feet and inches.
 pub fn parse_mixed_conversion(tokens: &[Token], catalog: &dyn Catalog) -> Option<CalcResult> {
-    for index in 0..tokens.len() {
+    if tokens.len() < 5 {
+        return None;
+    }
+    for index in 2..tokens.len() {
         if !is_connector(&tokens[index]) {
             continue;
         }
         let target = &tokens[index + 1..];
-        if target.is_empty() {
+        if target.len() < 2 {
             continue;
         }
         let Some(pair) = crate::mixed_units::pair(catalog, &target_name(target)) else {
@@ -1025,6 +1038,9 @@ pub fn evaluate(tokens: &[Token], query: &str, catalog: &dyn Catalog) -> Option<
     if let Some(result) = parse_mixed_conversion(tokens, catalog) {
         return Some(result);
     }
+    if catalog.is_standard_catalog() {
+        return eval_standard_conversion_fast(tokens, query, catalog);
+    }
     if let Some(parse) = parse_conversion(tokens, catalog) {
         return Some(conversion_card(parse, query));
     }
@@ -1032,6 +1048,124 @@ pub fn evaluate(tokens: &[Token], query: &str, catalog: &dyn Catalog) -> Option<
         return Some(conversion_card(parse, query));
     }
     parse_bare_conversion(tokens, catalog).map(|c| bare_card(&c))
+}
+
+/// Zero-clone unit conversion evaluator for standard catalogs (`FullCatalog` / `UnitCatalog`).
+fn eval_standard_conversion_fast(
+    tokens: &[Token],
+    query: &str,
+    catalog: &dyn Catalog,
+) -> Option<CalcResult> {
+    // 1. `<expr> <from_unit> (to|in|as|into|->) <to_unit>`
+    if tokens.len() >= 3 && is_connector(&tokens[tokens.len() - 2]) {
+        if let (Token::Ident(from_name), Token::Ident(to_name)) =
+            (&tokens[tokens.len() - 3], &tokens[tokens.len() - 1])
+        {
+            if let (Some(from), Some(to)) = (catalog.unit_ref(from_name), catalog.unit_ref(to_name))
+            {
+                let value_tokens = &tokens[..tokens.len() - 3];
+                let input = if value_tokens.is_empty() {
+                    1.0
+                } else {
+                    scalar(value_tokens)?
+                };
+                return make_conversion_card(input, from, to, query);
+            }
+        }
+        return None;
+    }
+
+    // 2. `<from_unit> <to_unit>` pair conversion
+    if tokens.len() == 2 {
+        if let (Token::Ident(from_name), Token::Ident(to_name)) = (&tokens[0], &tokens[1]) {
+            if let (Some(from), Some(to)) = (catalog.unit_ref(from_name), catalog.unit_ref(to_name))
+            {
+                if from.category == to.category {
+                    let output = convert(1.0, from, to);
+                    if output.is_finite() {
+                        return Some(CalcResult::with_badges(
+                            format!("1 {}", from.symbol),
+                            &from.name,
+                            &to.name,
+                            Payload::measurement(output, to),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. `<scalar> <from_unit>` bare conversion
+    if tokens.len() >= 2 {
+        if let Token::Ident(from_name) = &tokens[tokens.len() - 1] {
+            if !matches!(from_name.as_str(), "c" | "f" | "k") {
+                if let Some(from) = catalog.unit_ref(from_name) {
+                    let (target, compound) = auto_target(&from.symbol)?;
+                    let to = catalog.unit_ref(target)?;
+                    let input = scalar(&tokens[..tokens.len() - 1])?;
+                    let output = convert(input, from, to);
+                    if output.is_finite() {
+                        let payload = if compound {
+                            let text = Formatter::compound_feet_inches(output);
+                            Payload::Value {
+                                display: text.clone(),
+                                copy_text: text,
+                            }
+                        } else {
+                            Payload::measurement(output, to)
+                        };
+                        return Some(CalcResult::with_badges(
+                            format!("{} {}", Formatter::display(input), from.symbol),
+                            &from.name,
+                            &to.name,
+                            payload,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub(crate) fn make_conversion_card(
+    input: f64,
+    from: &UnitDef,
+    to: &UnitDef,
+    query: &str,
+) -> Option<CalcResult> {
+    if from.category != to.category && reciprocal(from, to) {
+        let output = reciprocal_value(input, from, to)?;
+        return Some(CalcResult::with_badges(
+            format!("{} {}", Formatter::display(input), from.symbol),
+            &from.name,
+            &to.name,
+            Payload::measurement(output, to),
+        ));
+    }
+    if from.category != to.category {
+        return Some(CalcResult::new(
+            query.to_string(),
+            Payload::Error {
+                message: format!(
+                    "Cannot convert {} to {}.",
+                    from.category.display_name(),
+                    to.category.display_name()
+                ),
+            },
+        ));
+    }
+    let output = convert(input, from, to);
+    if !output.is_finite() {
+        return None;
+    }
+    Some(CalcResult::with_badges(
+        format!("{} {}", Formatter::display(input), from.symbol),
+        &from.name,
+        &to.name,
+        Payload::measurement(output, to),
+    ))
 }
 
 /// The catalog of the calculator, with the units in it.
@@ -1071,6 +1205,18 @@ impl Catalog for UnitCatalog {
 
     fn unit_ref(&self, name: &str) -> Option<&'static UnitDef> {
         by_name(name)
+    }
+
+    fn has_unit(&self, name: &str) -> bool {
+        knows(name)
+    }
+
+    fn has_currency(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn is_standard_catalog(&self) -> bool {
+        true
     }
 }
 

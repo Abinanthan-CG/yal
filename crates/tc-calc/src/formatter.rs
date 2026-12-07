@@ -23,14 +23,34 @@ impl Formatter {
     ///
     /// The spacing is collapsed and the operators are shown with their pretty glyphs.
     pub fn expression(query: &str) -> String {
-        Self::collapsed(query).replace('*', "×").replace('/', "÷")
+        let mut out = String::with_capacity(query.len() + 4);
+        for word in query.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            for ch in word.chars() {
+                match ch {
+                    '*' => out.push('×'),
+                    '/' => out.push('÷'),
+                    other => out.push(other),
+                }
+            }
+        }
+        out
     }
 
     /// The query with its spacing collapsed, as upstream's `CalcResult.phrase` shows it.
     ///
     /// The operators keep the glyphs they were typed with.
     pub fn collapsed(query: &str) -> String {
-        query.split_whitespace().collect::<Vec<&str>>().join(" ")
+        let mut out = String::with_capacity(query.len());
+        for word in query.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+        out
     }
 
     /// The human-facing form of a number, as upstream's `CalcFormatter.display`.
@@ -204,6 +224,18 @@ fn format_g(value: f64, precision: usize) -> String {
         };
     }
     let places = if precision == 0 { 1 } else { precision };
+    // Fast path for normal-range floats not near a power-of-10 rounding boundary.
+    let abs = value.abs();
+    if (1e-4..1e10).contains(&abs) {
+        if let Some(exp) = fast_log10_floor_safe(abs) {
+            if (places as i32) > exp && exp >= -4 {
+                let decimals = (places as i32 - 1 - exp) as usize;
+                let mut formatted = format!("{value:.decimals$}");
+                trim_trailing_zeros_in_place(&mut formatted);
+                return formatted;
+            }
+        }
+    }
     // The exponent the value takes in `%e` style with `places - 1` fractional digits.
     let exponential = format!("{value:.places$e}", places = places - 1);
     let (mantissa, exponent) = exponential
@@ -212,12 +244,52 @@ fn format_g(value: f64, precision: usize) -> String {
     let exponent: i32 = exponent.parse().unwrap_or(0);
     if places as i32 > exponent && exponent >= -4 {
         let decimals = (places as i32 - 1 - exponent) as usize;
-        trim_trailing_zeros(&format!("{value:.decimals$}"))
+        let mut formatted = format!("{value:.decimals$}");
+        trim_trailing_zeros_in_place(&mut formatted);
+        formatted
     } else {
         let mantissa = trim_trailing_zeros(mantissa);
         let sign = if exponent < 0 { '-' } else { '+' };
         format!("{mantissa}e{sign}{:02}", exponent.abs())
     }
+}
+
+/// Returns `Some(floor(log10(abs)))` when `abs` is safely away from a power-of-10
+/// boundary where 10-significant-digit rounding could increment the exponent.
+#[inline]
+fn fast_log10_floor_safe(abs: f64) -> Option<i32> {
+    const POW10: [(f64, f64, i32); 14] = [
+        (1e-4, 1e-3 * 0.999_999_99, -4),
+        (1e-3, 1e-2 * 0.999_999_99, -3),
+        (1e-2, 1e-1 * 0.999_999_99, -2),
+        (1e-1, 1.0 * 0.999_999_99, -1),
+        (1.0, 10.0 * 0.999_999_99, 0),
+        (10.0, 100.0 * 0.999_999_99, 1),
+        (100.0, 1e3 * 0.999_999_99, 2),
+        (1e3, 1e4 * 0.999_999_99, 3),
+        (1e4, 1e5 * 0.999_999_99, 4),
+        (1e5, 1e6 * 0.999_999_99, 5),
+        (1e6, 1e7 * 0.999_999_99, 6),
+        (1e7, 1e8 * 0.999_999_99, 7),
+        (1e8, 1e9 * 0.999_999_99, 8),
+        (1e9, 1e10 * 0.999_999_99, 9),
+    ];
+    for &(lo, hi_safe, exp) in &POW10 {
+        if abs >= lo && abs < hi_safe {
+            return Some(exp);
+        }
+    }
+    None
+}
+
+/// Drops trailing zeros and trailing decimal point in place without allocating.
+fn trim_trailing_zeros_in_place(text: &mut String) {
+    if !text.contains('.') {
+        return;
+    }
+    let trimmed = text.trim_end_matches('0');
+    let new_len = trimmed.strip_suffix('.').unwrap_or(trimmed).len();
+    text.truncate(new_len);
 }
 
 /// Drops the trailing zeros of a formatted number, and the point when it is left alone.

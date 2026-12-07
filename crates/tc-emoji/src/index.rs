@@ -22,16 +22,43 @@ struct FoldedEntry {
 
 impl FoldedEntry {
     fn new(entry: &EmojiEntry) -> Self {
+        let name = Candidate::new(&entry.name);
+        let keywords = Candidate::new(&entry.keywords);
+        let keyword_list: Vec<Candidate> = entry
+            .keyword_list()
+            .into_iter()
+            .map(Candidate::new)
+            .collect();
         Self {
-            name: Candidate::new(&entry.name),
-            keywords: Candidate::new(&entry.keywords),
-            keyword_list: entry
-                .keyword_list()
-                .into_iter()
-                .map(Candidate::new)
-                .collect(),
+            name,
+            keywords,
+            keyword_list,
         }
     }
+
+    fn pair_mask(&self) -> u64 {
+        let mut mask = word_pair_mask(self.name.text());
+        for kw in &self.keyword_list {
+            mask |= word_pair_mask(kw.text());
+        }
+        mask
+    }
+}
+
+/// 64-bit ordered byte-pair presence mask within a single candidate string.
+#[inline]
+fn word_pair_mask(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut mask = 0u64;
+    for i in 0..bytes.len() {
+        let b1 = bytes[i];
+        let h1 = u32::from(b1).wrapping_mul(31);
+        for &b2 in &bytes[i + 1..] {
+            let h = (h1 ^ u32::from(b2).wrapping_mul(13)) & 63;
+            mask |= 1u64 << h;
+        }
+    }
+    mask
 }
 
 /// The parsed catalog: the sections in display order, and the search.
@@ -41,6 +68,8 @@ pub struct EmojiIndex {
     category_sections: Vec<(EmojiCategory, Vec<EmojiEntry>)>,
     by_glyph: HashMap<String, EmojiEntry>,
     folded_entries: Vec<FoldedEntry>,
+    combined_masks: Vec<u64>,
+    pair_masks: Vec<u64>,
 }
 
 impl EmojiIndex {
@@ -52,7 +81,12 @@ impl EmojiIndex {
     /// Loads a catalog from a table in upstream's format.
     pub fn load_raw(raw: &str) -> EmojiIndex {
         let entries = EmojiCatalog::parse(raw);
-        let folded_entries = entries.iter().map(FoldedEntry::new).collect();
+        let folded_entries: Vec<FoldedEntry> = entries.iter().map(FoldedEntry::new).collect();
+        let combined_masks: Vec<u64> = folded_entries
+            .iter()
+            .map(|f| f.name.mask() | f.keywords.mask())
+            .collect();
+        let pair_masks: Vec<u64> = folded_entries.iter().map(FoldedEntry::pair_mask).collect();
         let mut grouped: Vec<(EmojiCategory, Vec<EmojiEntry>)> = Vec::new();
         for entry in &entries {
             match grouped
@@ -82,6 +116,8 @@ impl EmojiIndex {
             category_sections,
             by_glyph,
             folded_entries,
+            combined_masks,
+            pair_masks,
         }
     }
 
@@ -109,48 +145,76 @@ impl EmojiIndex {
         frequent: &FrequentEmojiStore,
         limit: usize,
     ) -> Vec<&EmojiEntry> {
-        let trimmed = fuzzy::normalized(query);
-        let trimmed = trimmed.trim();
-        let trimmed =
-            if trimmed.chars().count() > 2 && trimmed.starts_with(':') && trimmed.ends_with(':') {
-                let inner: String = trimmed
-                    .chars()
-                    .skip(1)
-                    .take(trimmed.chars().count() - 2)
-                    .collect();
-                inner
-            } else {
-                trimmed.to_string()
-            };
-        let words: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
-        let joined = words.join(" ");
-        if joined.is_empty() || limit == 0 {
+        if limit == 0 {
             return Vec::new();
         }
-        let query = Query::new(&joined);
-        let terms: Vec<String> = if words.len() > 1 { words } else { Vec::new() };
-
-        let frequent_glyphs = frequent.top(FREQUENCY_LIMIT);
-        let frecency: HashMap<&str, i64> = frequent_glyphs
-            .iter()
-            .enumerate()
-            .map(|(index, glyph)| (glyph.as_str(), (FREQUENCY_LIMIT - index) as i64))
-            .collect();
+        let folded_q = fuzzy::normalized(query);
+        let trimmed = folded_q.trim();
+        let trimmed = if trimmed.len() > 2
+            && trimmed.starts_with(':')
+            && trimmed.ends_with(':')
+            && trimmed[1..trimmed.len() - 1].chars().next().is_some()
+        {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed
+        };
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let joined_buf: String;
+        let joined_str: &str = if words.len() == 1 {
+            words[0]
+        } else {
+            joined_buf = words.join(" ");
+            &joined_buf
+        };
+        let query = Query::new(joined_str);
+        let terms: &[&str] = if words.len() > 1 { &words } else { &[] };
+        let query_nonspace_mask = query.nonspace_mask();
+        let query_pair_mask = if terms.is_empty() {
+            word_pair_mask(query.text())
+        } else {
+            0
+        };
 
         let mut scored: Vec<(i64, usize, &EmojiEntry)> = Vec::new();
-        for (order, entry) in self.entries.iter().enumerate() {
-            let Some(text_score) = text_score(&query, &terms, &self.folded_entries[order]) else {
+        for order in 0..self.entries.len() {
+            if (self.combined_masks[order] & query_nonspace_mask) != query_nonspace_mask {
+                continue;
+            }
+            if (self.pair_masks[order] & query_pair_mask) != query_pair_mask {
+                continue;
+            }
+            let folded = &self.folded_entries[order];
+            let Some(score) = text_score(&query, terms, folded) else {
                 continue;
             };
-            let score = text_score + frecency.get(entry.glyph.as_str()).copied().unwrap_or(0);
-            scored.push((score, order, entry));
+            scored.push((score, order, &self.entries[order]));
         }
-        scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        scored
-            .into_iter()
-            .take(limit)
-            .map(|(_, _, entry)| entry)
-            .collect()
+
+        if !scored.is_empty() && !frequent.records().is_empty() {
+            let frequent_glyphs = frequent.top_borrowed(FREQUENCY_LIMIT);
+            if !frequent_glyphs.is_empty() {
+                for (score, _, entry) in &mut scored {
+                    let glyph = entry.glyph.as_str();
+                    if let Some(idx) = frequent_glyphs.iter().position(|&g| g == glyph) {
+                        *score += (FREQUENCY_LIMIT - idx) as i64;
+                    }
+                }
+            }
+        }
+
+        let cmp = |left: &(i64, usize, &EmojiEntry), right: &(i64, usize, &EmojiEntry)| {
+            right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1))
+        };
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit - 1, cmp);
+            scored.truncate(limit);
+        }
+        scored.sort_unstable_by(cmp);
+        scored.into_iter().map(|(_, _, entry)| entry).collect()
     }
 }
 
@@ -166,9 +230,17 @@ const NAME_WORDS_SCORE: i64 = 60_000;
 const MIXED_WORDS_SCORE: i64 = 50_000;
 
 /// The score of one entry for one query.
-fn text_score(query: &Query, terms: &[String], folded: &FoldedEntry) -> Option<i64> {
+fn text_score(query: &Query, terms: &[&str], folded: &FoldedEntry) -> Option<i64> {
+    let q_mask = query.mask();
+    let name_has_mask = (folded.name.mask() & q_mask) == q_mask;
+    let kw_has_mask =
+        !folded.keyword_list.is_empty() && (folded.keywords.mask() & q_mask) == q_mask;
+    if terms.is_empty() && !name_has_mask && !kw_has_mask {
+        return None;
+    }
+
     let mut name_only = true;
-    for term in terms {
+    for &term in terms {
         if contains_word_start(term, folded.name.text()) {
             continue;
         }
@@ -178,7 +250,11 @@ fn text_score(query: &Query, terms: &[String], folded: &FoldedEntry) -> Option<i
         name_only = false;
     }
 
-    let name_match = fuzzy::match_query(query, &folded.name);
+    let name_match = if name_has_mask {
+        fuzzy::match_query(query, &folded.name)
+    } else {
+        None
+    };
     if let Some(matched) = &name_match {
         if matched.tier == Tier::Exact {
             return Some(fuzzy::raw_score(matched));
@@ -187,7 +263,15 @@ fn text_score(query: &Query, terms: &[String], folded: &FoldedEntry) -> Option<i
     let mut best = name_match.as_ref().map(fuzzy::raw_score);
     if let Some(matched) = &name_match {
         if matched.tier == Tier::Prefix {
-            let next = folded.name.text().chars().nth(matched.query_length);
+            let name_text = folded.name.text();
+            let next = if name_text.is_ascii() {
+                name_text
+                    .as_bytes()
+                    .get(matched.query_length)
+                    .map(|&b| b as char)
+            } else {
+                name_text.chars().nth(matched.query_length)
+            };
             if let Some(next) = next {
                 if !next.is_alphabetic() && !next.is_numeric() {
                     best = Some(LEADING_WORD_SCORE - matched.candidate_length as i64);
@@ -207,10 +291,13 @@ fn text_score(query: &Query, terms: &[String], folded: &FoldedEntry) -> Option<i
         };
         best = Some(best.unwrap_or(i64::MIN).max(base + ordered));
     }
-    if folded.keyword_list.is_empty() || fuzzy::score(query, &folded.keywords).is_none() {
+    if !kw_has_mask {
         return best;
     }
     for keyword in &folded.keyword_list {
+        if (keyword.mask() & q_mask) != q_mask {
+            continue;
+        }
         let Some(matched) = fuzzy::match_query(query, keyword) else {
             continue;
         };

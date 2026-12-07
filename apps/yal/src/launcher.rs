@@ -6,13 +6,13 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tc_apps::Program;
 use tc_calc::{evaluate_with_context, CalcContext, CalcOutcome, ExchangeRates, FullCatalog};
-use tc_commands::catalog::{pane_of, CommandSettings};
+use tc_commands::catalog::{display_name, pane_of, CommandSettings};
 use tc_commands::model::CustomCommand;
 use tc_core::{CommandId, SystemActionId};
 use tc_files::index::Entry as FileEntry;
@@ -21,7 +21,7 @@ use tc_palette::FileType;
 use tc_search::entry_naming::SearchProfile;
 use tc_search::matcher::SearchSensitivity;
 use tc_search::order::{LauncherOrder, Query, Rankable, Signals};
-use tc_search::ranking::LauncherRankingStore;
+use tc_search::ranking::{usage_of, LauncherRankingStore, LauncherUsage};
 
 /// How many results the palette shows at once.
 const LIMIT: usize = 50;
@@ -188,6 +188,147 @@ fn power_tool_row_from_spec(spec: &PowerToolSpec) -> ResultRow {
     }
 }
 
+struct StaticBuiltinCommand {
+    command: CommandId,
+    entry_id: &'static str,
+    name: String,
+    name_lower: String,
+    detail: &'static str,
+}
+
+struct FoldedBuiltinCommand {
+    entry_id: &'static str,
+    name: String,
+    name_lower: String,
+    detail: &'static str,
+}
+
+struct FoldedPowerTool {
+    spec: &'static PowerToolSpec,
+    name_lower: String,
+    detail_lower: String,
+    keywords_lower: Vec<String>,
+}
+
+struct FoldedSystemAction {
+    id: String,
+    name: &'static str,
+    name_lower: String,
+    detail: &'static str,
+    target: &'static str,
+    needs_confirm: bool,
+}
+
+struct FoldedWindowCommand {
+    id: String,
+    name: &'static str,
+    name_lower: String,
+    detail: &'static str,
+    target: &'static str,
+}
+
+fn static_builtin_commands() -> &'static [StaticBuiltinCommand] {
+    static TABLE: OnceLock<Vec<StaticBuiltinCommand>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        CommandId::ALL
+            .into_iter()
+            .filter(|command| AVAILABLE_COMMANDS.contains(command))
+            .map(|command| {
+                let name = display_name(command);
+                let name_lower = name.to_lowercase();
+                let detail = pane_of(command)
+                    .map(|pane| pane.label())
+                    .unwrap_or(COMMAND_SECTION);
+                StaticBuiltinCommand {
+                    command,
+                    entry_id: command.entry_id(),
+                    name,
+                    name_lower,
+                    detail,
+                }
+            })
+            .collect()
+    })
+}
+
+fn build_folded_builtin_commands(settings: &CommandSettings) -> Vec<FoldedBuiltinCommand> {
+    static_builtin_commands()
+        .iter()
+        .filter(|entry| settings.switches.is_listed(entry.command))
+        .map(|entry| {
+            let (name, name_lower) = match settings.row(entry.command).alias {
+                Some(alias) => {
+                    let lower = alias.to_lowercase();
+                    (alias, lower)
+                }
+                None => (entry.name.clone(), entry.name_lower.clone()),
+            };
+            FoldedBuiltinCommand {
+                entry_id: entry.entry_id,
+                name,
+                name_lower,
+                detail: entry.detail,
+            }
+        })
+        .collect()
+}
+
+fn folded_power_tools() -> &'static [FoldedPowerTool] {
+    static TABLE: OnceLock<Vec<FoldedPowerTool>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        POWER_TOOL_COMMANDS
+            .iter()
+            .map(|spec| FoldedPowerTool {
+                spec,
+                name_lower: spec.name.to_lowercase(),
+                detail_lower: spec.detail.to_lowercase(),
+                keywords_lower: spec.keywords.iter().map(|kw| kw.to_lowercase()).collect(),
+            })
+            .collect()
+    })
+}
+
+fn folded_system_actions() -> &'static [FoldedSystemAction] {
+    static TABLE: OnceLock<Vec<FoldedSystemAction>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        SystemActionId::ALL
+            .into_iter()
+            .map(|action| {
+                let name = action.english_name();
+                FoldedSystemAction {
+                    id: format!("{SYSTEM_ACTION_PREFIX}{}", action.as_str()),
+                    name,
+                    name_lower: name.to_lowercase(),
+                    detail: action.category().label(),
+                    target: action.as_str(),
+                    needs_confirm: action.confirmation() != tc_core::SystemActionConfirmation::None,
+                }
+            })
+            .collect()
+    })
+}
+
+fn folded_window_commands() -> &'static [FoldedWindowCommand] {
+    static TABLE: OnceLock<Vec<FoldedWindowCommand>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        tc_windows::command::WindowCommandCatalog::all()
+            .into_iter()
+            .map(|command| FoldedWindowCommand {
+                id: format!("{WINDOW_COMMAND_PREFIX}{}", command.id.as_str()),
+                name: command.name,
+                name_lower: command.name.to_lowercase(),
+                detail: command.group.label(),
+                target: command.id.as_str(),
+            })
+            .collect()
+    })
+}
+
+fn system_time_zone() -> &'static jiff::tz::TimeZone {
+    static TZ: OnceLock<jiff::tz::TimeZone> = OnceLock::new();
+    TZ.get_or_init(jiff::tz::TimeZone::system)
+}
+
 /// The built-in commands this build can run.
 ///
 /// The catalogue holds every built-in command; the launcher offers only the
@@ -323,10 +464,108 @@ impl Rankable for Entry {
     }
 }
 
+/// Cached rankable record referencing an entry in `LauncherState::entries`.
+///
+/// Avoids cloning every `Program`, `SearchProfile`, and `Signals` on each
+/// keystroke; usage signals are updated in-place only when the ranking store
+/// mutates, reloads, or the clock advances past the decay refresh window.
+struct CachedRankedEntry {
+    entry_idx: usize,
+    profile: SearchProfile,
+    signals: Signals,
+}
+
+impl Rankable for CachedRankedEntry {
+    fn profile(&self) -> &SearchProfile {
+        &self.profile
+    }
+
+    fn signals(&self) -> &Signals {
+        &self.signals
+    }
+}
+
+/// Learned ranking store paired with its pre-built rankable entry cache.
+struct RankingState {
+    store: LauncherRankingStore,
+    cached_entries: Vec<CachedRankedEntry>,
+    cached_revision: u64,
+    cached_at: f64,
+    dirty: bool,
+}
+
+/// Seconds between periodic frecency-decay refreshes when no visits occurred.
+/// Frecency has a 10-day half-life (864,000 s), so 60 s drift is < 0.005%.
+const RANKING_DECAY_REFRESH_SECS: f64 = 60.0;
+
+impl RankingState {
+    fn new(store: LauncherRankingStore) -> Self {
+        Self {
+            store,
+            cached_entries: Vec::new(),
+            cached_revision: u64::MAX,
+            cached_at: f64::NEG_INFINITY,
+            dirty: true,
+        }
+    }
+
+    fn sync_entries(&mut self, entries: &[Entry], at: f64) {
+        if self.cached_entries.len() != entries.len() {
+            self.cached_entries = entries
+                .iter()
+                .enumerate()
+                .map(|(entry_idx, entry)| CachedRankedEntry {
+                    entry_idx,
+                    profile: entry.profile.clone(),
+                    signals: entry.signals.clone(),
+                })
+                .collect();
+            self.dirty = true;
+        }
+        let rev = self.store.revision();
+        let clock_drifted = (at - self.cached_at).abs() >= RANKING_DECAY_REFRESH_SECS;
+        if !self.dirty && self.cached_revision == rev && (!clock_drifted || self.store.is_empty()) {
+            return;
+        }
+        let visits = self.store.visits();
+        for cached in &mut self.cached_entries {
+            let program_id = &entries[cached.entry_idx].program.id;
+            if let Some(visit) = visits.get(program_id) {
+                cached.signals.usage = usage_of(Some(visit), at);
+            } else if cached.signals.usage.frecency != 1.0
+                || !cached.signals.usage.search_terms.is_empty()
+            {
+                cached.signals.usage = LauncherUsage::unused();
+            }
+        }
+        self.cached_revision = rev;
+        self.cached_at = at;
+        self.dirty = false;
+    }
+}
+
+fn program_result_row(entry: &Entry) -> ResultRow {
+    ResultRow {
+        id: entry.program.id.clone(),
+        name: entry.program.name.clone(),
+        detail: entry
+            .program
+            .publisher
+            .clone()
+            .unwrap_or_else(|| entry.program.source.label().to_string()),
+        kind: "Applications".to_string(),
+        target: entry.program.target.clone(),
+        needs_confirm: false,
+        is_dir: None,
+        arguments: Vec::new(),
+        ..ResultRow::default()
+    }
+}
+
 /// The launcher: the index, and what it has learned.
 pub struct LauncherState {
     entries: Vec<Entry>,
-    ranking: Mutex<LauncherRankingStore>,
+    ranking: Mutex<RankingState>,
     sensitivity: SearchSensitivity,
     /// Whether the window commands are listed in the results. This is the
     /// "Show in launcher" switch, and window management is off until it is
@@ -334,8 +573,12 @@ pub struct LauncherState {
     show_window_commands: AtomicBool,
     /// The built-in commands, and the switches that decide which of them exist.
     commands: CommandSettings,
+    /// Pre-filtered, pre-lowercased built-in commands synchronized with `commands`.
+    folded_commands: Vec<FoldedBuiltinCommand>,
     /// The user's own shell commands.
     custom_commands: Vec<CustomCommand>,
+    /// Pre-lowercased names parallel to `custom_commands`.
+    custom_command_names_lower: Vec<String>,
     /// The file search, when it is on.
     files: Mutex<Option<FileSearch>>,
     /// Whether the files are listed in the launcher. This is the
@@ -376,13 +619,20 @@ impl LauncherState {
                 }
             })
             .collect();
+        let commands = CommandSettings::new();
+        let folded_commands = build_folded_builtin_commands(&commands);
         LauncherState {
             entries,
-            ranking: Mutex::new(LauncherRankingStore::open(ranking_file, now_seconds())),
+            ranking: Mutex::new(RankingState::new(LauncherRankingStore::open(
+                ranking_file,
+                now_seconds(),
+            ))),
             sensitivity: SearchSensitivity::Medium,
             show_window_commands: AtomicBool::new(false),
-            commands: CommandSettings::new(),
+            commands,
+            folded_commands,
             custom_commands: Vec::new(),
+            custom_command_names_lower: Vec::new(),
             files: Mutex::new(None),
             show_files: AtomicBool::new(false),
             rates: Mutex::new(Arc::new(ExchangeRates::bundled())),
@@ -394,7 +644,9 @@ impl LauncherState {
     /// Re-read the persisted learned ranking file from disk (e.g. after restoring a backup).
     pub fn reload_ranking(&self, ranking_file: PathBuf) {
         let loaded = LauncherRankingStore::open(ranking_file, now_seconds());
-        *lock_or_recover(&self.ranking) = loaded;
+        let mut state = lock_or_recover(&self.ranking);
+        state.store = loaded;
+        state.dirty = true;
     }
 
     /// Replace the live currency & crypto exchange-rate snapshot (safe from any thread).
@@ -414,12 +666,20 @@ impl LauncherState {
 
     /// Evaluate a calculator query using the live exchange rates, `rem` base, and `ans`.
     pub fn evaluate_calc(&self, query: &str) -> Option<ResultRow> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
         let rates = Arc::clone(&*lock_or_recover(&self.rates));
-        let calc_ctx = CalcContext::live()
-            .with_rates(Some(rates))
-            .with_rem_px(self.rem_px)
-            .with_last_answer(self.last_calc_answer());
-        calculator_row_with_ctx(query, &calc_ctx)
+        let calc_ctx = CalcContext {
+            now_utc: jiff::Timestamp::now(),
+            local_tz: system_time_zone().clone(),
+            rates: Some(rates),
+            rem_px: self.rem_px,
+            use_24h_clock: false,
+            last_answer: self.last_calc_answer(),
+        };
+        calculator_row_with_ctx(trimmed, &calc_ctx)
     }
 
     /// Configure the CSS `1rem`/`1em` pixel base for the calculator.
@@ -441,11 +701,16 @@ impl LauncherState {
 
     /// The built-in commands, and the switches that decide which of them exist.
     pub fn set_command_settings(&mut self, settings: CommandSettings) {
+        self.folded_commands = build_folded_builtin_commands(&settings);
         self.commands = settings;
     }
 
     /// The user's own shell commands.
     pub fn set_custom_commands(&mut self, commands: Vec<CustomCommand>) {
+        self.custom_command_names_lower = commands
+            .iter()
+            .map(|command| command.name.to_lowercase())
+            .collect();
         self.custom_commands = commands;
     }
 
@@ -515,85 +780,70 @@ impl LauncherState {
             .collect()
     }
 
-    /// The built-in commands whose name the query finds.
+    /// Append built-in commands and native power tools whose name/keywords
+    /// match the pre-lowercased query `wanted`.
     ///
     /// "Commands are actions you can run by name from the launcher." A command
     /// whose feature is off, or whose row checkbox is cleared, is not offered.
-    pub fn command_rows(&self, query: &str) -> Vec<ResultRow> {
-        let wanted = query.trim().to_lowercase();
-        if wanted.is_empty() {
-            return Vec::new();
+    fn extend_command_rows_folded(&self, wanted: &str, rows: &mut Vec<ResultRow>) {
+        for command in &self.folded_commands {
+            if command.name_lower.contains(wanted) {
+                rows.push(ResultRow {
+                    id: command.entry_id.to_string(),
+                    name: command.name.clone(),
+                    detail: command.detail.to_string(),
+                    kind: COMMAND_SECTION.to_string(),
+                    target: command.entry_id.to_string(),
+                    needs_confirm: false,
+                    is_dir: None,
+                    arguments: Vec::new(),
+                    ..ResultRow::default()
+                });
+            }
         }
-        let mut rows: Vec<ResultRow> = CommandId::ALL
-            .into_iter()
-            .filter(|command| AVAILABLE_COMMANDS.contains(command))
-            .filter(|command| self.commands.switches.is_listed(*command))
-            .filter(|command| {
-                self.commands
-                    .name(*command)
-                    .to_lowercase()
-                    .contains(&wanted)
-            })
-            .map(|command| ResultRow {
-                id: command.entry_id().to_string(),
-                name: self.commands.name(command),
-                detail: pane_of(command)
-                    .map(|pane| pane.label().to_string())
-                    .unwrap_or_else(|| COMMAND_SECTION.to_string()),
-                kind: COMMAND_SECTION.to_string(),
-                target: command.entry_id().to_string(),
-                needs_confirm: false,
-                is_dir: None,
-                arguments: Vec::new(),
-                ..ResultRow::default()
-            })
-            .collect();
-        rows.extend(
-            POWER_TOOL_COMMANDS
-                .iter()
-                .filter(|spec| {
-                    spec.name.to_lowercase().contains(&wanted)
-                        || spec.detail.to_lowercase().contains(&wanted)
-                        || spec.keywords.iter().any(|kw| kw.contains(&wanted))
-                })
-                .map(power_tool_row_from_spec),
-        );
-        rows
+        for tool in folded_power_tools() {
+            if tool.name_lower.contains(wanted)
+                || tool.detail_lower.contains(wanted)
+                || tool.keywords_lower.iter().any(|kw| kw.contains(wanted))
+            {
+                rows.push(power_tool_row_from_spec(tool.spec));
+            }
+        }
     }
 
-    /// The user's own commands whose name the query finds.
+    /// Append user custom commands whose name matches the pre-lowercased query `wanted`.
     ///
     /// "Only the command's name is searchable, not the command itself." A
     /// command that is switched off, or taken out of the main search, is not
     /// offered.
-    pub fn custom_command_rows(&self, query: &str) -> Vec<ResultRow> {
-        let wanted = query.trim().to_lowercase();
-        if wanted.is_empty() {
-            return Vec::new();
-        }
-        self.custom_commands
+    fn extend_custom_command_rows_folded(&self, wanted: &str, rows: &mut Vec<ResultRow>) {
+        for (command, name_lower) in self
+            .custom_commands
             .iter()
-            .filter(|command| command.is_enabled && command.shows_in_root_search)
-            .filter(|command| command.name.to_lowercase().contains(&wanted))
-            .map(|command| ResultRow {
-                id: command.entry_id(),
-                name: command.name.clone(),
-                detail: command.command.clone(),
-                kind: CUSTOM_COMMAND_SECTION.to_string(),
-                target: command.entry_id(),
-                needs_confirm: command.requires_confirmation,
-                is_dir: None,
-                arguments: command
-                    .arguments
-                    .iter()
-                    .map(|argument| CommandArgument {
-                        name: argument.name.clone(),
-                        is_optional: argument.is_optional,
-                    })
-                    .collect(),
-                ..ResultRow::default()
-            })
-            .collect()
+            .zip(self.custom_command_names_lower.iter())
+        {
+            if command.is_enabled && command.shows_in_root_search && name_lower.contains(wanted) {
+                let entry_id = command.entry_id();
+                rows.push(ResultRow {
+                    id: entry_id.clone(),
+                    name: command.name.clone(),
+                    detail: command.command.clone(),
+                    kind: CUSTOM_COMMAND_SECTION.to_string(),
+                    target: entry_id,
+                    needs_confirm: command.requires_confirmation,
+                    is_dir: None,
+                    arguments: command
+                        .arguments
+                        .iter()
+                        .map(|argument| CommandArgument {
+                            name: argument.name.clone(),
+                            is_optional: argument.is_optional,
+                        })
+                        .collect(),
+                    ..ResultRow::default()
+                });
+            }
+        }
     }
 
     /// The custom command a row id names.
@@ -621,95 +871,70 @@ impl LauncherState {
 
     /// The rows that match the query, best first.
     pub fn search(&self, query: &str) -> Vec<ResultRow> {
-        let ranking = lock_or_recover(&self.ranking);
-        let at = now_seconds();
-        // The usage is read once for the whole pass, so every row is compared
-        // against the same moment.
-        let entries: Vec<Entry> = self
-            .entries
-            .iter()
-            .map(|entry| {
-                let mut entry = entry.clone();
-                entry.signals.usage = ranking.usage(&entry.program.id, at);
-                entry
-            })
-            .collect();
-        drop(ranking);
+        self.search_inner(query, self.show_files.load(Ordering::Relaxed))
+    }
 
-        let search = Query::new(query);
-        let mut rows: Vec<ResultRow> =
-            LauncherOrder::ranked(&entries, &search, self.sensitivity, LIMIT)
+    fn search_inner(&self, query: &str, include_files: bool) -> Vec<ResultRow> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let search = Query::new(trimmed);
+        let wanted = trimmed.to_lowercase();
+        let mut rows: Vec<ResultRow> = {
+            let mut ranking = lock_or_recover(&self.ranking);
+            ranking.sync_entries(&self.entries, now_seconds());
+            LauncherOrder::ranked(&ranking.cached_entries, &search, self.sensitivity, LIMIT)
                 .into_iter()
-                .map(|entry| ResultRow {
-                    id: entry.program.id.clone(),
-                    name: entry.program.name.clone(),
-                    detail: entry
-                        .program
-                        .publisher
-                        .clone()
-                        .unwrap_or_else(|| entry.program.source.label().to_string()),
-                    kind: "Applications".to_string(),
-                    target: entry.program.target.clone(),
-                    needs_confirm: false,
-                    is_dir: None,
-                    arguments: Vec::new(),
-                    ..ResultRow::default()
-                })
-                .collect();
+                .map(|cached| program_result_row(&self.entries[cached.entry_idx]))
+                .collect()
+        };
         // The calculator's answer comes first: a query that is a calculation is
         // asking for the answer, not for a program.
-        let mut rows = match self.evaluate_calc(query) {
-            Some(row) => {
-                rows.insert(0, row);
-                rows
-            }
-            None => rows,
-        };
+        if let Some(row) = self.evaluate_calc(trimmed) {
+            rows.insert(0, row);
+        }
         // The system actions are matched by their name, and they sit under the
         // applications: a program is what the user is usually looking for.
-        rows.extend(self.system_actions_matching(query));
-        // The window commands come last of all.
-        rows.extend(self.window_commands_matching(query));
+        self.extend_system_actions_folded(&wanted, &mut rows);
+        // The window commands come next.
+        self.extend_window_commands_folded(&wanted, &mut rows);
         // The commands come after the applications, and the user's own commands
         // after the built-in ones.
-        rows.extend(self.command_rows(query));
-        rows.extend(self.custom_command_rows(query));
+        self.extend_command_rows_folded(&wanted, &mut rows);
+        self.extend_custom_command_rows_folded(&wanted, &mut rows);
         // The files come last of all: "It sits below the apps and commands,
         // so return still opens the top result."
-        if self.show_files.load(Ordering::Relaxed) {
-            rows.extend(self.launcher_file_rows(query));
+        if include_files {
+            rows.extend(self.launcher_file_rows(trimmed));
         }
         rows
     }
 
-    /// The window commands whose name the query finds.
+    /// Append window commands whose name matches the pre-lowercased query `wanted`.
     ///
     /// The query has to appear in the name as a whole, the way the system
     /// actions are found: "left" finds "Left Half" and "Top Left Quarter",
     /// and "lhf" finds nothing at all.
-    pub fn window_commands_matching(&self, query: &str) -> Vec<ResultRow> {
+    fn extend_window_commands_folded(&self, wanted: &str, rows: &mut Vec<ResultRow>) {
         if !self.show_window_commands.load(Ordering::Relaxed) {
-            return Vec::new();
+            return;
         }
-        let wanted = query.trim().to_lowercase();
-        if wanted.is_empty() {
-            return Vec::new();
+        for command in folded_window_commands() {
+            if command.name_lower.contains(wanted) {
+                rows.push(ResultRow {
+                    id: command.id.clone(),
+                    name: command.name.to_string(),
+                    detail: command.detail.to_string(),
+                    kind: WINDOW_COMMAND_SECTION.to_string(),
+                    target: command.target.to_string(),
+                    needs_confirm: false,
+                    is_dir: None,
+                    arguments: Vec::new(),
+                    ..ResultRow::default()
+                });
+            }
         }
-        tc_windows::command::WindowCommandCatalog::all()
-            .into_iter()
-            .filter(|command| command.name.to_lowercase().contains(&wanted))
-            .map(|command| ResultRow {
-                id: format!("{WINDOW_COMMAND_PREFIX}{}", command.id.as_str()),
-                name: command.name.to_string(),
-                detail: command.group.label().to_string(),
-                kind: WINDOW_COMMAND_SECTION.to_string(),
-                target: command.id.as_str().to_string(),
-                needs_confirm: false,
-                is_dir: None,
-                arguments: Vec::new(),
-                ..ResultRow::default()
-            })
-            .collect()
     }
 
     /// The window command a row id names, if it names one.
@@ -718,31 +943,27 @@ impl LauncherState {
         tc_windows::command::WindowCommandId::parse(rest)
     }
 
-    /// The system actions whose name the query finds.
+    /// Append system actions whose name matches the pre-lowercased query `wanted`.
     ///
     /// The query has to appear in the name as a whole, so a system action is
     /// found by a word of its name and not by scattered letters: "lock" finds
     /// "Lock Screen", and "vsc" finds no action at all.
-    pub fn system_actions_matching(&self, query: &str) -> Vec<ResultRow> {
-        let wanted = query.trim().to_lowercase();
-        if wanted.is_empty() {
-            return Vec::new();
+    fn extend_system_actions_folded(&self, wanted: &str, rows: &mut Vec<ResultRow>) {
+        for action in folded_system_actions() {
+            if action.name_lower.contains(wanted) {
+                rows.push(ResultRow {
+                    id: action.id.clone(),
+                    name: action.name.to_string(),
+                    detail: action.detail.to_string(),
+                    kind: SYSTEM_ACTION_SECTION.to_string(),
+                    target: action.target.to_string(),
+                    needs_confirm: action.needs_confirm,
+                    is_dir: None,
+                    arguments: Vec::new(),
+                    ..ResultRow::default()
+                });
+            }
         }
-        SystemActionId::ALL
-            .into_iter()
-            .filter(|action| action.english_name().to_lowercase().contains(&wanted))
-            .map(|action| ResultRow {
-                id: format!("{SYSTEM_ACTION_PREFIX}{}", action.as_str()),
-                name: action.english_name().to_string(),
-                detail: action.category().label().to_string(),
-                kind: SYSTEM_ACTION_SECTION.to_string(),
-                target: action.as_str().to_string(),
-                needs_confirm: action.confirmation() != tc_core::SystemActionConfirmation::None,
-                is_dir: None,
-                arguments: Vec::new(),
-                ..ResultRow::default()
-            })
-            .collect()
     }
 
     /// The system action a row id names, if it names one.
@@ -756,21 +977,7 @@ impl LauncherState {
     /// and Windows Settings items). Used for alias-matched entries.
     pub fn row_for_entry_id(&self, id: &str) -> Option<ResultRow> {
         if let Some(entry) = self.entries.iter().find(|entry| entry.program.id == id) {
-            return Some(ResultRow {
-                id: entry.program.id.clone(),
-                name: entry.program.name.clone(),
-                detail: entry
-                    .program
-                    .publisher
-                    .clone()
-                    .unwrap_or_else(|| entry.program.source.label().to_string()),
-                kind: "Applications".to_string(),
-                target: entry.program.target.clone(),
-                needs_confirm: false,
-                is_dir: None,
-                arguments: Vec::new(),
-                ..ResultRow::default()
-            });
+            return Some(program_result_row(entry));
         }
         if let Some(action) = Self::system_action_of(id) {
             return Some(ResultRow {
@@ -860,43 +1067,18 @@ impl LauncherState {
     /// Learn that the user opened an entry by a query.
     pub fn remember(&self, id: &str, query: &str) {
         let mut ranking = lock_or_recover(&self.ranking);
-        ranking.visit(id, Some(query), now_seconds());
-        let _ = ranking.save();
+        ranking.store.visit(id, Some(query), now_seconds());
+        let _ = ranking.store.save();
     }
 
     /// The rows with nothing typed: what the user opens most, then the rest.
     pub fn suggestions(&self) -> Vec<ResultRow> {
-        let ranking = lock_or_recover(&self.ranking);
-        let at = now_seconds();
-        let entries: Vec<Entry> = self
-            .entries
-            .iter()
-            .map(|entry| {
-                let mut entry = entry.clone();
-                entry.signals.usage = ranking.usage(&entry.program.id, at);
-                entry
-            })
-            .collect();
-        drop(ranking);
-
-        LauncherOrder::by_usage(&entries)
+        let mut ranking = lock_or_recover(&self.ranking);
+        ranking.sync_entries(&self.entries, now_seconds());
+        LauncherOrder::by_usage(&ranking.cached_entries)
             .into_iter()
             .take(LIMIT)
-            .map(|entry| ResultRow {
-                id: entry.program.id.clone(),
-                name: entry.program.name.clone(),
-                detail: entry
-                    .program
-                    .publisher
-                    .clone()
-                    .unwrap_or_else(|| entry.program.source.label().to_string()),
-                kind: "Applications".to_string(),
-                target: entry.program.target.clone(),
-                needs_confirm: false,
-                is_dir: None,
-                arguments: Vec::new(),
-                ..ResultRow::default()
-            })
+            .map(|cached| program_result_row(&self.entries[cached.entry_idx]))
             .collect()
     }
 }

@@ -441,21 +441,20 @@ impl SettingsViewState {
         )
     }
 
-    pub fn sidebar_item_rects() -> Vec<(SettingsCategory, DipRect)> {
+    fn sidebar_item_rects_array() -> [(SettingsCategory, DipRect); 6] {
         let start_y = TITLEBAR_HEIGHT_DIP + 60.0;
         let item_h = 34.0_f32;
         let gap = 3.0_f32;
-        SettingsCategory::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, &cat)| {
-                let y = start_y + i as f32 * (item_h + gap);
-                (
-                    cat,
-                    DipRect::xywh(12.0, y, SIDEBAR_WIDTH_DIP - 24.0, item_h),
-                )
-            })
-            .collect()
+        let w = SIDEBAR_WIDTH_DIP - 24.0;
+        std::array::from_fn(|i| {
+            let cat = SettingsCategory::ALL[i];
+            let y = start_y + i as f32 * (item_h + gap);
+            (cat, DipRect::xywh(12.0, y, w, item_h))
+        })
+    }
+
+    pub fn sidebar_item_rects() -> Vec<(SettingsCategory, DipRect)> {
+        Self::sidebar_item_rects_array().to_vec()
     }
 
     /// Build the exact content-pane layout for the active category (or global search query).
@@ -464,21 +463,37 @@ impl SettingsViewState {
         let pad_x = 24.0_f32;
         let content_x = vp.left + pad_x;
         let content_w = vp.width() - pad_x * 2.0 - 8.0; // leave 8px breathing room for overlay scrollbar
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let trimmed = self.search_query.trim();
+        let q: std::borrow::Cow<'_, str> = if trimmed.is_empty()
+            || (trimmed.is_ascii() && !trimmed.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            std::borrow::Cow::Borrowed(trimmed)
+        } else {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        };
+        let q_ref = q.as_ref();
+        let q_is_ascii = q_ref.is_ascii();
 
-        let mut out = ContentLayout::default();
+        let mut out = ContentLayout {
+            blocks: Vec::with_capacity(8),
+            hits: Vec::with_capacity(24),
+            edit_slots: Vec::new(),
+            content_height: 0.0,
+        };
         let mut y = 18.0_f32;
 
         let matches_query = |haystack: &str| -> bool {
-            if q.is_empty() {
+            if q_ref.is_empty() {
                 true
+            } else if q_is_ascii {
+                contains_ascii_ci(haystack, q_ref)
             } else {
-                haystack.to_ascii_lowercase().contains(&q)
+                haystack.to_ascii_lowercase().contains(q_ref)
             }
         };
 
-        let show_cat = |cat: SettingsCategory| -> bool { q.is_empty() && self.category == cat };
-        let searching = !q.is_empty();
+        let show_cat = |cat: SettingsCategory| -> bool { q_ref.is_empty() && self.category == cat };
+        let searching = !q_ref.is_empty();
 
         // ---------------- 1. GENERAL ----------------
         if show_cat(SettingsCategory::General)
@@ -685,10 +700,26 @@ impl SettingsViewState {
         }
 
         {
-            let mut rows = Vec::new();
+            let show_hotkeys = show_cat(SettingsCategory::Hotkeys);
+            let mut rows = if show_hotkeys {
+                Vec::with_capacity(self.snapshot.action_hotkeys.len())
+            } else {
+                Vec::new()
+            };
+            let q_has_space = searching && q_ref.as_bytes().contains(&b' ');
+            let kw_match = searching && matches_query("hotkey shortcut");
             for entry in &self.snapshot.action_hotkeys {
-                let hay = format!("{} {} hotkey shortcut", entry.label, entry.shortcut);
-                if show_cat(SettingsCategory::Hotkeys) || (searching && matches_query(&hay)) {
+                let matched = show_hotkeys
+                    || (searching
+                        && (kw_match
+                            || matches_query(&entry.label)
+                            || matches_query(&entry.shortcut)
+                            || (q_has_space
+                                && matches_query(&format!(
+                                    "{} {} hotkey shortcut",
+                                    entry.label, entry.shortcut
+                                )))));
+                if matched {
                     let is_rec = matches!(
                         &self.recording,
                         Some(SettingsRecordingTarget::Command { entry_id, .. })
@@ -1181,7 +1212,7 @@ impl SettingsViewState {
         if Self::sidebar_search_rect().contains(x, y) {
             return Some(SettingsHitTarget::SidebarSearchFocus);
         }
-        for (cat, rect) in Self::sidebar_item_rects() {
+        for (cat, rect) in Self::sidebar_item_rects_array() {
             if rect.contains(x, y) {
                 return Some(SettingsHitTarget::SidebarCategory(cat));
             }
@@ -1286,13 +1317,10 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
             } => {
                 let seg_h = 26.0_f32;
                 let outer_pad = 3.0_f32;
-                let widths: Vec<f32> = options
-                    .iter()
-                    .map(|(lbl, _)| (lbl.chars().count() as f32 * 6.8 + 16.0).clamp(44.0, 112.0))
-                    .collect();
-                let total_w: f32 = widths.iter().sum::<f32>()
-                    + outer_pad * 2.0
-                    + (options.len().saturating_sub(1) as f32 * 2.0);
+                let mut total_w = outer_pad * 2.0 + (options.len().saturating_sub(1) as f32 * 2.0);
+                for (lbl, _) in &options {
+                    total_w += (lbl.chars().count() as f32 * 6.8 + 16.0).clamp(44.0, 112.0);
+                }
                 let outer = DipRect::xywh(
                     right_edge - total_w,
                     mid_y - (seg_h + 6.0) * 0.5,
@@ -1301,7 +1329,8 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
                 );
                 let mut cx = outer.left + outer_pad;
                 let mut built = Vec::with_capacity(options.len());
-                for ((lbl, ev), sw) in options.into_iter().zip(widths) {
+                for (lbl, ev) in options {
+                    let sw = (lbl.chars().count() as f32 * 6.8 + 16.0).clamp(44.0, 112.0);
                     let sr = DipRect::xywh(cx, outer.top + outer_pad, sw, seg_h);
                     let is_sel = lbl.eq_ignore_ascii_case(&selected);
                     let target = SettingsHitTarget::Action(ev);
@@ -1369,7 +1398,7 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
                 } else if shortcut.is_empty() {
                     "Not Set".to_string()
                 } else {
-                    shortcut.clone()
+                    shortcut
                 };
                 let rec_w = (display.chars().count() as f32 * 7.2 + 28.0).clamp(88.0, 178.0);
                 let rec_rect = DipRect::xywh(cur_r - rec_w, mid_y - 14.0, rec_w, 28.0);
@@ -1404,15 +1433,51 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
     *y = card_top + card_h + 16.0;
 }
 
+/// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must be lowercase ASCII).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let rest = &nb[1..];
+    let end = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= end {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut j = 0;
+            let mut matched = true;
+            while j < rest.len() {
+                if hb[i + 1 + j].to_ascii_lowercase() != rest[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn pop_to_root_short(label: &str) -> &'static str {
-    let lower = label.trim().to_ascii_lowercase();
-    if lower.starts_with("imm") || lower == "0" {
+    let t = label.trim();
+    let b = t.as_bytes();
+    if b.len() >= 3 && b[..3].eq_ignore_ascii_case(b"imm") || t == "0" {
         "Now"
-    } else if lower.starts_with("30") {
+    } else if b.starts_with(b"30") {
         "30s"
-    } else if lower.starts_with("1 ") || lower == "60" {
+    } else if b.starts_with(b"1 ") || t == "60" {
         "1m"
-    } else if lower.starts_with("5 ") || lower == "300" {
+    } else if b.starts_with(b"5 ") || t == "300" {
         "5m"
     } else {
         "Never"

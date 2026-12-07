@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection};
 
 use crate::filter::ClipboardFilter;
-use crate::item::{ClipboardItem, EntryId, ItemKind, Timestamp};
+use crate::item::{ClipboardItem, EntryId, ItemKind, LoweredText, QueryMatcher, Timestamp};
 
 /// The longest text history holds; a longer copy is skipped, since truncation
 /// would lose the tail.
@@ -222,6 +222,10 @@ pub struct ClipboardStore {
     images_dir: PathBuf,
     /// The resident window: newest-first, every pin held however old it is.
     items: Vec<ClipboardItem>,
+    /// Pre-lowercased text for each resident entry (1:1 with `items`).
+    items_lower: Vec<LoweredText>,
+    /// Whether any unpinned rows exist in SQLite past the resident window.
+    has_spilled_unpinned: bool,
     /// The oldest an entry may be and still be kept, in milliseconds.
     max_age: i64,
 }
@@ -241,11 +245,15 @@ impl ClipboardStore {
         let connection = Connection::open(&db_path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
+        connection.pragma_update(None, "temp_store", "MEMORY")?;
+        connection.pragma_update(None, "cache_size", -4000)?;
         let store = ClipboardStore {
             connection,
             db_path,
             images_dir,
             items: Vec::new(),
+            items_lower: Vec::new(),
+            has_spilled_unpinned: true,
             max_age: ClipboardRetention::ThreeMonths.max_age_millis(),
         };
         store.create_schema()?;
@@ -289,22 +297,30 @@ impl ClipboardStore {
     /// passes while the app is not running.
     pub fn load(&mut self) -> Result<(), StoreError> {
         let rows = self.all_rows()?;
-        let mut resident: Vec<ClipboardItem> = Vec::new();
+        let mut resident: Vec<ClipboardItem> =
+            Vec::with_capacity(rows.len().min(MEMORY_WINDOW + 64));
+        let mut resident_lower: Vec<LoweredText> = Vec::with_capacity(resident.capacity());
         let mut unpinned_seen = 0usize;
+        let mut spilled = false;
         // Newest first, so the window fills with the newest unpinned rows and
         // every pin is kept whatever its age.
         for row in rows {
             if row.is_pinned() {
+                resident_lower.push(LoweredText::from_option(row.text.as_deref()));
                 resident.push(row);
             } else {
                 if unpinned_seen == MEMORY_WINDOW {
+                    spilled = true;
                     continue;
                 }
                 unpinned_seen += 1;
+                resident_lower.push(LoweredText::from_option(row.text.as_deref()));
                 resident.push(row);
             }
         }
         self.items = resident;
+        self.items_lower = resident_lower;
+        self.has_spilled_unpinned = spilled;
         self.prune()?;
         Ok(())
     }
@@ -353,6 +369,8 @@ impl ClipboardStore {
             let mut item = ClipboardItem::file(path.clone(), source_bundle_id.map(str::to_string));
             item.id = new_entry_id();
             self.insert_row(&item)?;
+            self.items_lower
+                .insert(0, LoweredText::from_option(item.text.as_deref()));
             self.items.insert(0, item);
             self.trim_window();
         }
@@ -457,7 +475,7 @@ impl ClipboardStore {
     pub fn remove(&mut self, item: &ClipboardItem) -> Result<(), StoreError> {
         self.connection
             .execute("DELETE FROM items WHERE id = ?1", params![item.id])?;
-        self.items.retain(|resident| resident.id != item.id);
+        self.retain_resident(|resident| resident.id != item.id);
         self.delete_blob(item);
         Ok(())
     }
@@ -487,7 +505,8 @@ impl ClipboardStore {
         }
         // Every pinned row is resident however old, so the window stays whole
         // without a reload.
-        self.items.retain(|item| item.is_pinned());
+        self.retain_resident(|item| item.is_pinned());
+        self.has_spilled_unpinned = false;
         Ok(())
     }
 
@@ -526,6 +545,8 @@ impl ClipboardStore {
                     .iter()
                     .position(|resident| resident.created_at < pinned.created_at)
                     .unwrap_or(self.items.len());
+                self.items_lower
+                    .insert(index, LoweredText::from_option(pinned.text.as_deref()));
                 self.items.insert(index, pinned);
             }
         }
@@ -570,11 +591,12 @@ impl ClipboardStore {
         if text.chars().count() > MAX_TEXT_LENGTH {
             return Err(UpdateError::TooLong);
         }
+        let (bloom_lo, bloom_hi) = text_trigram_bloom(Some(text));
         let changed = self
             .connection
             .execute(
-                "UPDATE items SET text = ?1 WHERE id = ?2",
-                params![text, item.id],
+                "UPDATE items SET text = ?1, bloom_lo = ?2, bloom_hi = ?3 WHERE id = ?4",
+                params![text, bloom_lo, bloom_hi, item.id],
             )
             .map_err(|_| UpdateError::WriteFailed)?;
         if changed == 0 {
@@ -595,16 +617,13 @@ impl ClipboardStore {
             source_bundle_id: current.source_bundle_id,
             pinned_at: current.pinned_at,
         };
-        match self
+        if let Some(index) = self
             .items
-            .iter_mut()
-            .find(|resident| resident.id == item.id)
+            .iter()
+            .position(|resident| resident.id == item.id)
         {
-            Some(resident) => *resident = edited.clone(),
-            None => {
-                // A hit past the resident window: only the search sees the
-                // change, so nothing is spliced into the window.
-            }
+            self.items[index] = edited.clone();
+            self.items_lower[index] = LoweredText::from_option(Some(text));
         }
         Ok(Some(edited))
     }
@@ -618,17 +637,85 @@ impl ClipboardStore {
     pub fn search(&self, query: &str, filter: ClipboardFilter) -> Vec<ClipboardItem> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return filter.apply(&self.ordered_items());
+            let mut result = self.ordered_items();
+            if filter != ClipboardFilter::All {
+                result.retain(|item| filter.matches(item));
+            }
+            return result;
         }
-        let pinned = self.pinned_items();
-        let matching_pins: Vec<ClipboardItem> = pinned
-            .into_iter()
-            .filter(|item| item.matches(trimmed))
-            .collect();
-        let ordinary = self.matching_unpinned(trimmed);
-        let mut result = matching_pins;
-        result.extend(ordinary);
-        filter.apply(&result)
+        let matcher = QueryMatcher::new(trimmed);
+        let needle_lower = matcher.lower_str();
+        let short_query = trimmed.chars().count() < 3;
+        let mut matching_pins: Vec<&ClipboardItem> = Vec::new();
+        let mut matching_unpinned: Vec<&ClipboardItem> = Vec::with_capacity(SEARCH_LIMIT);
+        let mut oldest_resident_unpinned_id: Option<&str> = None;
+
+        for (item, lowered) in self.items.iter().zip(self.items_lower.iter()) {
+            if item.is_pinned() {
+                if lowered
+                    .as_str(item.text.as_deref())
+                    .is_some_and(|text| text.contains(needle_lower))
+                {
+                    matching_pins.push(item);
+                }
+            } else {
+                oldest_resident_unpinned_id = Some(item.id.as_str());
+                if (short_query || matching_unpinned.len() < SEARCH_LIMIT)
+                    && lowered
+                        .as_str(item.text.as_deref())
+                        .is_some_and(|text| text.contains(needle_lower))
+                {
+                    matching_unpinned.push(item);
+                }
+            }
+        }
+        matching_pins.sort_by_key(|item| item.pinned_at.unwrap_or(i64::MAX));
+
+        let mut result = Vec::with_capacity(
+            matching_pins.len()
+                + if short_query {
+                    matching_unpinned.len()
+                } else {
+                    SEARCH_LIMIT
+                },
+        );
+        for item in matching_pins {
+            if filter == ClipboardFilter::All || filter.matches(item) {
+                result.push(item.clone());
+            }
+        }
+        let unpinned_found = matching_unpinned.len();
+        for item in matching_unpinned {
+            if filter == ClipboardFilter::All || filter.matches(item) {
+                result.push(item.clone());
+            }
+        }
+
+        if !short_query && unpinned_found < SEARCH_LIMIT && self.has_spilled_unpinned {
+            let remaining = SEARCH_LIMIT - unpinned_found;
+            let tail_rowid: Option<i64> = oldest_resident_unpinned_id.and_then(|id| {
+                self.connection
+                    .prepare_cached("SELECT rowid FROM items WHERE id = ?1")
+                    .ok()
+                    .and_then(|mut stmt| {
+                        stmt.query_row(params![id], |row| row.get::<_, i64>(0)).ok()
+                    })
+            });
+            let start_len = result.len();
+            let _ =
+                self.append_sqlite_unpinned_matches(&matcher, tail_rowid, remaining, &mut result);
+            if filter != ClipboardFilter::All {
+                let mut idx = start_len;
+                while idx < result.len() {
+                    if filter.matches(&result[idx]) {
+                        idx += 1;
+                    } else {
+                        result.remove(idx);
+                    }
+                }
+            }
+        }
+        result
     }
 
     /// The row index of an entry as currently listed.
@@ -685,12 +772,33 @@ impl ClipboardStore {
         sorted.sort_by_key(|item| item.created_at);
         let mut known = self.stored_keys()?;
         let mut inserted = 0usize;
-        for entry in sorted {
-            if !known.insert(entry_key(entry)) {
-                continue;
+        {
+            let tx = self.connection.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO items(id, kind, text, image_path, created_at, source_app, pinned_at, bloom_lo, bloom_hi) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?;
+                for entry in sorted {
+                    if !known.insert(entry_key(entry)) {
+                        continue;
+                    }
+                    let (bloom_lo, bloom_hi) = text_trigram_bloom(entry.text.as_deref());
+                    stmt.execute(params![
+                        entry.id,
+                        entry.kind.as_str(),
+                        entry.text,
+                        entry.image_path,
+                        entry.created_at,
+                        entry.source_bundle_id,
+                        entry.pinned_at,
+                        bloom_lo,
+                        bloom_hi
+                    ])?;
+                    inserted += 1;
+                }
             }
-            self.insert_row(entry)?;
-            inserted += 1;
+            tx.commit()?;
         }
         self.load()?;
         Ok(inserted)
@@ -743,33 +851,88 @@ impl ClipboardStore {
         pinned
     }
 
-    /// The unpinned entries that match a query, newest first.
-    ///
-    /// Upstream's FTS statement answers with the newest rows and stops at
-    /// `searchLimit`; a query shorter than a trigram filters the resident
-    /// window instead, because the index cannot answer it.
-    fn matching_unpinned(&self, query: &str) -> Vec<ClipboardItem> {
-        if query.chars().count() < 3 {
-            return self
-                .items
-                .iter()
-                .filter(|item| !item.is_pinned() && item.matches(query))
-                .cloned()
-                .collect();
+    /// Retain resident entries matching `pred`, keeping `items` and `items_lower`
+    /// strictly aligned.
+    fn retain_resident(&mut self, mut pred: impl FnMut(&ClipboardItem) -> bool) {
+        let mut write = 0usize;
+        for read in 0..self.items.len() {
+            if pred(&self.items[read]) {
+                if write != read {
+                    self.items.swap(write, read);
+                    self.items_lower.swap(write, read);
+                }
+                write += 1;
+            }
         }
-        let rows = match self.all_rows() {
-            Ok(rows) => rows,
-            Err(_) => return Vec::new(),
-        };
-        rows.into_iter()
-            .filter(|item| !item.is_pinned() && item.matches(query))
-            .take(SEARCH_LIMIT)
-            .collect()
+        self.items.truncate(write);
+        self.items_lower.truncate(write);
+    }
+
+    /// Query SQLite for unpinned matching rows in `rowid DESC` order without
+    /// loading the entire table into Rust memory.
+    ///
+    /// Uses the 128-bit trigram bloom filter columns (`bloom_lo`, `bloom_hi`) to
+    /// reject non-matching rows in SQLite before running the exact Rust matcher.
+    fn append_sqlite_unpinned_matches(
+        &self,
+        matcher: &QueryMatcher,
+        before_rowid: Option<i64>,
+        limit: usize,
+        out: &mut Vec<ClipboardItem>,
+    ) -> Result<(), StoreError> {
+        let (mask_lo, mask_hi) = trigram_bloom_bytes(matcher.lower_str().as_bytes());
+        let mut added = 0usize;
+        if let Some(cutoff_rowid) = before_rowid {
+            let mut stmt = self.connection.prepare_cached(
+                "SELECT id, kind, text, image_path, created_at, source_app, pinned_at \
+                 FROM items \
+                 WHERE rowid < ?1 AND pinned_at IS NULL \
+                   AND (bloom_lo & ?2) = ?2 AND (bloom_hi & ?3) = ?3 \
+                   AND text IS NOT NULL \
+                 ORDER BY rowid DESC",
+            )?;
+            let mut rows = stmt.query(params![cutoff_rowid, mask_lo, mask_hi])?;
+            while let Some(row) = rows.next()? {
+                let text = get_str_ref(row, 2)?;
+                if !matcher.matches_text(text) {
+                    continue;
+                }
+                out.push(row_to_clipboard_item(row)?);
+                added += 1;
+                if added >= limit {
+                    break;
+                }
+            }
+        } else {
+            let mut stmt = self.connection.prepare_cached(
+                "SELECT id, kind, text, image_path, created_at, source_app, pinned_at \
+                 FROM items \
+                 WHERE pinned_at IS NULL \
+                   AND (bloom_lo & ?1) = ?1 AND (bloom_hi & ?2) = ?2 \
+                   AND text IS NOT NULL \
+                 ORDER BY rowid DESC",
+            )?;
+            let mut rows = stmt.query(params![mask_lo, mask_hi])?;
+            while let Some(row) = rows.next()? {
+                let text = get_str_ref(row, 2)?;
+                if !matcher.matches_text(text) {
+                    continue;
+                }
+                out.push(row_to_clipboard_item(row)?);
+                added += 1;
+                if added >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Insert an entry and put it at the head of the window.
     fn insert(&mut self, item: &ClipboardItem) -> Result<(), StoreError> {
         self.insert_row(item)?;
+        self.items_lower
+            .insert(0, LoweredText::from_option(item.text.as_deref()));
         self.items.insert(0, item.clone());
         self.trim_window();
         self.prune()?;
@@ -778,9 +941,10 @@ impl ClipboardStore {
 
     /// Write an entry to the database.
     fn insert_row(&self, item: &ClipboardItem) -> Result<(), StoreError> {
+        let (bloom_lo, bloom_hi) = text_trigram_bloom(item.text.as_deref());
         self.connection.execute(
-            "INSERT INTO items(id, kind, text, image_path, created_at, source_app, pinned_at) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO items(id, kind, text, image_path, created_at, source_app, pinned_at, bloom_lo, bloom_hi) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 item.id,
                 item.kind.as_str(),
@@ -788,7 +952,9 @@ impl ClipboardStore {
                 item.image_path,
                 item.created_at,
                 item.source_bundle_id,
-                item.pinned_at
+                item.pinned_at,
+                bloom_lo,
+                bloom_hi
             ],
         )?;
         Ok(())
@@ -804,7 +970,9 @@ impl ClipboardStore {
              created_at = ?1, pinned_at = ?2 WHERE id = ?3",
             params![updated.created_at, updated.pinned_at, updated.id],
         )?;
-        self.items.retain(|resident| resident.id != updated.id);
+        self.retain_resident(|resident| resident.id != updated.id);
+        self.items_lower
+            .insert(0, LoweredText::from_option(updated.text.as_deref()));
         self.items.insert(0, updated.clone());
         self.trim_window();
         Ok(())
@@ -820,6 +988,8 @@ impl ClipboardStore {
                 break;
             };
             self.items.remove(index);
+            self.items_lower.remove(index);
+            self.has_spilled_unpinned = true;
             unpinned -= 1;
         }
     }
@@ -852,8 +1022,7 @@ impl ClipboardStore {
         for path in stale {
             self.delete_owned_blob(&path);
         }
-        self.items
-            .retain(|item| item.is_pinned() || item.created_at >= cutoff);
+        self.retain_resident(|item| item.is_pinned() || item.created_at >= cutoff);
         Ok(())
     }
 
@@ -918,7 +1087,8 @@ impl ClipboardStore {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Create the schema.
+    /// Create the schema, including the 128-bit trigram bloom filter columns
+    /// used to filter spilled unpinned rows in SQLite without full-text scans.
     fn create_schema(&self) -> Result<(), StoreError> {
         self.connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS items(
@@ -928,79 +1098,86 @@ impl ClipboardStore {
                image_path TEXT,
                created_at INTEGER NOT NULL,
                source_app TEXT,
-               pinned_at INTEGER
+               pinned_at INTEGER,
+               bloom_lo INTEGER NOT NULL DEFAULT -1,
+               bloom_hi INTEGER NOT NULL DEFAULT -1
              );
              CREATE INDEX IF NOT EXISTS items_created_at ON items(created_at);
              CREATE INDEX IF NOT EXISTS items_pinned_at ON items(pinned_at)
                WHERE pinned_at IS NOT NULL;",
         )?;
+        let mut has_bloom_lo = false;
+        let mut has_bloom_hi = false;
+        {
+            let mut stmt = self.connection.prepare("PRAGMA table_info(items)")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let col = get_str_ref(row, 1)?;
+                if col == "bloom_lo" {
+                    has_bloom_lo = true;
+                } else if col == "bloom_hi" {
+                    has_bloom_hi = true;
+                }
+            }
+        }
+        if !has_bloom_lo || !has_bloom_hi {
+            if !has_bloom_lo {
+                self.connection.execute(
+                    "ALTER TABLE items ADD COLUMN bloom_lo INTEGER NOT NULL DEFAULT -1",
+                    [],
+                )?;
+            }
+            if !has_bloom_hi {
+                self.connection.execute(
+                    "ALTER TABLE items ADD COLUMN bloom_hi INTEGER NOT NULL DEFAULT -1",
+                    [],
+                )?;
+            }
+            let mut to_backfill: Vec<(i64, Option<String>)> = Vec::new();
+            {
+                let mut stmt = self.connection.prepare("SELECT rowid, text FROM items")?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                for row in rows {
+                    to_backfill.push(row?);
+                }
+            }
+            if !to_backfill.is_empty() {
+                let mut update = self
+                    .connection
+                    .prepare("UPDATE items SET bloom_lo = ?1, bloom_hi = ?2 WHERE rowid = ?3")?;
+                for (rowid, text) in to_backfill {
+                    let (bloom_lo, bloom_hi) = text_trigram_bloom(text.as_deref());
+                    update.execute(params![bloom_lo, bloom_hi, rowid])?;
+                }
+            }
+        }
         Ok(())
     }
 
     /// Every row, newest first.
     fn all_rows(&self) -> Result<Vec<ClipboardItem>, StoreError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT id, kind, text, image_path, created_at, source_app, pinned_at \
              FROM items ORDER BY rowid DESC",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-            ))
-        })?;
+        let mut rows = statement.query([])?;
         let mut items = Vec::new();
-        for row in rows {
-            let (id, kind, text, image_path, created_at, source_app, pinned_at) = row?;
-            let kind = ItemKind::parse(&kind).ok_or(StoreError::WriteFailed)?;
-            items.push(ClipboardItem {
-                id,
-                kind,
-                text,
-                image_path,
-                created_at,
-                source_bundle_id: source_app,
-                pinned_at,
-            });
+        while let Some(row) = rows.next()? {
+            items.push(row_to_clipboard_item(row)?);
         }
         Ok(items)
     }
 
     /// Every row, oldest first.
     fn stored_rows_oldest_first(&self) -> Result<Vec<ClipboardItem>, StoreError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT id, kind, text, image_path, created_at, source_app, pinned_at \
              FROM items ORDER BY rowid",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-            ))
-        })?;
+        let mut rows = statement.query([])?;
         let mut items = Vec::new();
-        for row in rows {
-            let (id, kind, text, image_path, created_at, source_app, pinned_at) = row?;
-            let kind = ItemKind::parse(&kind).ok_or(StoreError::WriteFailed)?;
-            items.push(ClipboardItem {
-                id,
-                kind,
-                text,
-                image_path,
-                created_at,
-                source_bundle_id: source_app,
-                pinned_at,
-            });
+        while let Some(row) = rows.next()? {
+            items.push(row_to_clipboard_item(row)?);
         }
         Ok(items)
     }
@@ -1016,6 +1193,83 @@ impl ClipboardStore {
         }
         Ok(keys)
     }
+}
+
+/// Compute a 128-bit trigram bloom filter over already-lowercased UTF-8 bytes.
+///
+/// Every contiguous 3-byte window sets one bit in `(lo, hi)`. Any query whose
+/// lowercased UTF-8 bytes are a substring of the row's lowercased UTF-8 bytes
+/// is guaranteed to have all of its bits set in the row's mask.
+#[inline]
+fn trigram_bloom_bytes(bytes: &[u8]) -> (i64, i64) {
+    if bytes.len() < 3 {
+        return (0, 0);
+    }
+    let mut lo: u64 = 0;
+    let mut hi: u64 = 0;
+    for w in bytes.windows(3) {
+        let h = ((w[0] as u32) | ((w[1] as u32) << 8) | ((w[2] as u32) << 16))
+            .wrapping_mul(0x9e37_79b1);
+        let bit = (h >> 25) & 127;
+        if bit < 64 {
+            lo |= 1u64 << bit;
+        } else {
+            hi |= 1u64 << (bit - 64);
+        }
+    }
+    (lo as i64, hi as i64)
+}
+
+/// Compute the 128-bit trigram bloom filter for an optional clipboard entry text.
+fn text_trigram_bloom(text: Option<&str>) -> (i64, i64) {
+    let Some(text) = text else {
+        return (0, 0);
+    };
+    if text.len() < 3 {
+        return (0, 0);
+    }
+    if text.is_ascii() {
+        let mut lo: u64 = 0;
+        let mut hi: u64 = 0;
+        for w in text.as_bytes().windows(3) {
+            let b0 = w[0].to_ascii_lowercase() as u32;
+            let b1 = w[1].to_ascii_lowercase() as u32;
+            let b2 = w[2].to_ascii_lowercase() as u32;
+            let h = (b0 | (b1 << 8) | (b2 << 16)).wrapping_mul(0x9e37_79b1);
+            let bit = (h >> 25) & 127;
+            if bit < 64 {
+                lo |= 1u64 << bit;
+            } else {
+                hi |= 1u64 << (bit - 64);
+            }
+        }
+        return (lo as i64, hi as i64);
+    }
+    let lower = text.to_lowercase();
+    trigram_bloom_bytes(lower.as_bytes())
+}
+
+/// Borrow a non-null SQLite text column without allocating a `String`.
+fn get_str_ref<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {
+    row.get_ref(idx)?.as_str().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(err))
+    })
+}
+
+/// Decode a row from `SELECT id, kind, text, image_path, created_at, source_app, pinned_at`
+/// without allocating a temporary `String` for the `kind` column.
+fn row_to_clipboard_item(row: &rusqlite::Row<'_>) -> Result<ClipboardItem, StoreError> {
+    let kind_str = get_str_ref(row, 1)?;
+    let kind = ItemKind::parse(kind_str).ok_or(StoreError::WriteFailed)?;
+    Ok(ClipboardItem {
+        id: row.get(0)?,
+        kind,
+        text: row.get(2)?,
+        image_path: row.get(3)?,
+        created_at: row.get(4)?,
+        source_bundle_id: row.get(5)?,
+        pinned_at: row.get(6)?,
+    })
 }
 
 /// The key an entry deduplicates on.

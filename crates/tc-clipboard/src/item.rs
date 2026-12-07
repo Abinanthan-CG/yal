@@ -236,7 +236,192 @@ pub fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    haystack.to_lowercase().contains(&needle.to_lowercase())
+    QueryMatcher::new(needle).matches_text(haystack)
+}
+
+/// Pre-lowercased text representation for resident clipboard entries.
+///
+/// Avoids allocating a separate lowercased `String` when the stored text is
+/// already lowercase (the common case for URLs, paths, and identifiers).
+#[derive(Debug, Clone)]
+pub(crate) enum LoweredText {
+    None,
+    SameAsItem,
+    Owned(String),
+}
+
+impl LoweredText {
+    pub(crate) fn from_option(text: Option<&str>) -> Self {
+        let Some(text) = text else {
+            return Self::None;
+        };
+        if is_already_lowercased(text) {
+            Self::SameAsItem
+        } else {
+            Self::Owned(text.to_lowercase())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str<'a>(&'a self, raw: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Self::None => None,
+            Self::SameAsItem => raw,
+            Self::Owned(lower) => Some(lower.as_str()),
+        }
+    }
+}
+
+#[inline]
+fn is_already_lowercased(text: &str) -> bool {
+    if text
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return true;
+    }
+    if text.is_ascii() {
+        return false;
+    }
+    !text.contains('\u{03A3}')
+        && text
+            .chars()
+            .all(|ch| ch.to_lowercase().eq(std::iter::once(ch)))
+}
+
+/// Pre-processed case-insensitive query matcher that avoids repeated allocations
+/// when scanning many entries against the same query.
+pub(crate) enum QueryMatcher {
+    Empty,
+    Ascii {
+        lower: String,
+        first_lower: u8,
+        first_is_alpha: bool,
+        last_lower: u8,
+        last_is_alpha: bool,
+        has_i: bool,
+        has_k: bool,
+    },
+    Unicode {
+        lower: String,
+    },
+}
+
+impl QueryMatcher {
+    pub(crate) fn new(needle: &str) -> Self {
+        if needle.is_empty() {
+            return Self::Empty;
+        }
+        if needle.is_ascii() {
+            let lower = needle.to_ascii_lowercase();
+            let bytes = lower.as_bytes();
+            let first_lower = bytes[0];
+            let first_is_alpha = first_lower.is_ascii_lowercase();
+            let last_lower = bytes[bytes.len() - 1];
+            let last_is_alpha = last_lower.is_ascii_lowercase();
+            let has_i = bytes.contains(&b'i');
+            let has_k = bytes.contains(&b'k');
+            Self::Ascii {
+                lower,
+                first_lower,
+                first_is_alpha,
+                last_lower,
+                last_is_alpha,
+                has_i,
+                has_k,
+            }
+        } else {
+            Self::Unicode {
+                lower: needle.to_lowercase(),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lower_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Ascii { lower, .. } | Self::Unicode { lower } => lower.as_str(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches_text(&self, haystack: &str) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Ascii {
+                lower,
+                first_lower,
+                first_is_alpha,
+                last_lower,
+                last_is_alpha,
+                has_i,
+                has_k,
+            } => {
+                let h = haystack.as_bytes();
+                let n = lower.as_bytes();
+                let n_len = n.len();
+                if h.len() >= n_len {
+                    let end = h.len() - n_len;
+                    let first = *first_lower;
+                    if n_len == 1 {
+                        if *first_is_alpha {
+                            if h.iter().any(|&b| (b | 0x20) == first) {
+                                return true;
+                            }
+                        } else if h.contains(&first) {
+                            return true;
+                        }
+                    } else {
+                        let last = *last_lower;
+                        let last_off = n_len - 1;
+                        let mid = &n[1..last_off];
+                        let last_mask = if *last_is_alpha { 0x20 } else { 0x00 };
+                        let mut i = 0;
+                        if *first_is_alpha {
+                            while i <= end {
+                                if (h[i] | 0x20) == first
+                                    && (h[i + last_off] | last_mask) == last
+                                    && ascii_eq_lower(&h[i + 1..i + last_off], mid)
+                                {
+                                    return true;
+                                }
+                                i += 1;
+                            }
+                        } else {
+                            while i <= end {
+                                if h[i] == first
+                                    && (h[i + last_off] | last_mask) == last
+                                    && ascii_eq_lower(&h[i + 1..i + last_off], mid)
+                                {
+                                    return true;
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                // Only two non-ASCII Unicode scalar values lowercase to ASCII
+                // characters: U+0130 ('İ' -> "i\u{0307}") and U+212A ('K' -> "k").
+                if !haystack.is_ascii()
+                    && ((*has_i && haystack.contains('\u{0130}'))
+                        || (*has_k && haystack.contains('\u{212A}')))
+                {
+                    return haystack.to_lowercase().contains(lower.as_str());
+                }
+                false
+            }
+            Self::Unicode { lower } => haystack.to_lowercase().contains(lower.as_str()),
+        }
+    }
+}
+
+#[inline]
+fn ascii_eq_lower(haystack_slice: &[u8], needle_lower: &[u8]) -> bool {
+    haystack_slice
+        .iter()
+        .zip(needle_lower.iter())
+        .all(|(&h, &n)| h.to_ascii_lowercase() == n)
 }
 
 /// A link or an address is one short token, so anything longer is prose by

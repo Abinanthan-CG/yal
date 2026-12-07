@@ -9,7 +9,9 @@
 //! (`{snippet:Name}`). A placeholder that is malformed, or that names
 //! something unknown, stays in the text as it was written.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 
 use jiff::civil::{Date as CivilDate, DateTime as CivilDateTime};
 use jiff::tz::Offset as TzOffset;
@@ -161,8 +163,21 @@ impl SnippetTemplateEngine {
         context: &ExpansionContext,
         user_arguments: &BTreeMap<String, String>,
     ) -> ExpansionResult {
-        let mut sorted: Vec<&StoredSnippet> = snippets.iter().collect();
-        sorted.sort_by_key(|snippet| snippet.id());
+        let mut sorted: Vec<(String, &StoredSnippet)> = Vec::new();
+        let mut visited_ids: Vec<String> = Vec::new();
+        if record.snippet.text.contains('{') && snippets.iter().any(|s| s.snippet.is_enabled) {
+            sorted.reserve(snippets.len());
+            let mut rec_id: Option<String> = None;
+            for snippet in snippets {
+                let id = snippet.id();
+                if rec_id.is_none() && snippet.file_url == record.file_url {
+                    rec_id = Some(id.clone());
+                }
+                sorted.push((id, snippet));
+            }
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            visited_ids.push(rec_id.unwrap_or_else(|| record.id()));
+        }
 
         let expansion = expand_text(
             &record.snippet.text,
@@ -171,7 +186,7 @@ impl SnippetTemplateEngine {
             user_arguments,
             ValueEncoding::None,
             0,
-            &mut HashSet::from([record.id()]),
+            &mut visited_ids,
         );
         result_of(expansion)
     }
@@ -186,6 +201,7 @@ impl SnippetTemplateEngine {
         user_arguments: &BTreeMap<String, String>,
         encoding: ValueEncoding,
     ) -> ExpansionResult {
+        let mut visited_ids = Vec::new();
         let expansion = expand_text(
             text,
             &[],
@@ -193,7 +209,7 @@ impl SnippetTemplateEngine {
             user_arguments,
             encoding,
             0,
-            &mut HashSet::new(),
+            &mut visited_ids,
         );
         result_of(expansion)
     }
@@ -202,28 +218,27 @@ impl SnippetTemplateEngine {
     ///
     /// Mirrors upstream's `declaredArguments(in:)`.
     pub fn declared_arguments(text: &str) -> Vec<DeclaredArgument> {
-        let tokens: Vec<ArgumentToken> = parse_segments(text)
-            .into_iter()
-            .filter_map(|segment| match segment {
-                Segment::Argument { token, .. } => Some(token),
-                _ => None,
-            })
-            .collect();
+        let mut tokens: Vec<ArgumentToken<'_>> = Vec::new();
+        for_each_segment(text, |segment| {
+            if let Segment::Argument { token, .. } = segment {
+                tokens.push(token);
+            }
+        });
 
         // Expansion falls back per occurrence, so one without a `default=` leaves the field owed.
         let owed: HashSet<String> = tokens
             .iter()
             .filter(|token| token.default_value.is_none())
-            .map(|token| token.name.clone())
+            .map(|token| token.name.to_string())
             .collect();
 
         let mut seen: HashSet<String> = HashSet::new();
         tokens
             .into_iter()
-            .filter(|token| seen.insert(token.name.clone()))
+            .filter(|token| seen.insert(token.name.to_string()))
             .map(|token| DeclaredArgument {
-                is_optional: !owed.contains(token.name.as_str()),
-                name: token.name,
+                is_optional: !owed.contains(token.name.as_ref()),
+                name: token.name.into_owned(),
                 options: token.options,
             })
             .collect()
@@ -235,12 +250,12 @@ struct Expansion {
     text: String,
     cursor_byte_offset: Option<usize>,
     missing_arguments: Vec<MissingArgument>,
-    missing_argument_names: HashSet<String>,
     reads_selection: bool,
 }
 
 impl Expansion {
     /// Append literal text.
+    #[inline]
     fn append(&mut self, value: &str) {
         self.text.push_str(value);
     }
@@ -269,7 +284,11 @@ impl Expansion {
 
     /// Remember an argument that still needs a value.
     fn add_missing_argument(&mut self, argument: MissingArgument) {
-        if self.missing_argument_names.insert(argument.name.clone()) {
+        if !self
+            .missing_arguments
+            .iter()
+            .any(|existing| existing.name == argument.name)
+        {
             self.missing_arguments.push(argument);
         }
     }
@@ -278,9 +297,13 @@ impl Expansion {
 /// Turn an expansion into the result a caller sees.
 fn result_of(expansion: Expansion) -> ExpansionResult {
     let cursor_offset_from_end = expansion.cursor_byte_offset.map(|byte_offset| {
-        let total = grapheme_count(&expansion.text);
-        let before = grapheme_count(&expansion.text[..byte_offset]);
-        total.saturating_sub(before)
+        if byte_offset == expansion.text.len() {
+            0
+        } else {
+            let total = grapheme_count(&expansion.text);
+            let before = grapheme_count(&expansion.text[..byte_offset]);
+            total.saturating_sub(before)
+        }
     });
     ExpansionResult {
         cursor_offset_from_end,
@@ -290,44 +313,154 @@ fn result_of(expansion: Expansion) -> ExpansionResult {
     }
 }
 
+/// Compact stack-backed modifier list (up to 4 inline modifiers with zero heap allocation).
+struct ModifierList {
+    inline: [Modifier; 4],
+    extra: Vec<Modifier>,
+    len: usize,
+}
+
+impl ModifierList {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [Modifier::Raw; 4],
+            extra: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn push(&mut self, m: Modifier) {
+        if self.len < 4 {
+            self.inline[self.len] = m;
+            self.len += 1;
+        } else {
+            if self.extra.is_empty() {
+                self.extra.extend_from_slice(&self.inline);
+            }
+            self.extra.push(m);
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Modifier] {
+        if self.len <= 4 {
+            &self.inline[..self.len]
+        } else {
+            &self.extra
+        }
+    }
+}
+
+/// Compact stack-backed offset list (up to 4 inline offsets with zero heap allocation).
+struct OffsetList {
+    inline: [Offset; 4],
+    extra: Vec<Offset>,
+    len: usize,
+}
+
+impl OffsetList {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [
+                Offset {
+                    component: OffsetComponent::Day,
+                    value: 0,
+                },
+                Offset {
+                    component: OffsetComponent::Day,
+                    value: 0,
+                },
+                Offset {
+                    component: OffsetComponent::Day,
+                    value: 0,
+                },
+                Offset {
+                    component: OffsetComponent::Day,
+                    value: 0,
+                },
+            ],
+            extra: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn push(&mut self, o: Offset) {
+        if self.len < 4 {
+            self.inline[self.len] = o;
+            self.len += 1;
+        } else {
+            if self.extra.is_empty() {
+                self.extra.extend_from_slice(&self.inline);
+            }
+            self.extra.push(o);
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Offset] {
+        if self.len <= 4 {
+            &self.inline[..self.len]
+        } else {
+            &self.extra
+        }
+    }
+}
+
 /// One piece of a template.
-enum Segment {
-    Literal(String),
+enum Segment<'a> {
+    Literal(&'a str),
     Clipboard {
         offset: usize,
-        modifiers: Vec<Modifier>,
+        modifiers: ModifierList,
     },
     Selection {
-        modifiers: Vec<Modifier>,
+        modifiers: ModifierList,
     },
     DateTime {
-        token: DateTimeToken,
-        modifiers: Vec<Modifier>,
+        token: DateTimeToken<'a>,
+        modifiers: ModifierList,
     },
     Uuid {
-        modifiers: Vec<Modifier>,
+        modifiers: ModifierList,
     },
     Argument {
-        token: ArgumentToken,
-        source: String,
-        modifiers: Vec<Modifier>,
+        token: ArgumentToken<'a>,
+        source: &'a str,
+        modifiers: ModifierList,
     },
     Cursor,
     SnippetReference {
-        key: String,
-        source: String,
+        key: Cow<'a, str>,
+        source: &'a str,
     },
 }
 
 /// A date or time token and the offsets it asks for.
-struct DateTimeToken {
+struct DateTimeToken<'a> {
     kind: DateTimeKind,
-    offsets: Vec<Offset>,
-    format: Option<String>,
-    locale_identifier: Option<String>,
+    offsets: OffsetList,
+    format: Option<Cow<'a, str>>,
+    locale_identifier: Option<Cow<'a, str>>,
 }
 
 /// Which date or time a token renders.
+#[derive(Clone, Copy)]
 enum DateTimeKind {
     Date,
     Time,
@@ -336,12 +469,14 @@ enum DateTimeKind {
 }
 
 /// A signed calendar offset.
+#[derive(Clone, Copy)]
 struct Offset {
     component: OffsetComponent,
     value: i64,
 }
 
 /// The calendar component an offset moves.
+#[derive(Clone, Copy)]
 enum OffsetComponent {
     Minute,
     Hour,
@@ -351,10 +486,10 @@ enum OffsetComponent {
 }
 
 /// An `{argument}` token.
-struct ArgumentToken {
-    name: String,
+struct ArgumentToken<'a> {
+    name: Cow<'a, str>,
     options: Vec<String>,
-    default_value: Option<String>,
+    default_value: Option<Cow<'a, str>>,
 }
 
 /// Post-processing applied to a placeholder's value.
@@ -386,95 +521,100 @@ impl Modifier {
 /// Expand a template's text.
 fn expand_text(
     text: &str,
-    snippets: &[&StoredSnippet],
+    snippets: &[(String, &StoredSnippet)],
     context: &ExpansionContext,
     user_arguments: &BTreeMap<String, String>,
     encoding: ValueEncoding,
     depth: usize,
-    visited_ids: &mut HashSet<String>,
+    visited_ids: &mut Vec<String>,
 ) -> Expansion {
     let mut expansion = Expansion {
-        text: String::new(),
+        text: String::with_capacity(text.len() + 32),
         cursor_byte_offset: None,
         missing_arguments: Vec::new(),
-        missing_argument_names: HashSet::new(),
         reads_selection: false,
     };
 
-    for segment in parse_segments(text) {
-        match segment {
-            Segment::Literal(value) => expansion.append(&value),
-            Segment::Clipboard { offset, modifiers } => {
-                let value = context
-                    .clipboard_history
-                    .get(offset)
-                    .cloned()
-                    .unwrap_or_default();
-                expansion.append(&apply_modifiers(&modifiers, &value, encoding));
+    for_each_segment(text, |segment| match segment {
+        Segment::Literal(value) => expansion.append(value),
+        Segment::Clipboard { offset, modifiers } => {
+            let value = context
+                .clipboard_history
+                .get(offset)
+                .map(String::as_str)
+                .unwrap_or("");
+            expansion.append(&apply_modifiers(modifiers.as_slice(), value, encoding));
+        }
+        Segment::Selection { modifiers } => {
+            expansion.reads_selection = true;
+            expansion.append(&apply_modifiers(
+                modifiers.as_slice(),
+                &context.selection,
+                encoding,
+            ));
+        }
+        Segment::DateTime { token, modifiers } => {
+            if modifiers.is_empty() && encoding == ValueEncoding::None {
+                format_token_into(&mut expansion.text, &token, context);
+            } else {
+                let mut formatted = String::with_capacity(32);
+                format_token_into(&mut formatted, &token, context);
+                expansion.append(&apply_modifiers(modifiers.as_slice(), &formatted, encoding));
             }
-            Segment::Selection { modifiers } => {
-                expansion.reads_selection = true;
-                expansion.append(&apply_modifiers(&modifiers, &context.selection, encoding));
-            }
-            Segment::DateTime { token, modifiers } => {
-                expansion.append(&apply_modifiers(
-                    &modifiers,
-                    &format_token(&token, context),
-                    encoding,
-                ));
-            }
-            Segment::Uuid { modifiers } => {
-                expansion.append(&apply_modifiers(
-                    &modifiers,
-                    &(context.uuid_factory)(),
-                    encoding,
-                ));
-            }
-            Segment::Argument {
-                token,
-                source,
-                modifiers,
-            } => match user_arguments
-                .get(&token.name)
-                .or(token.default_value.as_ref())
-            {
-                Some(value) => expansion.append(&apply_modifiers(&modifiers, value, encoding)),
+        }
+        Segment::Uuid { modifiers } => {
+            let uuid_val = (context.uuid_factory)();
+            expansion.append(&apply_modifiers(modifiers.as_slice(), &uuid_val, encoding));
+        }
+        Segment::Argument {
+            token,
+            source,
+            modifiers,
+        } => {
+            let resolved: Option<&str> = user_arguments
+                .get(token.name.as_ref())
+                .map(String::as_str)
+                .or(token.default_value.as_deref());
+            match resolved {
+                Some(value) => {
+                    expansion.append(&apply_modifiers(modifiers.as_slice(), value, encoding))
+                }
                 None => {
-                    expansion.append(&source);
+                    expansion.append(source);
                     expansion.add_missing_argument(MissingArgument {
-                        name: token.name,
+                        name: token.name.into_owned(),
                         options: token.options,
                     });
                 }
-            },
-            Segment::Cursor => expansion.mark_cursor(),
-            Segment::SnippetReference { key, source } => {
-                let resolved = if depth < MAXIMUM_REFERENCE_DEPTH {
-                    resolve_reference(&key, snippets)
-                        .filter(|target| !visited_ids.contains(&target.id()))
-                } else {
-                    None
-                };
-                match resolved {
-                    Some(target) => {
-                        let mut nested_visited = visited_ids.clone();
-                        nested_visited.insert(target.id());
-                        let nested = expand_text(
-                            &target.snippet.text,
-                            snippets,
-                            context,
-                            user_arguments,
-                            encoding,
-                            depth + 1,
-                            &mut nested_visited,
-                        );
-                        expansion.append_nested(nested);
-                    }
-                    None => expansion.append(&source),
-                }
             }
         }
-    }
+        Segment::Cursor => expansion.mark_cursor(),
+        Segment::SnippetReference { key, source } => {
+            let resolved = if depth < MAXIMUM_REFERENCE_DEPTH {
+                resolve_reference(&key, snippets)
+                    .filter(|(target_id, _)| !visited_ids.iter().any(|id| id == target_id))
+            } else {
+                None
+            };
+            match resolved {
+                Some((target_id, target)) => {
+                    visited_ids.push(target_id.to_string());
+                    let nested = expand_text(
+                        &target.snippet.text,
+                        snippets,
+                        context,
+                        user_arguments,
+                        encoding,
+                        depth + 1,
+                        visited_ids,
+                    );
+                    visited_ids.pop();
+                    expansion.append_nested(nested);
+                }
+                None => expansion.append(source),
+            }
+        }
+    });
     expansion
 }
 
@@ -482,41 +622,72 @@ fn expand_text(
 ///
 /// Mirrors upstream's `resolveReference(_:snippets:)`: a disabled snippet is
 /// not expandable, and a name is matched before a keyword.
-fn resolve_reference<'a>(key: &str, snippets: &[&'a StoredSnippet]) -> Option<&'a StoredSnippet> {
-    let normalized_key = key.to_lowercase();
-    let candidates: Vec<&StoredSnippet> = snippets
-        .iter()
-        .filter(|s| s.snippet.is_enabled)
-        .copied()
-        .collect();
-
-    if let Some(name_match) = candidates
-        .iter()
-        .find(|s| s.snippet.name.to_lowercase() == normalized_key)
-    {
-        return Some(*name_match);
+fn resolve_reference<'a>(
+    key: &str,
+    snippets: &'a [(String, &'a StoredSnippet)],
+) -> Option<(&'a str, &'a StoredSnippet)> {
+    if key.is_ascii() {
+        for (id, s) in snippets {
+            if s.snippet.is_enabled && s.snippet.name.eq_ignore_ascii_case(key) {
+                return Some((id.as_str(), *s));
+            }
+        }
+        for (id, s) in snippets {
+            if s.snippet.is_enabled
+                && s.snippet
+                    .keyword
+                    .as_ref()
+                    .is_some_and(|kw| kw.eq_ignore_ascii_case(key))
+            {
+                return Some((id.as_str(), *s));
+            }
+        }
+        return None;
     }
-    candidates
-        .iter()
-        .find(|s| {
-            s.snippet
+
+    let normalized_key = key.to_lowercase();
+    for (id, s) in snippets {
+        if s.snippet.is_enabled && s.snippet.name.to_lowercase() == normalized_key {
+            return Some((id.as_str(), *s));
+        }
+    }
+    for (id, s) in snippets {
+        if s.snippet.is_enabled
+            && s.snippet
                 .keyword
                 .as_ref()
-                .is_some_and(|keyword| keyword.to_lowercase() == normalized_key)
-        })
-        .copied()
+                .is_some_and(|kw| kw.to_lowercase() == normalized_key)
+        {
+            return Some((id.as_str(), *s));
+        }
+    }
+    None
 }
 
 /// Apply a placeholder's modifiers to its value.
-fn apply_modifiers(modifiers: &[Modifier], value: &str, encoding: ValueEncoding) -> String {
-    let mut modified = value.to_string();
+fn apply_modifiers<'a>(
+    modifiers: &[Modifier],
+    value: &'a str,
+    encoding: ValueEncoding,
+) -> Cow<'a, str> {
+    let mut modified: Cow<'a, str> = Cow::Borrowed(value);
     for modifier in modifiers {
         modified = match modifier {
-            Modifier::Uppercase => modified.to_uppercase(),
-            Modifier::Lowercase => modified.to_lowercase(),
-            Modifier::Trim => modified.trim().to_string(),
-            Modifier::PercentEncode => percent_encoded(&modified),
-            Modifier::JsonStringify => json_escaped(&modified),
+            Modifier::Uppercase => Cow::Owned(modified.to_uppercase()),
+            Modifier::Lowercase => Cow::Owned(modified.to_lowercase()),
+            Modifier::Trim => match modified {
+                Cow::Borrowed(s) => Cow::Borrowed(s.trim()),
+                Cow::Owned(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.len() == s.len() {
+                        Cow::Owned(s)
+                    } else {
+                        Cow::Owned(trimmed.to_string())
+                    }
+                }
+            },
+            Modifier::PercentEncode => Cow::Owned(percent_encoded(&modified)),
+            Modifier::JsonStringify => Cow::Owned(json_escaped(&modified)),
             Modifier::Raw => modified,
         };
     }
@@ -525,7 +696,7 @@ fn apply_modifiers(modifiers: &[Modifier], value: &str, encoding: ValueEncoding)
         && !modifiers.contains(&Modifier::Raw)
         && !modifiers.contains(&Modifier::PercentEncode)
     {
-        return percent_encoded(&modified);
+        return Cow::Owned(percent_encoded(&modified));
     }
     modified
 }
@@ -564,17 +735,20 @@ fn json_escaped(value: &str) -> String {
     escaped
 }
 
-/// Format a date or time token.
+/// Format a date or time token directly into `out`.
 ///
 /// Mirrors upstream's `format(_:context:)`.
-fn format_token(token: &DateTimeToken, context: &ExpansionContext) -> String {
+fn format_token_into(out: &mut String, token: &DateTimeToken<'_>, context: &ExpansionContext) {
     let locale = for_identifier(
         token
             .locale_identifier
             .as_deref()
             .unwrap_or(context.locale.as_str()),
     );
-    let date = apply_offsets(context.time_zone.to_datetime(context.now), &token.offsets);
+    let date = apply_offsets(
+        context.time_zone.to_datetime(context.now),
+        token.offsets.as_slice(),
+    );
 
     let pattern = match token.format.as_deref() {
         Some(format) => format,
@@ -585,7 +759,7 @@ fn format_token(token: &DateTimeToken, context: &ExpansionContext) -> String {
             DateTimeKind::Weekday => "EEEE",
         },
     };
-    format_pattern(pattern, date, locale)
+    format_pattern_into(out, pattern, date, locale);
 }
 
 /// Move a date by the offsets a token asks for, in the order they are written.
@@ -654,23 +828,27 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
-/// Format a date with a date pattern.
+/// Format a date with a date pattern directly into `formatted`.
 ///
 /// The pattern is the subset of the Unicode date pattern language the port
 /// supports: the year, month, day, weekday, hour, minute and second fields,
 /// the AM/PM marker, and text in single quotes.
-fn format_pattern(pattern: &str, date: CivilDateTime, locale: &LocaleData) -> String {
-    let characters: Vec<char> = pattern.chars().collect();
-    let mut formatted = String::new();
+fn format_pattern_into(
+    formatted: &mut String,
+    pattern: &str,
+    date: CivilDateTime,
+    locale: &LocaleData,
+) {
+    let bytes = pattern.as_bytes();
     let mut index = 0usize;
 
-    while index < characters.len() {
-        let character = characters[index];
-        if character == '\'' {
+    while index < bytes.len() {
+        let b = bytes[index];
+        if b == b'\'' {
             index += 1;
-            while index < characters.len() {
-                if characters[index] == '\'' {
-                    if characters.get(index + 1) == Some(&'\'') {
+            while index < bytes.len() {
+                if bytes[index] == b'\'' {
+                    if bytes.get(index + 1) == Some(&b'\'') {
                         formatted.push('\'');
                         index += 2;
                         continue;
@@ -678,138 +856,169 @@ fn format_pattern(pattern: &str, date: CivilDateTime, locale: &LocaleData) -> St
                     index += 1;
                     break;
                 }
-                formatted.push(characters[index]);
-                index += 1;
+                let ch = pattern[index..].chars().next().unwrap_or('\0');
+                formatted.push(ch);
+                index += ch.len_utf8();
             }
             continue;
         }
 
-        if !character.is_ascii_alphabetic() {
-            formatted.push(character);
-            index += 1;
+        if !b.is_ascii_alphabetic() {
+            let ch = pattern[index..].chars().next().unwrap_or('\0');
+            formatted.push(ch);
+            index += ch.len_utf8();
             continue;
         }
 
-        let mut count = 0usize;
-        while index + count < characters.len() && characters[index + count] == character {
+        let mut count = 1usize;
+        while index + count < bytes.len() && bytes[index + count] == b {
             count += 1;
         }
         index += count;
-        formatted.push_str(&format_field(character, count, date, locale));
+        write_field(formatted, b as char, count, date, locale);
     }
-    formatted
 }
 
-/// Format one field of a date pattern.
-fn format_field(field: char, count: usize, date: CivilDateTime, locale: &LocaleData) -> String {
+/// Format one field of a date pattern directly into `out`.
+fn write_field(
+    out: &mut String,
+    field: char,
+    count: usize,
+    date: CivilDateTime,
+    locale: &LocaleData,
+) {
     match field {
         'y' => match count {
-            1 => date.year().to_string(),
-            2 => format!("{:02}", i32::from(date.year()).rem_euclid(100)),
-            _ => format!("{:04}", date.year()),
+            1 => {
+                let _ = write!(out, "{}", date.year());
+            }
+            2 => {
+                let _ = write!(out, "{:02}", i32::from(date.year()).rem_euclid(100));
+            }
+            _ => {
+                let _ = write!(out, "{:04}", date.year());
+            }
         },
         'M' => match count {
-            1 => date.month().to_string(),
-            2 => format!("{:02}", date.month()),
-            3 => locale.months_abbreviated[(date.month() - 1) as usize].to_string(),
-            _ => locale.months_full[(date.month() - 1) as usize].to_string(),
+            1 => {
+                let _ = write!(out, "{}", date.month());
+            }
+            2 => {
+                let _ = write!(out, "{:02}", date.month());
+            }
+            3 => out.push_str(locale.months_abbreviated[(date.month() - 1) as usize]),
+            _ => out.push_str(locale.months_full[(date.month() - 1) as usize]),
         },
         'd' => match count {
-            1 => date.day().to_string(),
-            _ => format!("{:02}", date.day()),
+            1 => {
+                let _ = write!(out, "{}", date.day());
+            }
+            _ => {
+                let _ = write!(out, "{:02}", date.day());
+            }
         },
         'E' => {
             let weekday = date.weekday().to_sunday_zero_offset() as usize;
             match count {
-                1..=3 => locale.weekdays_abbreviated[weekday].to_string(),
-                _ => locale.weekdays_full[weekday].to_string(),
+                1..=3 => out.push_str(locale.weekdays_abbreviated[weekday]),
+                _ => out.push_str(locale.weekdays_full[weekday]),
             }
         }
         'H' => match count {
-            1 => date.hour().to_string(),
-            _ => format!("{:02}", date.hour()),
+            1 => {
+                let _ = write!(out, "{}", date.hour());
+            }
+            _ => {
+                let _ = write!(out, "{:02}", date.hour());
+            }
         },
         'h' => {
             let hour = date.hour() % 12;
             let hour = if hour == 0 { 12 } else { hour };
             match count {
-                1 => hour.to_string(),
-                _ => format!("{:02}", hour),
+                1 => {
+                    let _ = write!(out, "{hour}");
+                }
+                _ => {
+                    let _ = write!(out, "{hour:02}");
+                }
             }
         }
         'm' => match count {
-            1 => date.minute().to_string(),
-            _ => format!("{:02}", date.minute()),
+            1 => {
+                let _ = write!(out, "{}", date.minute());
+            }
+            _ => {
+                let _ = write!(out, "{:02}", date.minute());
+            }
         },
         's' => match count {
-            1 => date.second().to_string(),
-            _ => format!("{:02}", date.second()),
+            1 => {
+                let _ = write!(out, "{}", date.second());
+            }
+            _ => {
+                let _ = write!(out, "{:02}", date.second());
+            }
         },
         'a' => {
             if date.hour() < 12 {
-                locale.am.to_string()
+                out.push_str(locale.am);
             } else {
-                locale.pm.to_string()
+                out.push_str(locale.pm);
             }
         }
-        _ => field.to_string().repeat(count),
+        _ => {
+            for _ in 0..count {
+                out.push(field);
+            }
+        }
     }
 }
 
-/// Split a template into its pieces.
+/// Stream a template's segments to `visit` without allocating a `Vec<Segment>`.
 ///
 /// Mirrors upstream's `parseSegments(_:)`: a `{` without a `}` and everything
 /// after it is literal text.
-fn parse_segments(source: &str) -> Vec<Segment> {
-    let characters: Vec<char> = source.chars().collect();
-    let mut segments: Vec<Segment> = Vec::new();
+fn for_each_segment<'a>(source: &'a str, mut visit: impl FnMut(Segment<'a>)) {
     let mut position = 0usize;
 
-    while position < characters.len() {
-        let Some(opening) = characters[position..].iter().position(|c| *c == '{') else {
+    while position < source.len() {
+        let Some(rel_open) = source[position..].find('{') else {
             break;
         };
-        let opening = position + opening;
+        let opening = position + rel_open;
         if position < opening {
-            segments.push(Segment::Literal(
-                characters[position..opening].iter().collect(),
-            ));
+            visit(Segment::Literal(&source[position..opening]));
         }
 
-        let Some(closing) = characters[opening + 1..].iter().position(|c| *c == '}') else {
-            segments.push(Segment::Literal(characters[opening..].iter().collect()));
-            return segments;
+        let Some(rel_close) = source[opening + 1..].find('}') else {
+            visit(Segment::Literal(&source[opening..]));
+            return;
         };
-        let closing = opening + 1 + closing;
-        let raw_token: String = characters[opening..=closing].iter().collect();
-        let body: String = characters[opening + 1..closing].iter().collect();
+        let closing = opening + 1 + rel_close;
+        let raw_token = &source[opening..=closing];
+        let body = &source[opening + 1..closing];
 
-        match segment_for(&body, &raw_token) {
+        match segment_for(body, raw_token) {
             Some(segment) => {
-                segments.push(segment);
+                visit(segment);
                 position = closing + 1;
             }
             None => {
-                segments.push(Segment::Literal("{".to_string()));
+                visit(Segment::Literal("{"));
                 position = opening + 1;
             }
         }
     }
 
-    if position < characters.len() {
-        segments.push(Segment::Literal(characters[position..].iter().collect()));
+    if position < source.len() {
+        visit(Segment::Literal(&source[position..]));
     }
-    segments
 }
 
 /// The piece a token body names, if it names one at all.
-fn segment_for(body: &str, source: &str) -> Option<Segment> {
-    let parts = split_on_pipes(body)?;
-    let head = parts.first()?;
-    let mut modifiers = Vec::new();
-    for raw in &parts[1..] {
-        modifiers.push(Modifier::parse(raw)?);
-    }
+fn segment_for<'a>(body: &'a str, source: &'a str) -> Option<Segment<'a>> {
+    let (head, modifiers) = split_head_and_modifiers(body)?;
 
     // Structural tokens produce no text, so a modifier on one is malformed.
     if head == "cursor" {
@@ -825,214 +1034,284 @@ fn segment_for(body: &str, source: &str) -> Option<Segment> {
             return None;
         }
         return Some(Segment::SnippetReference {
-            key: key.to_string(),
-            source: source.to_string(),
+            key: Cow::Borrowed(key),
+            source,
         });
     }
 
     let token = parse_token(head)?;
-    match token.command.as_str() {
-        "clipboard" => {
-            let offset = int_parameter(&token, "offset", 0)?;
-            if offset < 0 || !token.has_only(&["offset"]) {
-                return None;
-            }
-            Some(Segment::Clipboard {
-                offset: offset as usize,
-                modifiers,
-            })
+    let cmd = token.command;
+    if cmd.eq_ignore_ascii_case("clipboard") {
+        let offset = int_parameter(&token, "offset", 0)?;
+        if offset < 0 || !token.has_only(&["offset"]) {
+            return None;
         }
+        Some(Segment::Clipboard {
+            offset: offset as usize,
+            modifiers,
+        })
+    } else if cmd.eq_ignore_ascii_case("selection") || cmd.eq_ignore_ascii_case("selectedtext") {
         // `selectedText` is Raycast's spelling, accepted on the way in but never written out.
-        "selection" | "selectedtext" => {
-            if !token.parameters.is_empty() {
-                return None;
-            }
-            Some(Segment::Selection { modifiers })
+        if !token.is_empty_params() {
+            return None;
         }
-        "uuid" => {
-            if !token.parameters.is_empty() {
-                return None;
-            }
-            Some(Segment::Uuid { modifiers })
+        Some(Segment::Selection { modifiers })
+    } else if cmd.eq_ignore_ascii_case("uuid") {
+        if !token.is_empty_params() {
+            return None;
         }
-        "date" | "time" | "datetime" | "day" => {
-            let date_time = parse_date_time(&token)?;
-            Some(Segment::DateTime {
-                token: date_time,
-                modifiers,
-            })
-        }
+        Some(Segment::Uuid { modifiers })
+    } else if cmd.eq_ignore_ascii_case("date")
+        || cmd.eq_ignore_ascii_case("time")
+        || cmd.eq_ignore_ascii_case("datetime")
+        || cmd.eq_ignore_ascii_case("day")
+    {
+        let date_time = parse_date_time(&token)?;
+        Some(Segment::DateTime {
+            token: date_time,
+            modifiers,
+        })
+    } else if cmd.eq_ignore_ascii_case("argument") || cmd.eq_ignore_ascii_case("query") {
         // `query` is Raycast's spelling of the same token.
-        "argument" | "query" => {
-            let argument = parse_argument(&token)?;
-            Some(Segment::Argument {
-                token: argument,
-                source: source.to_string(),
-                modifiers,
-            })
+        let argument = parse_argument(&token)?;
+        Some(Segment::Argument {
+            token: argument,
+            source,
+            modifiers,
+        })
+    } else if cmd.eq_ignore_ascii_case("snippet") {
+        let name = token.find_param("name").map(|value| match value {
+            Cow::Borrowed(s) => Cow::Borrowed(s.trim_matches(|c: char| c.is_whitespace())),
+            Cow::Owned(s) => Cow::Owned(s.trim_matches(|c: char| c.is_whitespace()).to_string()),
+        })?;
+        if name.is_empty() || !token.has_only(&["name"]) || !modifiers.is_empty() {
+            return None;
         }
-        "snippet" => {
-            let name = token
-                .parameters
-                .iter()
-                .find(|(key, _)| key == "name")
-                .map(|(_, value)| value.trim_matches(|c: char| c.is_whitespace()).to_string())?;
-            if name.is_empty() || !token.has_only(&["name"]) || !modifiers.is_empty() {
-                return None;
-            }
-            Some(Segment::SnippetReference {
-                key: name,
-                source: source.to_string(),
-            })
-        }
-        _ => None,
+        Some(Segment::SnippetReference { key: name, source })
+    } else {
+        None
     }
 }
 
-/// A token's command and its parameters.
-struct ParsedToken {
-    command: String,
-    parameters: Vec<(String, String)>,
+/// A token's command and its parameters (stored inline on the stack; valid tokens have <= 3 params).
+struct ParsedToken<'a> {
+    command: &'a str,
+    parameters: [(&'a str, Cow<'a, str>); 4],
+    param_len: usize,
 }
 
-impl ParsedToken {
-    /// Whether the token only carries the parameters it is allowed to carry.
-    fn has_only(&self, allowed: &[&str]) -> bool {
-        self.parameters
+impl<'a> ParsedToken<'a> {
+    #[inline]
+    fn is_empty_params(&self) -> bool {
+        self.param_len == 0
+    }
+
+    #[inline]
+    fn params(&self) -> &[(&'a str, Cow<'a, str>)] {
+        &self.parameters[..self.param_len]
+    }
+
+    #[inline]
+    fn find_param(&self, target: &str) -> Option<&Cow<'a, str>> {
+        self.params()
             .iter()
-            .all(|(key, _)| allowed.contains(&key.as_str()))
+            .find(|(key, _)| *key == target)
+            .map(|(_, val)| val)
+    }
+
+    /// Whether the token only carries the parameters it is allowed to carry.
+    #[inline]
+    fn has_only(&self, allowed: &[&str]) -> bool {
+        self.params().iter().all(|(key, _)| allowed.contains(key))
     }
 }
 
 /// Read a token body: a command and its parameters.
-fn parse_token(head: &str) -> Option<ParsedToken> {
-    let characters: Vec<char> = head.chars().collect();
-    let mut index = 0usize;
-    while index < characters.len() && characters[index].is_whitespace() {
-        index += 1;
-    }
+fn parse_token(head: &str) -> Option<ParsedToken<'_>> {
+    let mut index = skip_ws(head, 0);
     let command_start = index;
-    while index < characters.len() && !characters[index].is_whitespace() && characters[index] != '='
-    {
-        index += 1;
+    while index < head.len() {
+        let ch = head[index..].chars().next()?;
+        if ch.is_whitespace() || ch == '=' {
+            break;
+        }
+        index += ch.len_utf8();
     }
     if index == command_start {
         return None;
     }
-    let command: String = characters[command_start..index].iter().collect();
-    let command = command.to_lowercase();
+    let command = &head[command_start..index];
+    // Upstream lowercases `command`; non-ASCII commands never match any valid command anyway.
+    if !command.is_ascii() {
+        return None;
+    }
 
-    let mut parameters: Vec<(String, String)> = Vec::new();
+    let mut parameters: [(&str, Cow<'_, str>); 4] = [
+        ("", Cow::Borrowed("")),
+        ("", Cow::Borrowed("")),
+        ("", Cow::Borrowed("")),
+        ("", Cow::Borrowed("")),
+    ];
+    let mut param_len = 0usize;
     loop {
-        while index < characters.len() && characters[index].is_whitespace() {
-            index += 1;
-        }
-        if index >= characters.len() {
+        index = skip_ws(head, index);
+        if index >= head.len() {
             break;
         }
 
         let key_start = index;
-        while index < characters.len()
-            && !characters[index].is_whitespace()
-            && characters[index] != '='
-        {
-            index += 1;
+        while index < head.len() {
+            let ch = head[index..].chars().next()?;
+            if ch.is_whitespace() || ch == '=' {
+                break;
+            }
+            index += ch.len_utf8();
         }
         if index == key_start {
             return None;
         }
-        let key: String = characters[key_start..index].iter().collect();
+        let key = &head[key_start..index];
 
-        while index < characters.len() && characters[index].is_whitespace() {
-            index += 1;
-        }
-        if index >= characters.len() || characters[index] != '=' {
+        index = skip_ws(head, index);
+        if !head[index..].starts_with('=') {
             return None;
         }
         index += 1;
-        while index < characters.len() && characters[index].is_whitespace() {
-            index += 1;
-        }
+        index = skip_ws(head, index);
 
-        let value = if characters.get(index) == Some(&'"') {
+        let value = if head[index..].starts_with('"') {
             index += 1;
-            let (decoded, consumed) = decode_quoted(&characters[index..])?;
+            let (decoded, consumed) = decode_quoted(&head[index..])?;
             index += consumed;
             decoded
         } else {
-            let (value, consumed) = take_bare_value(&characters[index..])?;
+            let (bare, consumed) = take_bare_value(&head[index..])?;
             index += consumed;
-            value
+            Cow::Borrowed(bare)
         };
 
-        if parameters.iter().any(|(existing, _)| existing == &key) {
+        if parameters[..param_len]
+            .iter()
+            .any(|(existing, _)| *existing == key)
+            || param_len >= 4
+        {
             return None;
         }
-        parameters.push((key, value));
+        parameters[param_len] = (key, value);
+        param_len += 1;
     }
 
     Some(ParsedToken {
         command,
         parameters,
+        param_len,
     })
 }
 
+#[inline]
+fn skip_ws(s: &str, mut index: usize) -> usize {
+    while index < s.len() {
+        let b = s.as_bytes()[index];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        let Some(ch) = s[index..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            index += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    index
+}
+
 /// Read an integer parameter, or the fallback when it is absent.
-fn int_parameter(token: &ParsedToken, key: &str, fallback: i64) -> Option<i64> {
-    match token.parameters.iter().find(|(name, _)| name == key) {
-        Some((_, raw)) => raw.parse::<i64>().ok(),
+fn int_parameter(token: &ParsedToken<'_>, key: &str, fallback: i64) -> Option<i64> {
+    match token.find_param(key) {
+        Some(raw) => raw.parse::<i64>().ok(),
         None => Some(fallback),
     }
 }
 
-/// Split a token body on the pipes that separate its modifiers.
-fn split_on_pipes(body: &str) -> Option<Vec<String>> {
-    let characters: Vec<char> = body.chars().collect();
-    let mut parts: Vec<String> = Vec::new();
-    let mut current = String::new();
+/// Split a token body into its head and modifiers without heap allocation.
+fn split_head_and_modifiers(body: &str) -> Option<(&str, ModifierList)> {
+    let mut modifiers = ModifierList::new();
+    if !body.contains('|') && !body.contains('"') {
+        let trimmed = body.trim_matches(is_whitespace);
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some((trimmed, modifiers));
+    }
+
+    let mut head: Option<&str> = None;
+    let mut part_start = 0usize;
     let mut in_quotes = false;
     let mut escaped = false;
 
-    for character in characters {
+    for (idx, character) in body.char_indices() {
         if escaped {
-            current.push(character);
             escaped = false;
             continue;
         }
         match character {
             '\\' if in_quotes => {
-                current.push(character);
                 escaped = true;
             }
             '"' => {
                 in_quotes = !in_quotes;
-                current.push(character);
             }
             '|' if !in_quotes => {
-                parts.push(current.trim_matches(is_whitespace).to_string());
-                current.clear();
+                let part = body[part_start..idx].trim_matches(is_whitespace);
+                if part.is_empty() {
+                    return None;
+                }
+                if head.is_none() {
+                    head = Some(part);
+                } else {
+                    modifiers.push(Modifier::parse(part)?);
+                }
+                part_start = idx + 1;
             }
-            _ => current.push(character),
+            _ => {}
         }
     }
     if in_quotes || escaped {
         return None;
     }
-    parts.push(current.trim_matches(is_whitespace).to_string());
-    if parts.iter().any(|part| part.is_empty()) {
+    let last = body[part_start..].trim_matches(is_whitespace);
+    if last.is_empty() {
         return None;
     }
-    Some(parts)
+    match head {
+        None => Some((last, modifiers)),
+        Some(h) => {
+            modifiers.push(Modifier::parse(last)?);
+            Some((h, modifiers))
+        }
+    }
 }
 
 /// Read a quoted parameter value.
-fn decode_quoted(characters: &[char]) -> Option<(String, usize)> {
+fn decode_quoted(rest: &str) -> Option<(Cow<'_, str>, usize)> {
+    // Fast path: if the next quote comes before any backslash, borrow directly.
+    if let Some(quote_pos) = rest.find('"') {
+        if !rest[..quote_pos].contains('\\') {
+            return Some((Cow::Borrowed(&rest[..quote_pos]), quote_pos + 1));
+        }
+    }
+
     let mut decoded = String::new();
     let mut escaped = false;
-    let mut consumed = 0usize;
 
-    for character in characters {
-        consumed += 1;
+    for (idx, character) in rest.char_indices() {
+        let next_idx = idx + character.len_utf8();
         if escaped {
             match character {
                 '\\' => decoded.push('\\'),
@@ -1047,68 +1326,61 @@ fn decode_quoted(characters: &[char]) -> Option<(String, usize)> {
         }
         match character {
             '\\' => escaped = true,
-            '"' => return Some((decoded, consumed)),
-            other => decoded.push(*other),
+            '"' => return Some((Cow::Owned(decoded), next_idx)),
+            other => decoded.push(other),
         }
     }
     None
 }
 
 /// Read an unquoted parameter value, which runs up to the next parameter.
-fn take_bare_value(characters: &[char]) -> Option<(String, usize)> {
+fn take_bare_value(rest: &str) -> Option<(&str, usize)> {
     let mut index = 0usize;
     let mut end = 0usize;
-    while index < characters.len() {
-        if characters[index].is_whitespace() {
-            while index < characters.len() && characters[index].is_whitespace() {
-                index += 1;
-            }
-            if starts_parameter(&characters[index..]) {
+    while index < rest.len() {
+        let ch = rest[index..].chars().next()?;
+        if ch.is_whitespace() {
+            index = skip_ws(rest, index);
+            if starts_parameter(&rest[index..]) {
                 break;
             }
         } else {
-            index += 1;
+            index += ch.len_utf8();
             end = index;
         }
     }
     if end == 0 {
         return None;
     }
-    Some((characters[..end].iter().collect(), end))
+    Some((&rest[..end], end))
 }
 
 /// Whether the text starts a `key=` parameter.
-fn starts_parameter(characters: &[char]) -> bool {
+fn starts_parameter(rest: &str) -> bool {
     let mut index = 0usize;
-    while index < characters.len() && !characters[index].is_whitespace() && characters[index] != '='
-    {
-        index += 1;
+    while index < rest.len() {
+        let Some(ch) = rest[index..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() || ch == '=' {
+            break;
+        }
+        index += ch.len_utf8();
     }
     if index == 0 {
         return false;
     }
-    let mut rest = index;
-    while rest < characters.len() && characters[rest].is_whitespace() {
-        rest += 1;
-    }
-    characters.get(rest) == Some(&'=')
+    let after_ws = skip_ws(rest, index);
+    rest[after_ws..].starts_with('=')
 }
 
 /// Read a date or time token's parameters.
-fn parse_date_time(token: &ParsedToken) -> Option<DateTimeToken> {
+fn parse_date_time<'a>(token: &ParsedToken<'a>) -> Option<DateTimeToken<'a>> {
     if !token.has_only(&["offset", "format", "locale"]) {
         return None;
     }
-    let format = token
-        .parameters
-        .iter()
-        .find(|(key, _)| key == "format")
-        .map(|(_, value)| value.clone());
-    let locale_identifier = token
-        .parameters
-        .iter()
-        .find(|(key, _)| key == "locale")
-        .map(|(_, value)| value.clone());
+    let format = token.find_param("format").cloned();
+    let locale_identifier = token.find_param("locale").cloned();
 
     // These are mutually exclusive; a template asking for both is ambiguous.
     if format.is_some() && locale_identifier.is_some() {
@@ -1124,16 +1396,20 @@ fn parse_date_time(token: &ParsedToken) -> Option<DateTimeToken> {
         return None;
     }
 
-    let mut offsets = Vec::new();
-    if let Some((_, raw)) = token.parameters.iter().find(|(key, _)| key == "offset") {
-        offsets = parse_offsets(raw)?;
-    }
+    let offsets = match token.find_param("offset") {
+        Some(raw) => parse_offsets(raw)?,
+        None => OffsetList::new(),
+    };
 
-    let kind = match token.command.as_str() {
-        "date" => DateTimeKind::Date,
-        "time" => DateTimeKind::Time,
-        "datetime" => DateTimeKind::DateTime,
-        _ => DateTimeKind::Weekday,
+    let cmd = token.command;
+    let kind = if cmd.eq_ignore_ascii_case("date") {
+        DateTimeKind::Date
+    } else if cmd.eq_ignore_ascii_case("time") {
+        DateTimeKind::Time
+    } else if cmd.eq_ignore_ascii_case("datetime") {
+        DateTimeKind::DateTime
+    } else {
+        DateTimeKind::Weekday
     };
 
     Some(DateTimeToken {
@@ -1145,15 +1421,10 @@ fn parse_date_time(token: &ParsedToken) -> Option<DateTimeToken> {
 }
 
 /// Read the offsets of a date token: `"+2y +5M"`, `"-3d"`.
-fn parse_offsets(raw: &str) -> Option<Vec<Offset>> {
-    let pieces: Vec<&str> = raw.split_whitespace().collect();
-    if pieces.is_empty() {
-        return None;
-    }
-
-    let mut offsets = Vec::new();
-    for piece in pieces {
-        let unit = piece.chars().last()?;
+fn parse_offsets(raw: &str) -> Option<OffsetList> {
+    let mut offsets = OffsetList::new();
+    for piece in raw.split_whitespace() {
+        let unit = piece.chars().next_back()?;
         let component = match unit {
             'm' => OffsetComponent::Minute,
             'h' => OffsetComponent::Hour,
@@ -1169,44 +1440,43 @@ fn parse_offsets(raw: &str) -> Option<Vec<Offset>> {
         let value = amount.parse::<i64>().ok()?;
         offsets.push(Offset { component, value });
     }
-    Some(offsets)
+    if offsets.is_empty() {
+        None
+    } else {
+        Some(offsets)
+    }
 }
 
 /// Read an argument token's parameters.
-fn parse_argument(token: &ParsedToken) -> Option<ArgumentToken> {
+fn parse_argument<'a>(token: &ParsedToken<'a>) -> Option<ArgumentToken<'a>> {
     if !token.has_only(&["name", "default", "options"]) {
         return None;
     }
-    let name = token
-        .parameters
-        .iter()
-        .find(|(key, _)| key == "name")
-        .map(|(_, value)| value.trim_matches(is_whitespace).to_string())
-        .unwrap_or_else(|| "Argument".to_string());
+    let name: Cow<'a, str> = match token.find_param("name") {
+        Some(Cow::Borrowed(s)) => Cow::Borrowed(s.trim_matches(is_whitespace)),
+        Some(Cow::Owned(s)) => Cow::Owned(s.trim_matches(is_whitespace).to_string()),
+        None => Cow::Borrowed("Argument"),
+    };
     if name.is_empty() {
         return None;
     }
 
-    let options: Vec<String> = token
-        .parameters
-        .iter()
-        .find(|(key, _)| key == "options")
-        .map(|(_, raw)| {
-            raw.split(',')
+    let options: Vec<String> = match token.find_param("options") {
+        Some(raw) => {
+            let parsed: Vec<String> = raw
+                .split(',')
                 .map(|option| option.trim_matches(is_whitespace).to_string())
                 .filter(|option| !option.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    if token.parameters.iter().any(|(key, _)| key == "options") && options.is_empty() {
-        return None;
-    }
+                .collect();
+            if parsed.is_empty() {
+                return None;
+            }
+            parsed
+        }
+        None => Vec::new(),
+    };
 
-    let default_value = token
-        .parameters
-        .iter()
-        .find(|(key, _)| key == "default")
-        .map(|(_, value)| value.clone());
+    let default_value = token.find_param("default").cloned();
 
     Some(ArgumentToken {
         name,
@@ -1222,6 +1492,20 @@ fn is_whitespace(character: char) -> bool {
 
 /// How many user-perceived characters a string has.
 fn grapheme_count(text: &str) -> usize {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut crlf = 0usize;
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+                crlf += 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return bytes.len() - crlf;
+    }
     text.graphemes(true).count()
 }
 

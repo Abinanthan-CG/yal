@@ -12,10 +12,13 @@ pub use detail::{
     detail_preview_text, detail_text_fingerprint, utf16_slice, word_bounds_utf16, DetailTextState,
 };
 
+use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::{
     Common::{
@@ -23,25 +26,24 @@ use windows::Win32::Graphics::Direct2D::{
         D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F,
         D2D_SIZE_U,
     },
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
-    ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_SLASHED_ZERO,
-    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_SLASHED_ZERO, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -61,6 +63,103 @@ const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
 
 /// Maximum GPU-cached application icon bitmaps to keep RAM strictly bounded.
 const MAX_CACHED_BITMAPS: usize = 128;
+
+/// Maximum cached DirectWrite text layouts per renderer (cleared cleanly at cap or on DPI change).
+const MAX_TEXT_LAYOUT_CACHE: usize = 256;
+
+/// Maximum text byte length eligible for `IDWriteTextLayout` caching.
+const MAX_CACHED_TEXT_BYTES: usize = 8192;
+
+const LAYOUT_STYLE_PLAIN: u8 = 0;
+const LAYOUT_STYLE_TABULAR: u8 = 1;
+const LAYOUT_STYLE_KEYCAP: u8 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextLayoutCacheKey {
+    format_ptr: usize,
+    style_tag: u8,
+    max_w_bits: u32,
+    max_h_bits: u32,
+    text: String,
+}
+
+trait LayoutCacheKeyRef {
+    fn key_parts(&self) -> (usize, u8, u32, u32, &str);
+}
+
+impl LayoutCacheKeyRef for TextLayoutCacheKey {
+    #[inline]
+    fn key_parts(&self) -> (usize, u8, u32, u32, &str) {
+        (
+            self.format_ptr,
+            self.style_tag,
+            self.max_w_bits,
+            self.max_h_bits,
+            self.text.as_str(),
+        )
+    }
+}
+
+struct BorrowedLayoutKey<'a> {
+    format_ptr: usize,
+    style_tag: u8,
+    max_w_bits: u32,
+    max_h_bits: u32,
+    text: &'a str,
+}
+
+impl LayoutCacheKeyRef for BorrowedLayoutKey<'_> {
+    #[inline]
+    fn key_parts(&self) -> (usize, u8, u32, u32, &str) {
+        (
+            self.format_ptr,
+            self.style_tag,
+            self.max_w_bits,
+            self.max_h_bits,
+            self.text,
+        )
+    }
+}
+
+impl<'a> Borrow<dyn LayoutCacheKeyRef + 'a> for TextLayoutCacheKey {
+    fn borrow(&self) -> &(dyn LayoutCacheKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn LayoutCacheKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn LayoutCacheKeyRef + '_ {}
+
+impl Hash for dyn LayoutCacheKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl Hash for TextLayoutCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+/// Cache key for the window surface's static vertical linear gradient brush:
+/// `(top_rgba_bits, bottom_rgba_bits, header_h_bits, height_bits)`.
+type SurfaceGradientKey = ([u32; 4], [u32; 4], u32, u32);
+
+#[inline]
+fn color_key_bits(c: Color) -> [u32; 4] {
+    [
+        c.red.to_bits(),
+        c.green.to_bits(),
+        c.blue.to_bits(),
+        c.alpha.to_bits(),
+    ]
+}
 
 /// `D2DERR_RECREATE_TARGET` (`0x8899000C`) — signals the caller to rebuild the render target.
 const D2DERR_RECREATE_TARGET_HRESULT: windows::core::HRESULT =
@@ -113,6 +212,8 @@ pub struct Renderer {
     solid_brush: ID2D1SolidColorBrush,
     effect_brush: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, ID2D1Bitmap>,
+    text_layouts: RefCell<HashMap<TextLayoutCacheKey, IDWriteTextLayout>>,
+    surface_gradient: Option<(SurfaceGradientKey, ID2D1LinearGradientBrush)>,
     footer_hit_boxes: Vec<FooterHitBox>,
     last_pixel_size: (u32, u32),
 }
@@ -120,14 +221,8 @@ pub struct Renderer {
 impl Renderer {
     /// Binds a renderer to a window at the given monitor DPI.
     pub fn new(hwnd: HWND, dpi: f32) -> Result<Self, String> {
-        let factory: ID2D1Factory = unsafe {
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                .map_err(|error| format!("Direct2D could not start: {error}"))?
-        };
-        let dwrite: IDWriteFactory = unsafe {
-            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-                .map_err(|error| format!("DirectWrite could not start: {error}"))?
-        };
+        let factory = crate::d2d_shared::shared_d2d_factory()?;
+        let dwrite = crate::d2d_shared::shared_dwrite_factory()?;
 
         let dpi = dpi.max(96.0);
         let properties = D2D1_RENDER_TARGET_PROPERTIES {
@@ -408,6 +503,8 @@ impl Renderer {
             solid_brush,
             effect_brush,
             bitmaps: HashMap::new(),
+            text_layouts: RefCell::new(HashMap::with_capacity(64)),
+            surface_gradient: None,
             footer_hit_boxes: Vec::new(),
             last_pixel_size: (1, 1),
         };
@@ -457,6 +554,10 @@ impl Renderer {
     /// Synchronize the render target DPI with the monitor hosting the window.
     pub fn set_dpi(&mut self, dpi: f32) {
         let dpi = dpi.max(96.0);
+        if (self.dpi - dpi).abs() > f32::EPSILON {
+            self.text_layouts.borrow_mut().clear();
+            self.surface_gradient = None;
+        }
         self.dpi = dpi;
         unsafe {
             self.target.SetDpi(dpi, dpi);
@@ -970,41 +1071,59 @@ impl Renderer {
             // Keep the header band solid `theme.background` so the native Win32 `EDIT` control
             // (`theme.field == theme.background`) blends 100% seamlessly, then glide smoothly
             // down into `theme.background_secondary` across the body.
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: to_d2d(theme.background),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: to_d2d(theme.background_secondary),
-                },
-            ];
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 {
-                    X: 0.0,
-                    Y: header_h,
-                },
-                endPoint: Vector2 { X: 0.0, Y: height },
-            };
-            unsafe {
-                if let Ok(collection) = self.target.CreateGradientStopCollection(
-                    &stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    if let Ok(grad) =
-                        self.target
-                            .CreateLinearGradientBrush(&props, None, &collection)
-                    {
-                        let body = D2D_RECT_F {
-                            left: 0.0,
-                            top: header_h,
-                            right: width,
-                            bottom: height,
-                        };
-                        self.target.FillRectangle(&body, &grad);
-                    }
+            let key: SurfaceGradientKey = (
+                color_key_bits(theme.background),
+                color_key_bits(theme.background_secondary),
+                header_h.to_bits(),
+                height.to_bits(),
+            );
+            let cache_hit = self
+                .surface_gradient
+                .as_ref()
+                .is_some_and(|(cached_key, _)| *cached_key == key);
+            if !cache_hit {
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: to_d2d(theme.background),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: to_d2d(theme.background_secondary),
+                    },
+                ];
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 {
+                        X: 0.0,
+                        Y: header_h,
+                    },
+                    endPoint: Vector2 { X: 0.0, Y: height },
+                };
+                let built = unsafe {
+                    self.target
+                        .CreateGradientStopCollection(
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        )
+                        .ok()
+                        .and_then(|collection| {
+                            self.target
+                                .CreateLinearGradientBrush(&props, None, &collection)
+                                .ok()
+                        })
+                };
+                self.surface_gradient = built.map(|grad| (key, grad));
+            }
+            if let Some((_, grad)) = self.surface_gradient.as_ref() {
+                let body = D2D_RECT_F {
+                    left: 0.0,
+                    top: header_h,
+                    right: width,
+                    bottom: height,
+                };
+                unsafe {
+                    self.target.FillRectangle(&body, grad);
                 }
             }
         }
@@ -1172,10 +1291,6 @@ impl Renderer {
             }
         }
     }
-
-    /// Keep `ID2D1LinearGradientBrush` import actively used and clean.
-    #[allow(dead_code)]
-    fn _assert_linear_brush_type(_: &ID2D1LinearGradientBrush) {}
 
     fn fill_rect(&mut self, left: f32, top: f32, right: f32, bottom: f32, color: Color) {
         let rect = D2D_RECT_F {
@@ -1487,6 +1602,72 @@ impl Renderer {
         }
     }
 
+    fn layout_cached(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        width: f32,
+        height: f32,
+        style_tag: u8,
+        typography: Option<&IDWriteTypography>,
+    ) -> Option<IDWriteTextLayout> {
+        if text.is_empty() || width <= 0.0 {
+            return None;
+        }
+        let cacheable = text.len() <= MAX_CACHED_TEXT_BYTES;
+        let format_ptr = format.as_raw() as usize;
+        let max_w_bits = width.to_bits();
+        let max_h_bits = height.to_bits();
+        if cacheable {
+            let lookup = BorrowedLayoutKey {
+                format_ptr,
+                style_tag,
+                max_w_bits,
+                max_h_bits,
+                text,
+            };
+            if let Some(hit) = self
+                .text_layouts
+                .borrow()
+                .get(&lookup as &dyn LayoutCacheKeyRef)
+            {
+                return Some(hit.clone());
+            }
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe {
+            self.dwrite
+                .CreateTextLayout(&wide, format, width, height)
+                .ok()?
+        };
+        if let Some(typo) = typography {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: wide.len() as u32,
+            };
+            unsafe {
+                let _ = layout.SetTypography(typo, range);
+            }
+        }
+        if cacheable {
+            let mut cache = self.text_layouts.borrow_mut();
+            if cache.len() >= MAX_TEXT_LAYOUT_CACHE {
+                cache.clear();
+            }
+            cache.insert(
+                TextLayoutCacheKey {
+                    format_ptr,
+                    style_tag,
+                    max_w_bits,
+                    max_h_bits,
+                    text: text.to_string(),
+                },
+                layout.clone(),
+            );
+        }
+        Some(layout)
+    }
+
     fn layout(
         &self,
         text: &str,
@@ -1494,15 +1675,7 @@ impl Renderer {
         width: f32,
         height: f32,
     ) -> Option<IDWriteTextLayout> {
-        if text.is_empty() || width <= 0.0 {
-            return None;
-        }
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            self.dwrite
-                .CreateTextLayout(&wide, format, width, height)
-                .ok()
-        }
+        self.layout_cached(text, format, width, height, LAYOUT_STYLE_PLAIN, None)
     }
 
     pub(super) fn layout_tabular(
@@ -1512,17 +1685,14 @@ impl Renderer {
         width: f32,
         height: f32,
     ) -> Option<IDWriteTextLayout> {
-        let layout = self.layout(text, format, width, height)?;
-        if let Some(typo) = self.tnum_typography.as_ref() {
-            let range = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: text.encode_utf16().count() as u32,
-            };
-            unsafe {
-                let _ = layout.SetTypography(typo, range);
-            }
-        }
-        Some(layout)
+        self.layout_cached(
+            text,
+            format,
+            width,
+            height,
+            LAYOUT_STYLE_TABULAR,
+            self.tnum_typography.as_ref(),
+        )
     }
 
     pub(super) fn layout_keycap(
@@ -1532,17 +1702,14 @@ impl Renderer {
         width: f32,
         height: f32,
     ) -> Option<IDWriteTextLayout> {
-        let layout = self.layout(text, format, width, height)?;
-        if let Some(typo) = self.keycap_typography.as_ref() {
-            let range = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: text.encode_utf16().count() as u32,
-            };
-            unsafe {
-                let _ = layout.SetTypography(typo, range);
-            }
-        }
-        Some(layout)
+        self.layout_cached(
+            text,
+            format,
+            width,
+            height,
+            LAYOUT_STYLE_KEYCAP,
+            self.keycap_typography.as_ref(),
+        )
     }
 }
 
@@ -1596,7 +1763,7 @@ pub(crate) fn resolve_font_family<'a>(dwrite: &IDWriteFactory, candidates: &[&'a
 pub(crate) fn system_has_segoe_ui_variable() -> bool {
     static HAS_VAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAS_VAR.get_or_init(|| {
-        unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
+        crate::d2d_shared::shared_dwrite_factory()
             .ok()
             .is_some_and(|dwrite| {
                 resolve_font_family(&dwrite, &[FONT_FAMILY, "Segoe UI"]) == FONT_FAMILY

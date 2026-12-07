@@ -221,17 +221,27 @@ impl FrequentEmojiStore {
 
     /// The most-used characters, with the recency breaking a tie.
     pub fn top(&self, n: usize) -> Vec<String> {
-        let mut sorted = self.records.clone();
-        sorted.sort_by(|left, right| {
+        self.top_borrowed(n)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Borrowed slices of the top `n` most-used characters without cloning strings.
+    pub(crate) fn top_borrowed(&self, n: usize) -> Vec<&str> {
+        if self.records.is_empty() || n == 0 {
+            return Vec::new();
+        }
+        let mut refs: Vec<&FrequentEmoji> = self.records.iter().collect();
+        refs.sort_by(|left, right| {
             right
                 .count
                 .cmp(&left.count)
                 .then_with(|| right.last_used.cmp(&left.last_used))
         });
-        sorted
-            .into_iter()
+        refs.into_iter()
             .take(n)
-            .map(|record| record.glyph)
+            .map(|record| record.glyph.as_str())
             .collect()
     }
 

@@ -17,6 +17,12 @@ pub struct SearchText {
     units: Vec<u16>,
     /// Word starts no separator marks, such as a capital after a lowercase letter.
     humps: Vec<usize>,
+    /// 64-bit presence bitmask of non-separator UTF-16 units.
+    mask: u64,
+    /// 128-bit ordered-pair presence bloom mask of non-separator UTF-16 units.
+    pair_mask: u128,
+    /// Number of non-separator units in `units`.
+    letters: usize,
 }
 
 impl SearchText {
@@ -30,11 +36,10 @@ impl SearchText {
         } else {
             None
         };
-        let units = latin
-            .clone()
-            .unwrap_or_else(|| normalized(raw))
-            .encode_utf16()
-            .collect();
+        let units: Vec<u16> = latin
+            .as_deref()
+            .map(|s| s.encode_utf16().collect())
+            .unwrap_or_else(|| normalized(raw).encode_utf16().collect());
         // A name read in another script has no Latin humps, because the
         // reading is a different text.
         let humps = if latin.is_none() {
@@ -42,14 +47,30 @@ impl SearchText {
         } else {
             Vec::new()
         };
-        SearchText { units, humps }
+        let (mask, pair_mask, letters) = unit_mask_and_letters(&units);
+        SearchText {
+            units,
+            humps,
+            mask,
+            pair_mask,
+            letters,
+        }
     }
 
     /// A text built from its units, for an entry that holds no name yet.
     pub fn from_units(units: Vec<u16>) -> SearchText {
+        Self::from_parts(units, Vec::new())
+    }
+
+    /// Build directly from pre-folded units and humps.
+    pub(crate) fn from_parts(units: Vec<u16>, humps: Vec<usize>) -> SearchText {
+        let (mask, pair_mask, letters) = unit_mask_and_letters(&units);
         SearchText {
             units,
-            humps: Vec::new(),
+            humps,
+            mask,
+            pair_mask,
+            letters,
         }
     }
 
@@ -68,13 +89,26 @@ impl SearchText {
         &self.humps
     }
 
+    /// The 64-bit presence bitmask of non-separator units.
+    #[inline]
+    pub fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    /// The count of non-separator units.
+    #[inline]
+    pub fn letters(&self) -> usize {
+        self.letters
+    }
+
     pub fn is_empty(&self) -> bool {
         self.units.is_empty()
     }
 
     /// Two texts as one phrase, so `brew search` reaches `Search` under `Brew`.
     pub fn joined_with(&self, other: &SearchText) -> SearchText {
-        let mut units = self.units.clone();
+        let mut units = Vec::with_capacity(self.units.len() + 1 + other.units.len());
+        units.extend_from_slice(&self.units);
         units.push(SPACE);
         units.extend_from_slice(&other.units);
         let offset = self.units.len() + 1;
@@ -84,22 +118,84 @@ impl SearchText {
             .copied()
             .chain(other.humps.iter().map(|hump| hump + offset))
             .collect();
-        SearchText { units, humps }
+        let (mask, pair_mask, letters) = unit_mask_and_letters(&units);
+        SearchText {
+            units,
+            humps,
+            mask,
+            pair_mask,
+            letters,
+        }
     }
+}
+
+#[inline]
+pub fn unit_bit(u: u16) -> u64 {
+    let bit = match u {
+        0x61..=0x7A => u - 0x61,
+        0x30..=0x39 => 26 + (u - 0x30),
+        _ => 36 + (u as u32 % 28) as u16,
+    };
+    1u64 << bit
+}
+
+#[inline]
+fn unit_code(u: u16) -> u32 {
+    match u {
+        0x61..=0x7A => (u - 0x61) as u32,
+        0x30..=0x39 => (26 + (u - 0x30)) as u32,
+        _ => 36 + (u as u32 % 28),
+    }
+}
+
+#[inline]
+fn unit_mask_and_letters(units: &[u16]) -> (u64, u128, usize) {
+    let mut mask = 0u64;
+    let mut pair_mask = 0u128;
+    let mut letters = 0usize;
+    let mut seen = [0u32; 64];
+    let mut seen_len = 0usize;
+    for &u in units {
+        if !is_separator(u) {
+            letters += 1;
+            let code = unit_code(u);
+            let b_mask = 1u64 << code;
+            for &prev in &seen[..seen_len] {
+                let h1 = (prev.wrapping_mul(37).wrapping_add(code)) & 127;
+                let h2 = (prev.wrapping_mul(73) ^ code.wrapping_mul(19)) & 127;
+                pair_mask |= (1u128 << h1) | (1u128 << h2);
+            }
+            if (mask & b_mask) == 0 && seen_len < 64 {
+                seen[seen_len] = code;
+                seen_len += 1;
+            }
+            mask |= b_mask;
+        }
+    }
+    (mask, pair_mask, letters)
 }
 
 /// The space between two words.
 pub const SPACE: u16 = 0x20;
 
-/// Below this many letters the pre-check costs more than the alignment it
-/// would skip.
-const PRECHECK_THRESHOLD: usize = 2;
+/// Reusable scratch buffers for DP alignment when target length exceeds the stack fast-path.
+#[derive(Debug, Default, Clone)]
+pub struct MatchScratch {
+    previous: Vec<i64>,
+    current: Vec<i64>,
+}
+
+impl MatchScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// The word starts of a name.
 ///
 /// ASCII only: its fold keeps every index, where a non-ASCII fold can shift
 /// them.
-fn humps_in(raw: &str) -> Vec<usize> {
+pub(crate) fn humps_in(raw: &str) -> Vec<usize> {
     let mut humps = Vec::new();
     let bytes = raw.as_bytes();
     let mut before_previous: u8 = 0;
@@ -161,23 +257,265 @@ pub fn is_separator(unit: u16) -> bool {
 
 /// The best alignment of a query over a text, where a word start outscores any
 /// other letter.
+#[inline]
 pub fn match_text(query: &SearchText, target: &SearchText) -> Option<Outcome> {
     let q = &query.units;
     let t = &target.units;
     if q.is_empty() {
         return None;
     }
+    let letters = query.letters;
+    if letters > t.len()
+        || (target.mask & query.mask) != query.mask
+        || (target.pair_mask & query.pair_mask) != query.pair_mask
+    {
+        return None;
+    }
     if q == t {
         return Some(Outcome::Exact);
     }
-    let letters = q.iter().filter(|unit| !is_separator(**unit)).count();
-    if letters > t.len() {
+    if letters == q.len() {
+        if let Some(res) = align_sparse_small(q, t, &target.humps, None) {
+            return res;
+        }
+    }
+    if !is_rough_subsequence(q, t) {
         return None;
     }
-    if letters > PRECHECK_THRESHOLD && !is_rough_subsequence(q, t) {
+    align_dispatch(q, t, &target.humps, letters, None)
+}
+
+/// The best alignment of a query over a text, reusing `scratch` when `target` exceeds the stack buffer.
+#[inline]
+pub fn match_text_with_scratch(
+    query: &SearchText,
+    target: &SearchText,
+    scratch: &mut MatchScratch,
+) -> Option<Outcome> {
+    let q = &query.units;
+    let t = &target.units;
+    if q.is_empty() {
         return None;
     }
-    align(q, t, &target.humps, letters)
+    let letters = query.letters;
+    if letters > t.len()
+        || (target.mask & query.mask) != query.mask
+        || (target.pair_mask & query.pair_mask) != query.pair_mask
+    {
+        return None;
+    }
+    if q == t {
+        return Some(Outcome::Exact);
+    }
+    if letters == q.len() {
+        if let Some(res) = align_sparse_small(q, t, &target.humps, None) {
+            return res;
+        }
+    }
+    if !is_rough_subsequence(q, t) {
+        return None;
+    }
+    align_dispatch(q, t, &target.humps, letters, Some(scratch))
+}
+
+/// Align `query` against `target`, returning `Some(outcome)` only if `outcome`
+/// is accepted by `sensitivity` (pruning DP rows that cannot reach the threshold).
+#[inline]
+pub fn match_if_passing(
+    query: &SearchText,
+    target: &SearchText,
+    sensitivity: SearchSensitivity,
+    scratch: &mut MatchScratch,
+) -> Option<Outcome> {
+    let q = &query.units;
+    let t = &target.units;
+    if q.is_empty() {
+        return None;
+    }
+    let letters = query.letters;
+    if letters > t.len()
+        || (target.mask & query.mask) != query.mask
+        || (target.pair_mask & query.pair_mask) != query.pair_mask
+    {
+        return None;
+    }
+    if q == t {
+        return Some(Outcome::Exact);
+    }
+    if letters == q.len() {
+        let q_len = q.len() as i64;
+        let min_score = match sensitivity {
+            SearchSensitivity::Low => 1,
+            SearchSensitivity::Medium => ((3 * (q_len - 2) + 9) / 2).max(1),
+            SearchSensitivity::High => 2 * q_len + 1,
+        };
+        if let Some(res) = align_sparse_small(q, t, &target.humps, Some(min_score)) {
+            return res;
+        }
+    }
+    if !is_rough_subsequence(q, t) {
+        return None;
+    }
+    let outcome = align_dispatch(q, t, &target.humps, letters, Some(scratch))?;
+    if sensitivity.accepts(&outcome, q.len()) {
+        Some(outcome)
+    } else {
+        None
+    }
+}
+
+/// Fast boolean check whether `query` matches `target` at `sensitivity` without
+/// returning the score, pruning DP rows whose remaining theoretical ceiling
+/// falls below `sensitivity`'s minimum required score.
+#[inline]
+pub fn matches_with_sensitivity(
+    query: &SearchText,
+    target: &SearchText,
+    sensitivity: SearchSensitivity,
+    scratch: &mut MatchScratch,
+) -> bool {
+    match_if_passing(query, target, sensitivity, scratch).is_some()
+}
+
+const SPARSE_CAP: usize = 8;
+
+/// Ultra-compact register/stack sparse DP for separator-free queries when each query
+/// character occurs at most `SPARSE_CAP` (8) times in `t`.
+/// Returns `Some(Option<Outcome>)` when handled within `SPARSE_CAP`, or `None` to fall back.
+#[inline]
+fn align_sparse_small(
+    q: &[u16],
+    t: &[u16],
+    humps: &[usize],
+    min_score: Option<i64>,
+) -> Option<Option<Outcome>> {
+    let width = t.len();
+    let q_len = q.len();
+    let max_step: i64 = if humps.is_empty() { 2 } else { 3 };
+
+    let mut prev_cols = [0usize; SPARSE_CAP];
+    let mut prev_scores = [0i64; SPARSE_CAP];
+    let mut curr_cols = [0usize; SPARSE_CAP];
+    let mut curr_scores = [0i64; SPARSE_CAP];
+
+    // Row 0
+    let u0 = q[0];
+    let last_col = if q_len > 1 {
+        let u_last = q[q_len - 1];
+        let Some(pos) = t.iter().rposition(|&c| c == u_last) else {
+            return Some(None);
+        };
+        if pos < q_len - 1 {
+            return Some(None);
+        }
+        pos
+    } else {
+        width - 1
+    };
+    let eff_width = last_col + 1;
+    let upper0 = eff_width - (q_len - 1);
+    let Some(first0) = t[..upper0].iter().position(|&c| c == u0) else {
+        return Some(None);
+    };
+    let pts0 = if first0 == 0 {
+        4
+    } else {
+        word_points(t, first0, humps)
+    };
+    prev_cols[0] = first0;
+    prev_scores[0] = pts0;
+    let mut prev_len = 1usize;
+    let mut row_max = pts0;
+
+    let mut search_from = first0 + 1;
+    while search_from < upper0 {
+        let Some(rel) = t[search_from..upper0].iter().position(|&c| c == u0) else {
+            break;
+        };
+        if prev_len >= SPARSE_CAP {
+            return None;
+        }
+        let col = search_from + rel;
+        let pts = word_points(t, col, humps);
+        prev_cols[prev_len] = col;
+        prev_scores[prev_len] = pts;
+        prev_len += 1;
+        row_max = row_max.max(pts);
+        search_from = col + 1;
+    }
+
+    if let Some(min_s) = min_score {
+        let rem = (q_len - 1) as i64;
+        if row_max + max_step * rem < min_s {
+            return Some(None);
+        }
+    }
+
+    // Subsequent rows 1..q_len
+    for (r, &unit) in q.iter().enumerate().skip(1) {
+        let lower = prev_cols[0] + 1;
+        let upper = eff_width - (q_len - 1 - r);
+        if lower >= upper {
+            return Some(None);
+        }
+        let mut curr_len = 0usize;
+        let mut p_idx = 0usize;
+        let mut gap_best = i64::MIN;
+        row_max = i64::MIN;
+
+        let mut scan = lower;
+        while scan < upper {
+            let Some(rel) = t[scan..upper].iter().position(|&c| c == unit) else {
+                break;
+            };
+            if curr_len >= SPARSE_CAP {
+                return None;
+            }
+            let col = scan + rel;
+            while p_idx < prev_len && prev_cols[p_idx] + 2 <= col {
+                gap_best = gap_best.max(prev_scores[p_idx]);
+                p_idx += 1;
+            }
+            let adjacent = if p_idx < prev_len && prev_cols[p_idx] + 1 == col {
+                prev_scores[p_idx]
+            } else {
+                i64::MIN
+            };
+            let points = word_points(t, col, humps);
+            let mut best = i64::MIN;
+            if adjacent != i64::MIN {
+                best = adjacent + points;
+            }
+            if gap_best != i64::MIN {
+                best = best.max(gap_best + points - 1);
+            }
+            if best != i64::MIN {
+                curr_cols[curr_len] = col;
+                curr_scores[curr_len] = best;
+                curr_len += 1;
+                row_max = row_max.max(best);
+            }
+            scan = col + 1;
+        }
+
+        if curr_len == 0 || row_max == i64::MIN {
+            return Some(None);
+        }
+        if let Some(min_s) = min_score {
+            let rem = (q_len - 1 - r) as i64;
+            if row_max + max_step * rem < min_s {
+                return Some(None);
+            }
+        }
+        prev_cols[..curr_len].copy_from_slice(&curr_cols[..curr_len]);
+        prev_scores[..curr_len].copy_from_slice(&curr_scores[..curr_len]);
+        prev_len = curr_len;
+    }
+
+    Some(Some(Outcome::Scored {
+        score: row_max,
+        skipped: 0,
+    }))
 }
 
 /// A query separator may skip ahead, so this only rules out a letter the text
@@ -200,12 +538,59 @@ fn is_rough_subsequence(q: &[u16], t: &[u16]) -> bool {
     true
 }
 
-/// One row per query character; a running maximum keeps a row linear in the
-/// text.
-fn align(q: &[u16], t: &[u16], humps: &[usize], letters: usize) -> Option<Outcome> {
+const STACK_ALIGN_WIDTH: usize = 128;
+
+#[inline]
+fn align_dispatch(
+    q: &[u16],
+    t: &[u16],
+    humps: &[usize],
+    letters: usize,
+    scratch: Option<&mut MatchScratch>,
+) -> Option<Outcome> {
     let width = t.len();
+    if let Some(s) = scratch {
+        if s.previous.len() < width {
+            s.previous.resize(width, i64::MIN);
+            s.current.resize(width, i64::MIN);
+        }
+        return align_slices(
+            q,
+            t,
+            humps,
+            letters,
+            &mut s.previous[..width],
+            &mut s.current[..width],
+        );
+    }
+    if width <= STACK_ALIGN_WIDTH {
+        let mut previous = [0i64; STACK_ALIGN_WIDTH];
+        let mut current = [0i64; STACK_ALIGN_WIDTH];
+        return align_slices(
+            q,
+            t,
+            humps,
+            letters,
+            &mut previous[..width],
+            &mut current[..width],
+        );
+    }
     let mut previous = vec![i64::MIN; width];
     let mut current = vec![i64::MIN; width];
+    align_slices(q, t, humps, letters, &mut previous, &mut current)
+}
+
+/// One row per query character; a running maximum keeps a row linear in the
+/// text.
+fn align_slices<'a>(
+    q: &[u16],
+    t: &[u16],
+    humps: &[usize],
+    letters: usize,
+    mut previous: &'a mut [i64],
+    mut current: &'a mut [i64],
+) -> Option<Outcome> {
+    let width = t.len();
     // The first column the last kept row matched at; the next row starts
     // after it.
     let mut anchor: i64 = -1;
@@ -214,8 +599,8 @@ fn align(q: &[u16], t: &[u16], humps: &[usize], letters: usize) -> Option<Outcom
     let mut matched = 0usize;
     let mut skipped = 0usize;
 
-    for unit in q {
-        let unit_is_separator = is_separator(*unit);
+    for &unit in q {
+        let unit_is_separator = is_separator(unit);
         let lower = (anchor + 1) as usize;
         // Matched separators count against letters still owed, so the bound
         // can pass the end. The arithmetic is signed, because the bound can
@@ -226,27 +611,75 @@ fn align(q: &[u16], t: &[u16], humps: &[usize], letters: usize) -> Option<Outcom
         let mut gap_best = i64::MIN;
 
         if lower < upper {
-            for column in lower..upper {
-                if anchor >= 0 && column as i64 - 2 >= anchor {
-                    gap_best = gap_best.max(previous[column - 2]);
-                }
-                let candidate = t[column];
-                let same = candidate == *unit;
-                let both_separators = !same && unit_is_separator && is_separator(candidate);
-                if !(same || both_separators) {
-                    current[column] = i64::MIN;
-                    continue;
-                }
-                let points = if both_separators {
-                    1
-                } else if anchor < 0 && column == 0 {
-                    4
+            if anchor < 0 {
+                if !unit_is_separator {
+                    let rel = t[lower..upper].iter().position(|&c| c == unit)?;
+                    let start_col = lower + rel;
+                    first = start_col as i64;
+                    current[start_col] = if start_col == 0 {
+                        4
+                    } else {
+                        word_points(t, start_col, humps)
+                    };
+                    for column in (start_col + 1)..upper {
+                        if t[column] == unit {
+                            current[column] = word_points(t, column, humps);
+                        } else {
+                            current[column] = i64::MIN;
+                        }
+                    }
                 } else {
-                    word_points(t, column, humps)
-                };
-                if anchor < 0 {
-                    current[column] = points;
-                } else {
+                    for column in lower..upper {
+                        let candidate = t[column];
+                        let same = candidate == unit;
+                        let both_separators = !same && is_separator(candidate);
+                        if !(same || both_separators) {
+                            current[column] = i64::MIN;
+                            continue;
+                        }
+                        current[column] = if both_separators {
+                            1
+                        } else if column == 0 {
+                            4
+                        } else {
+                            word_points(t, column, humps)
+                        };
+                        if first < 0 {
+                            first = column as i64;
+                        }
+                    }
+                }
+            } else if !unit_is_separator {
+                let rel = t[lower..upper].iter().position(|&c| c == unit)?;
+                let start_col = lower + rel;
+                first = start_col as i64;
+                // Accumulate gap_best for skipped columns `lower..=start_col`
+                let gap_start = (anchor as usize).max(lower.saturating_sub(2));
+                if start_col >= 2 && start_col - 2 >= gap_start {
+                    for &prev_val in &previous[gap_start..=start_col - 2] {
+                        gap_best = gap_best.max(prev_val);
+                    }
+                }
+                let pts0 = word_points(t, start_col, humps);
+                let mut best0 = i64::MIN;
+                let adj0 = previous[start_col - 1];
+                if adj0 != i64::MIN {
+                    best0 = adj0 + pts0;
+                }
+                if gap_best != i64::MIN {
+                    best0 = best0.max(gap_best + pts0 - 1);
+                }
+                current[start_col] = best0;
+
+                for column in (start_col + 1)..upper {
+                    if column as i64 - 2 >= anchor {
+                        gap_best = gap_best.max(previous[column - 2]);
+                    }
+                    if t[column] != unit {
+                        current[column] = i64::MIN;
+                        continue;
+                    }
+                    let points = word_points(t, column, humps);
                     let mut best = i64::MIN;
                     let adjacent = previous[column - 1];
                     if adjacent != i64::MIN {
@@ -257,16 +690,46 @@ fn align(q: &[u16], t: &[u16], humps: &[usize], letters: usize) -> Option<Outcom
                     }
                     current[column] = best;
                 }
-                if first < 0 {
-                    first = column as i64;
+            } else {
+                for column in lower..upper {
+                    if column as i64 - 2 >= anchor {
+                        gap_best = gap_best.max(previous[column - 2]);
+                    }
+                    let candidate = t[column];
+                    let same = candidate == unit;
+                    let both_separators = !same && is_separator(candidate);
+                    if !(same || both_separators) {
+                        current[column] = i64::MIN;
+                        continue;
+                    }
+                    let points = if both_separators {
+                        1
+                    } else {
+                        word_points(t, column, humps)
+                    };
+                    let mut best = i64::MIN;
+                    let adjacent = previous[column - 1];
+                    if adjacent != i64::MIN {
+                        best = adjacent + points;
+                    }
+                    if gap_best != i64::MIN {
+                        best = best.max(gap_best + points - 1);
+                    }
+                    current[column] = best;
+                    if first < 0 {
+                        first = column as i64;
+                    }
                 }
             }
         }
 
         if first >= 0 {
+            if upper < width {
+                current[upper] = i64::MIN;
+            }
             anchor = first;
             matched += 1;
-            row_start = lower;
+            row_start = first as usize;
             row_end = upper;
             std::mem::swap(&mut previous, &mut current);
         } else if unit_is_separator {
@@ -295,9 +758,10 @@ fn align(q: &[u16], t: &[u16], humps: &[usize], letters: usize) -> Option<Outcom
 }
 
 /// The points a match at a column is worth.
+#[inline]
 fn word_points(t: &[u16], column: usize, humps: &[usize]) -> i64 {
     if (column > 0 && is_separator(t[column - 1]) && !is_separator(t[column]))
-        || humps.contains(&column)
+        || (!humps.is_empty() && humps.contains(&column))
     {
         3
     } else {

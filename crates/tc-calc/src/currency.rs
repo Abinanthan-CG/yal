@@ -143,12 +143,20 @@ fn build_table() -> HashMap<String, CurrencyDef> {
 ///
 /// The name may be the code, a noun, or a sign that has been folded into a code.
 pub fn by_name(name: &str) -> Option<CurrencyDef> {
+    if name.bytes().all(|b| !b.is_ascii_uppercase() && b < 0x80) {
+        return table().get(name).copied();
+    }
     table().get(&name.to_lowercase()).copied()
 }
 
 /// Whether the table knows a currency under `name`.
 pub fn knows(name: &str) -> bool {
     by_name(name).is_some()
+}
+
+/// Iterator over all registered currency keys in the static table.
+pub(crate) fn table_keys() -> impl Iterator<Item = &'static str> {
+    table().keys().map(String::as_str)
 }
 
 /// The currency a sign stands for, if the table knows one.
@@ -191,5 +199,17 @@ impl Catalog for CurrencyCatalog {
 
     fn currency_definition(&self, name: &str) -> Option<CurrencyDef> {
         by_name(name)
+    }
+
+    fn has_unit(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn has_currency(&self, name: &str) -> bool {
+        knows(name)
+    }
+
+    fn is_standard_catalog(&self) -> bool {
+        true
     }
 }

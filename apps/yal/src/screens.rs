@@ -3,6 +3,8 @@
 //! Wizard, Quick Notes, Quicklinks & Inline Arguments, File Search, Window
 //! Switcher, Calculator History, and Shell Runner.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -282,69 +284,409 @@ pub fn downsample_square_cover_premultiplied(
     })
 }
 
-/// Format a recorded clipboard source (either an `.exe` path or an app label)
-/// into a concise human-friendly app name for subtitles and metadata.
-fn friendly_source_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+fn system_time_zone() -> &'static jiff::tz::TimeZone {
+    static TZ: OnceLock<jiff::tz::TimeZone> = OnceLock::new();
+    TZ.get_or_init(jiff::tz::TimeZone::system)
+}
+
+struct SystemTzWindow {
+    cur_offset_ms: i64,
+    cur_start_ms: i64,
+    cur_end_ms: i64,
+    prev_offset_ms: i64,
+    prev_start_ms: i64,
+}
+
+fn system_tz_window() -> &'static SystemTzWindow {
+    static WINDOW: OnceLock<SystemTzWindow> = OnceLock::new();
+    WINDOW.get_or_init(|| {
+        let tz = system_time_zone();
+        let now_ts = jiff::Timestamp::now();
+        let cur_offset_ms = i64::from(tz.to_offset(now_ts).seconds()) * 1_000;
+        let min_ms = jiff::Timestamp::MIN.as_millisecond();
+        let max_ms = jiff::Timestamp::MAX.as_millisecond();
+        let prev_tr = tz.preceding(now_ts).next();
+        let cur_start_ms = prev_tr
+            .as_ref()
+            .map(|tr| tr.timestamp().as_millisecond())
+            .unwrap_or(min_ms)
+            .max(min_ms);
+        let cur_end_ms = tz
+            .following(now_ts)
+            .next()
+            .map(|tr| tr.timestamp().as_millisecond())
+            .unwrap_or(max_ms)
+            .min(max_ms);
+        let (prev_offset_ms, prev_start_ms) = if let Some(tr) = prev_tr {
+            let before_ts = tr.timestamp();
+            let prev_off = tz
+                .preceding(before_ts)
+                .next()
+                .map(|p| p.timestamp().as_millisecond())
+                .unwrap_or(min_ms)
+                .max(min_ms);
+            let sample_ms = cur_start_ms.saturating_sub(1_000);
+            let offset_ms = jiff::Timestamp::from_millisecond(sample_ms)
+                .map(|t| i64::from(tz.to_offset(t).seconds()) * 1_000)
+                .unwrap_or(cur_offset_ms);
+            (offset_ms, prev_off)
+        } else {
+            (cur_offset_ms, min_ms)
+        };
+        SystemTzWindow {
+            cur_offset_ms,
+            cur_start_ms,
+            cur_end_ms,
+            prev_offset_ms,
+            prev_start_ms,
+        }
+    })
+}
+
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || (0x09..=0x0d).contains(&b)
+}
+
+fn ends_with_exe_ignore_ascii_case(s: &str) -> bool {
+    s.len() >= 4 && s.is_char_boundary(s.len() - 4) && s[s.len() - 4..].eq_ignore_ascii_case(".exe")
+}
+
+#[inline]
+fn fast_trim(s: &str) -> &str {
+    let b = s.as_bytes();
+    if !b.is_empty() {
+        let first = b[0];
+        let last = b[b.len() - 1];
+        if first > b' ' && first < 0x80 && last > b' ' && last < 0x80 {
+            return s;
+        }
+    }
+    s.trim()
+}
+
+/// Collapse runs of Unicode whitespace into single ASCII spaces and stop
+/// immediately after `max_chars` characters, avoiding scanning or allocating
+/// the full text for large clipboard/snippet/note bodies.
+pub fn collapse_preview_line(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.is_empty() {
         return String::new();
     }
-    let looks_like_path = trimmed.contains('\\')
-        || trimmed.contains('/')
-        || trimmed.to_ascii_lowercase().ends_with(".exe");
-    if !looks_like_path {
-        return truncate_chars(trimmed, 28);
-    }
-    let stem = Path::new(trimmed)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(trimmed);
-    match stem.to_ascii_lowercase().as_str() {
-        "chrome" => "Chrome".to_string(),
-        "msedge" => "Edge".to_string(),
-        "firefox" => "Firefox".to_string(),
-        "code" => "VS Code".to_string(),
-        "windowsterminal" => "Terminal".to_string(),
-        "powershell" | "pwsh" => "PowerShell".to_string(),
-        "cmd" => "Command Prompt".to_string(),
-        "explorer" => "File Explorer".to_string(),
-        "notepad" => "Notepad".to_string(),
-        "opencode" => "OpenCode".to_string(),
-        "discord" => "Discord".to_string(),
-        "slack" => "Slack".to_string(),
-        "whatsapp" => "WhatsApp".to_string(),
-        "telegram" => "Telegram".to_string(),
-        other => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => {
-                    let cap = format!("{}{}", first.to_uppercase(), &stem[first.len_utf8()..]);
-                    truncate_chars(&cap, 28)
+    let bytes = text.as_bytes();
+    // Fast path for already-normalized single-spaced ASCII lines (no leading/trailing
+    // whitespace, no non-space whitespace like \n/\t/\r, no consecutive spaces).
+    if bytes[0] > b' ' && bytes[0] < 0x80 {
+        let scan_end = bytes.len().min(max_chars);
+        let mut i = 0usize;
+        let mut prev_space = false;
+        let mut clean = true;
+        while i < scan_end {
+            let b = bytes[i];
+            if b >= 0x80 || (b < b' ' && is_ascii_ws(b)) {
+                clean = false;
+                break;
+            }
+            if b == b' ' {
+                if prev_space {
+                    clean = false;
+                    break;
                 }
-                None => truncate_chars(stem, 28),
+                prev_space = true;
+            } else {
+                prev_space = false;
+            }
+            i += 1;
+        }
+        if clean {
+            if prev_space {
+                if i < bytes.len() && bytes[i] > b' ' && bytes[i] < 0x80 {
+                    return text[..i].to_string();
+                }
+                if i == bytes.len() {
+                    return text[..i - 1].to_string();
+                }
+            } else {
+                return text[..i].to_string();
             }
         }
     }
+    // Single-pass UTF-8 chunk copier: copies maximal runs of non-whitespace
+    // ASCII bytes in bulk and only decodes multi-byte chars when byte >= 0x80.
+    let mut i = 0usize;
+    let mut out = String::with_capacity(bytes.len().min(max_chars.saturating_mul(2)));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b <= b' ' && is_ascii_ws(b) {
+                if count > 0 {
+                    pending_space = true;
+                }
+                i += 1;
+                continue;
+            }
+            if pending_space {
+                out.push(' ');
+                count += 1;
+                pending_space = false;
+                if count >= max_chars {
+                    break;
+                }
+            }
+            let start = i;
+            let limit = (start + (max_chars - count)).min(bytes.len());
+            i += 1;
+            while i < limit {
+                let c = bytes[i];
+                if c >= 0x80 || (c <= b' ' && is_ascii_ws(c)) {
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            count += i - start;
+            if count >= max_chars {
+                break;
+            }
+        } else {
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
+            let ch_len = ch.len_utf8();
+            if ch.is_whitespace() {
+                if count > 0 {
+                    pending_space = true;
+                }
+                i += ch_len;
+                continue;
+            }
+            if pending_space {
+                out.push(' ');
+                count += 1;
+                pending_space = false;
+                if count >= max_chars {
+                    break;
+                }
+            }
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+            count += 1;
+            if count >= max_chars {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Format a recorded clipboard source (either an `.exe` path or an app label)
+/// into a concise human-friendly app name for subtitles and metadata.
+fn friendly_source_name(raw: &str) -> Cow<'static, str> {
+    let trimmed = fast_trim(raw);
+    if trimmed.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let bytes = trimmed.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b'\\' || bytes[end - 1] == b'/') {
+        end -= 1;
+    }
+    let stripped = &bytes[..end];
+    let last_sep = stripped.iter().rposition(|&b| b == b'\\' || b == b'/');
+    let has_sep = last_sep.is_some() || end < bytes.len();
+    if !has_sep && !ends_with_exe_ignore_ascii_case(trimmed) {
+        return Cow::Owned(truncate_chars(trimmed, 28));
+    }
+    let start = last_sep.map(|p| p + 1).unwrap_or(0);
+    let file_name = &stripped[start..];
+    let stem_end = file_name
+        .iter()
+        .rposition(|&b| b == b'.')
+        .filter(|&dot| dot > 0)
+        .unwrap_or(file_name.len());
+    let stem = &trimmed[start..start + stem_end];
+    let known = match stem.len() {
+        3 if stem.eq_ignore_ascii_case("cmd") => Some("Command Prompt"),
+        4 if stem.eq_ignore_ascii_case("code") => Some("VS Code"),
+        4 if stem.eq_ignore_ascii_case("pwsh") => Some("PowerShell"),
+        5 if stem.eq_ignore_ascii_case("slack") => Some("Slack"),
+        6 if stem.eq_ignore_ascii_case("chrome") => Some("Chrome"),
+        6 if stem.eq_ignore_ascii_case("msedge") => Some("Edge"),
+        7 if stem.eq_ignore_ascii_case("firefox") => Some("Firefox"),
+        7 if stem.eq_ignore_ascii_case("notepad") => Some("Notepad"),
+        7 if stem.eq_ignore_ascii_case("discord") => Some("Discord"),
+        8 if stem.eq_ignore_ascii_case("explorer") => Some("File Explorer"),
+        8 if stem.eq_ignore_ascii_case("opencode") => Some("OpenCode"),
+        8 if stem.eq_ignore_ascii_case("whatsapp") => Some("WhatsApp"),
+        8 if stem.eq_ignore_ascii_case("telegram") => Some("Telegram"),
+        10 if stem.eq_ignore_ascii_case("powershell") => Some("PowerShell"),
+        15 if stem.eq_ignore_ascii_case("windowsterminal") => Some("Terminal"),
+        _ => None,
+    };
+    if let Some(label) = known {
+        return Cow::Borrowed(label);
+    }
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => {
+            let cap = format!("{}{}", first.to_uppercase(), &stem[first.len_utf8()..]);
+            Cow::Owned(truncate_chars(&cap, 28))
+        }
+        None => Cow::Owned(truncate_chars(stem, 28)),
+    }
+}
+
+enum FastTextForm {
+    HexColor([u8; 4]),
+    FuncColor([u8; 4]),
+    Link { ascii: bool },
+    Email,
+    Plain,
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_hex_rgba_fast(bytes: &[u8]) -> Option<[u8; 4]> {
+    match bytes.len() {
+        3 => Some([
+            hex_nibble(bytes[0])? * 17,
+            hex_nibble(bytes[1])? * 17,
+            hex_nibble(bytes[2])? * 17,
+            255,
+        ]),
+        4 => Some([
+            hex_nibble(bytes[0])? * 17,
+            hex_nibble(bytes[1])? * 17,
+            hex_nibble(bytes[2])? * 17,
+            hex_nibble(bytes[3])? * 17,
+        ]),
+        6 => Some([
+            (hex_nibble(bytes[0])? << 4) | hex_nibble(bytes[1])?,
+            (hex_nibble(bytes[2])? << 4) | hex_nibble(bytes[3])?,
+            (hex_nibble(bytes[4])? << 4) | hex_nibble(bytes[5])?,
+            255,
+        ]),
+        8 => Some([
+            (hex_nibble(bytes[0])? << 4) | hex_nibble(bytes[1])?,
+            (hex_nibble(bytes[2])? << 4) | hex_nibble(bytes[3])?,
+            (hex_nibble(bytes[4])? << 4) | hex_nibble(bytes[5])?,
+            (hex_nibble(bytes[6])? << 4) | hex_nibble(bytes[7])?,
+        ]),
+        _ => None,
+    }
+}
+
+fn classify_clipboard_text(item: &ClipboardItem) -> FastTextForm {
+    let Some(raw) = item.text.as_deref() else {
+        return FastTextForm::Plain;
+    };
+    if raw.len() > 2048 {
+        return FastTextForm::Plain;
+    }
+    let token = fast_trim(raw);
+    if token.is_empty() {
+        return FastTextForm::Plain;
+    }
+    let bytes = token.as_bytes();
+    let first = bytes[0];
+    if first == b'#' && bytes.len() <= 64 {
+        if let Some(rgba) = parse_hex_rgba_fast(&bytes[1..]) {
+            return FastTextForm::HexColor(rgba);
+        }
+    }
+    if bytes.len() > 8 && (bytes.starts_with(b"https://") || bytes.starts_with(b"http://")) {
+        let mut has_non_ascii = false;
+        for &b in &bytes[7..] {
+            if b <= b' ' && is_ascii_ws(b) {
+                return FastTextForm::Plain;
+            }
+            if b >= 0x80 {
+                has_non_ascii = true;
+            }
+        }
+        if !has_non_ascii {
+            return FastTextForm::Link { ascii: true };
+        }
+        if !token[7..].chars().any(char::is_whitespace) {
+            return FastTextForm::Link { ascii: false };
+        }
+        return FastTextForm::Plain;
+    }
+    let last = bytes[bytes.len() - 1];
+    if last == b')' && first.is_ascii_alphabetic() && bytes.len() <= 64 {
+        if let Some(cv) = tc_clipboard::color::ColorValue::parse(token) {
+            return FastTextForm::FuncColor(color_value_to_rgba(cv));
+        }
+    }
+    if bytes.iter().any(|&b| b <= b' ' && is_ascii_ws(b)) {
+        return FastTextForm::Plain;
+    }
+    match item.text_form() {
+        Some(TextForm::Color) => item
+            .color_value()
+            .map(|cv| FastTextForm::FuncColor(color_value_to_rgba(cv)))
+            .unwrap_or(FastTextForm::Plain),
+        Some(TextForm::Link) => FastTextForm::Link {
+            ascii: token.is_ascii(),
+        },
+        Some(TextForm::Email) => FastTextForm::Email,
+        _ => FastTextForm::Plain,
+    }
+}
+
+fn first_and_count_clipboard_file_paths(item: &ClipboardItem) -> (Option<&str>, usize) {
+    let text = item.text.as_deref().unwrap_or("");
+    if !text.as_bytes().contains(&b'\n') {
+        let trimmed = fast_trim(text);
+        return if trimmed.is_empty() {
+            (None, 0)
+        } else {
+            (Some(trimmed), 1)
+        };
+    }
+    let mut first: Option<&str> = None;
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = fast_trim(line);
+        if !trimmed.is_empty() {
+            if first.is_none() {
+                first = Some(trimmed);
+            }
+            count += 1;
+        }
+    }
+    (first, count)
 }
 
 /// Heuristic for code-like copied text so it gets a crisp `< >` code icon.
 fn looks_like_code(text: &str) -> bool {
-    let t = text.trim();
+    let t = fast_trim(text);
     if t.len() < 4 {
         return false;
     }
-    (t.starts_with('{') && t.ends_with('}'))
-        || (t.starts_with('[') && t.ends_with(']'))
-        || t.starts_with("fn ")
-        || t.starts_with("pub fn ")
-        || t.starts_with("function ")
-        || t.starts_with("const ")
-        || t.starts_with("import ")
-        || t.starts_with("SELECT ")
-        || t.starts_with("git ")
-        || t.starts_with("cargo ")
-        || t.starts_with("npm ")
-        || t.starts_with("```")
+    match t.as_bytes()[0] {
+        b'{' => t.ends_with('}'),
+        b'[' => t.ends_with(']'),
+        b'f' => t.starts_with("fn ") || t.starts_with("function "),
+        b'p' => t.starts_with("pub fn "),
+        b'c' => t.starts_with("const ") || t.starts_with("cargo "),
+        b'i' => t.starts_with("import "),
+        b'S' => t.starts_with("SELECT "),
+        b'g' => t.starts_with("git "),
+        b'n' => t.starts_with("npm "),
+        b'`' => t.starts_with("```"),
+        _ => false,
+    }
 }
 
 /// Build the native Clipboard History screen model with Master-Detail preview,
@@ -365,31 +707,36 @@ pub fn clipboard_model(
 ) -> Model {
     let clamped_sel = selected.min(items.len().saturating_sub(1));
     let mut selected_image_info: Option<(u32, u32, Arc<IconBitmap>)> = None;
-    let now = jiff::Zoned::now();
+    let now_ts = jiff::Timestamp::now();
+    let mut calendar = ClipboardCalendar::for_system(now_ts);
 
     let rows: Vec<Row> = items
         .iter()
         .enumerate()
         .map(|(idx, item)| {
-            let section = if item.is_pinned() {
-                "Pinned".to_string()
-            } else {
-                clipboard_date_section(item.created_at, &now)
-            };
-            let time_label = clipboard_row_time_label(item.created_at, item.is_pinned(), &now);
+            let is_pinned = item.is_pinned();
             let is_selected = idx == clamped_sel;
-            let mut detail_parts = Vec::new();
+            let detail_cap = if is_pinned || item.kind == ItemKind::File {
+                72
+            } else {
+                32
+            };
+            let mut detail = String::with_capacity(detail_cap);
             let mut row_bitmap: Option<(String, Arc<IconBitmap>)> = None;
+            let text_form = if item.kind == ItemKind::Text {
+                Some(classify_clipboard_text(item))
+            } else {
+                None
+            };
 
             let title = match item.kind {
                 ItemKind::Image => {
                     if let Some(src) = item.source_bundle_id.as_deref() {
                         let friendly = friendly_source_name(src);
                         if !friendly.is_empty() {
-                            detail_parts.push(friendly);
+                            detail.push_str(&friendly);
                         }
                     }
-                    detail_parts.push(time_label);
                     // Decode thumbnails for the first 32 list items plus the active selection.
                     let load_thumb = is_selected || idx < 32;
                     if let Some((w, h, detail_bmp, row_thumb)) = image_lookup(item, load_thumb) {
@@ -403,37 +750,35 @@ pub fn clipboard_model(
                     }
                 }
                 ItemKind::File => {
-                    let paths = parse_clipboard_file_paths(item);
-                    if let Some(first) = paths.first() {
+                    let (first_path, path_count) = first_and_count_clipboard_file_paths(item);
+                    if let Some(first) = first_path {
                         if idx < 32 {
                             if let Some(bmp) = shell_icon_lookup(first) {
-                                row_bitmap = Some((first.clone(), bmp));
+                                row_bitmap = Some((first.to_string(), bmp));
                             }
                         }
                     }
-                    match paths.len() {
+                    match path_count {
                         0 => {
                             if let Some(src) = item.source_bundle_id.as_deref() {
                                 let friendly = friendly_source_name(src);
                                 if !friendly.is_empty() {
-                                    detail_parts.push(friendly);
+                                    detail.push_str(&friendly);
                                 }
                             }
-                            detail_parts.push(time_label);
                             "File".to_string()
                         }
                         1 => {
-                            let path = &paths[0];
-                            if let Some(dir) = shorten_parent_dir(path) {
-                                detail_parts.push(dir);
+                            let path = first_path.unwrap_or("");
+                            let (parent, base) = split_parent_and_basename(path);
+                            if let Some(parent) = parent {
+                                push_shortened_parent_str(&mut detail, parent);
                             }
-                            detail_parts.push(time_label);
-                            file_basename(path).to_string()
+                            base.to_string()
                         }
                         n => {
-                            let first = file_basename(&paths[0]);
-                            detail_parts.push(truncate_chars(first, 36));
-                            detail_parts.push(time_label);
+                            let first = file_basename(first_path.unwrap_or(""));
+                            push_truncated_chars(&mut detail, first, 36);
                             format!("{n} files")
                         }
                     }
@@ -442,26 +787,31 @@ pub fn clipboard_model(
                     if let Some(src) = item.source_bundle_id.as_deref() {
                         let friendly = friendly_source_name(src);
                         if !friendly.is_empty() {
-                            detail_parts.push(friendly);
+                            detail.push_str(&friendly);
                         }
-                        let is_special = matches!(
-                            item.text_form(),
-                            Some(TextForm::Color | TextForm::Link | TextForm::Email)
-                        );
-                        if !is_special
-                            && idx < 32
-                            && (src.contains('\\') || src.to_ascii_lowercase().ends_with(".exe"))
+                        if idx < 32
+                            && matches!(text_form, Some(FastTextForm::Plain))
+                            && (src.contains('\\') || ends_with_exe_ignore_ascii_case(src))
                         {
                             if let Some(bmp) = shell_icon_lookup(src) {
                                 row_bitmap = Some((src.to_string(), bmp));
                             }
                         }
                     }
-                    detail_parts.push(time_label);
-                    clipboard_preview_title(item)
+                    match text_form {
+                        Some(FastTextForm::HexColor(_))
+                        | Some(FastTextForm::Link { ascii: true }) => {
+                            let token = fast_trim(item.text.as_deref().unwrap_or(""));
+                            token[..token.len().min(90)].to_string()
+                        }
+                        _ => clipboard_preview_title(item),
+                    }
                 }
             };
-            let detail = detail_parts.join(" · ");
+            if !detail.is_empty() {
+                detail.push_str(" · ");
+            }
+            let section = calendar.section_and_push_time(item.created_at, is_pinned, &mut detail);
 
             let (icon, swatch) = match item.kind {
                 ItemKind::Image => (
@@ -472,19 +822,16 @@ pub fn clipboard_model(
                     Icon::vector(IconKind::File, Color::rgb(0x38, 0xbd, 0xf8)),
                     None,
                 ),
-                ItemKind::Text => match item.text_form() {
-                    Some(TextForm::Color) => {
-                        let sw = item.color_value().map(color_value_to_rgba);
-                        (
-                            Icon::vector(IconKind::Text, Color::rgb(0xa8, 0x55, 0xf7)),
-                            sw,
-                        )
-                    }
-                    Some(TextForm::Link) => (
+                ItemKind::Text => match text_form {
+                    Some(FastTextForm::HexColor(rgba) | FastTextForm::FuncColor(rgba)) => (
+                        Icon::vector(IconKind::Text, Color::rgb(0xa8, 0x55, 0xf7)),
+                        Some(rgba),
+                    ),
+                    Some(FastTextForm::Link { .. }) => (
                         Icon::vector(IconKind::Link, Color::rgb(0x38, 0xbd, 0xf8)),
                         None,
                     ),
-                    Some(TextForm::Email) => (
+                    Some(FastTextForm::Email) => (
                         Icon::vector(IconKind::Email, Color::rgb(0x34, 0xd3, 0x99)),
                         None,
                     ),
@@ -499,19 +846,25 @@ pub fn clipboard_model(
                 },
             };
 
-            let mut row = Row::detailed(title, detail)
-                .with_section(section)
-                .with_icon(icon);
-            if let Some((key, bmp)) = row_bitmap {
-                row = row.with_bitmap(key, bmp);
+            let (icon_key, bitmap) = match row_bitmap {
+                Some((key, bmp)) => (Some(key), Some(bmp)),
+                None => (None, None),
+            };
+            Row {
+                name: title,
+                detail,
+                shortcut: if is_pinned {
+                    "★".to_string()
+                } else {
+                    String::new()
+                },
+                icon: Some(icon),
+                section,
+                color_swatch: swatch,
+                bitmap,
+                icon_key,
+                ..Row::default()
             }
-            if item.is_pinned() {
-                row = row.with_shortcut("★");
-            }
-            if let Some(rgba) = swatch {
-                row = row.with_color_swatch(rgba);
-            }
-            row
         })
         .collect();
 
@@ -537,9 +890,10 @@ pub fn clipboard_model(
     };
 
     let detail = if show_detail {
-        items
-            .get(clamped_sel)
-            .map(|item| clipboard_detail_with_image_at(item, selected_image_info, &now))
+        items.get(clamped_sel).map(|item| {
+            let now = now_ts.to_zoned(system_time_zone().clone());
+            clipboard_detail_with_image_at(item, selected_image_info, &now)
+        })
     } else {
         None
     };
@@ -571,12 +925,11 @@ pub fn clipboard_model(
 }
 
 /// Build the Master-Detail pane for a single Clipboard History entry with optional image preview.
-#[cfg(test)]
 pub fn clipboard_detail_with_image(
     item: &ClipboardItem,
     image_info: Option<(u32, u32, Arc<IconBitmap>)>,
 ) -> DetailPane {
-    let now = jiff::Zoned::now();
+    let now = jiff::Timestamp::now().to_zoned(system_time_zone().clone());
     clipboard_detail_with_image_at(item, image_info, &now)
 }
 
@@ -591,7 +944,7 @@ fn clipboard_detail_with_image_at(
         if let Some(src) = item.source_bundle_id.as_deref() {
             let friendly = friendly_source_name(src);
             if !friendly.is_empty() {
-                metadata.push(("Source".to_string(), friendly));
+                metadata.push(("Source".to_string(), friendly.into_owned()));
             }
         }
     };
@@ -762,17 +1115,56 @@ fn file_basename(path: &str) -> &str {
         .unwrap_or("File")
 }
 
-fn shorten_parent_dir(path: &str) -> Option<String> {
-    let parent = Path::new(path).parent()?.to_str()?.trim();
+fn split_parent_and_basename(path: &str) -> (Option<&str>, &str) {
+    let bytes = path.as_bytes();
+    let sep = bytes.iter().rposition(|&b| b == b'\\' || b == b'/');
+    let base = match sep {
+        Some(pos) if pos + 1 < bytes.len() => &path[pos + 1..],
+        Some(_) => "File",
+        None if !path.is_empty() => path,
+        None => "File",
+    };
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b'\\' || bytes[end - 1] == b'/') {
+        end -= 1;
+    }
+    let parent = bytes[..end]
+        .iter()
+        .rposition(|&b| b == b'\\' || b == b'/')
+        .map(|pos| {
+            if pos == 0 {
+                &path[..1]
+            } else if pos == 2 && bytes[1] == b':' {
+                &path[..=pos]
+            } else {
+                &path[..pos]
+            }
+        });
+    (parent, base)
+}
+
+fn push_shortened_parent_str(out: &mut String, raw_parent: &str) {
+    let parent = fast_trim(raw_parent);
     if parent.is_empty() {
-        return None;
+        return;
+    }
+    if parent.is_ascii() {
+        if parent.len() <= 36 {
+            out.push_str(parent);
+        } else {
+            out.push('…');
+            out.push_str(&parent[parent.len() - 35..]);
+        }
+        return;
     }
     let count = parent.chars().count();
     if count <= 36 {
-        Some(parent.to_string())
+        out.push_str(parent);
     } else {
-        let tail: String = parent.chars().skip(count.saturating_sub(35)).collect();
-        Some(format!("…{tail}"))
+        out.push('…');
+        for ch in parent.chars().skip(count.saturating_sub(35)) {
+            out.push(ch);
+        }
     }
 }
 
@@ -796,13 +1188,7 @@ fn clipboard_preview_title(item: &ClipboardItem) -> String {
             .to_string(),
         ItemKind::Text => {
             let raw = item.text.as_deref().unwrap_or("");
-            let collapsed: String = raw
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(90)
-                .collect();
+            let collapsed = collapse_preview_line(raw, 90);
             if collapsed.is_empty() {
                 "(Whitespace)".to_string()
             } else {
@@ -876,15 +1262,7 @@ pub fn snippets_model(
     let mut rows: Vec<Row> = snippets
         .iter()
         .map(|record| {
-            let preview: String = record
-                .snippet
-                .text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(72)
-                .collect();
+            let preview = collapse_preview_line(&record.snippet.text, 72);
             let mut row = Row::detailed(&record.snippet.name, preview)
                 .with_section("Snippets")
                 .with_icon(Icon::new("✂", Color::rgb(0x34, 0xd3, 0x99)));
@@ -1460,19 +1838,7 @@ pub fn calc_history_model(
     let detail = if show_detail {
         if let Some(calc) = live_calc {
             if clamped == 0 {
-                Some(DetailPane {
-                    title: calc.name.clone(),
-                    body: format!("{} = {}", calc.detail, calc.name),
-                    color_swatch: calc.color_swatch,
-                    color_ramp: Vec::new(),
-                    image: None,
-                    image_key: None,
-                    metadata: vec![
-                        ("Expression".to_string(), calc.detail.clone()),
-                        ("Answer".to_string(), calc.target.clone()),
-                        ("Saved".to_string(), "Live".to_string()),
-                    ],
-                })
+                Some(calc_live_detail(calc))
             } else {
                 entries.get(clamped - 1).map(calc_history_detail)
             }
@@ -1506,6 +1872,23 @@ pub fn calc_history_model(
     }
 }
 
+/// Build the Master-Detail pane for a live calculator hero result.
+pub fn calc_live_detail(calc: &ResultRow) -> DetailPane {
+    DetailPane {
+        title: calc.name.clone(),
+        body: format!("{} = {}", calc.detail, calc.name),
+        color_swatch: calc.color_swatch,
+        color_ramp: Vec::new(),
+        image: None,
+        image_key: None,
+        metadata: vec![
+            ("Expression".to_string(), calc.detail.clone()),
+            ("Answer".to_string(), calc.target.clone()),
+            ("Saved".to_string(), "Live".to_string()),
+        ],
+    }
+}
+
 /// Build the Master-Detail pane for a saved Calculator History entry.
 pub fn calc_history_detail(entry: &CalcHistoryEntry) -> DetailPane {
     DetailPane {
@@ -1532,14 +1915,7 @@ pub fn notes_model(query: &str, notes: &[NoteItem], selected: usize, show_detail
     let mut rows: Vec<Row> = notes
         .iter()
         .map(|note| {
-            let preview: String = note
-                .body
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(72)
-                .collect();
+            let preview = collapse_preview_line(&note.body, 72);
             let detail = if preview.is_empty() {
                 relative_time_ms(note.modified_ms)
             } else {
@@ -1893,13 +2269,7 @@ pub fn run_shell_model(input: &str, last_result: Option<&str>) -> Model {
     .with_icon(Icon::new(">_", Color::rgb(0xa7, 0x8b, 0xfa)))];
 
     if let Some(output) = last_result {
-        let preview: String = output
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(110)
-            .collect();
+        let preview = collapse_preview_line(output, 110);
         rows.push(
             Row::detailed(preview, "Copied to clipboard")
                 .with_section("Last Output")
@@ -2097,48 +2467,9 @@ pub fn color_history_model(
 
     let clamped = selected.min(rows.len().saturating_sub(1));
     let detail = if show_detail {
-        entries.get(clamped).map(|entry| {
-            let cv = color_from_rgb(entry.r, entry.g, entry.b);
-            let report = contrast_report(cv);
-            let ramp = tint_shade_ramp(cv)
-                .into_iter()
-                .map(|s| (s.rgba, s.label.to_string()))
-                .collect();
-            DetailPane {
-                title: entry.hex.clone(),
-                body: format!(
-                    "Default copy ({}): {}",
-                    default_format.label(),
-                    default_format.format(cv)
-                ),
-                color_swatch: Some([entry.r, entry.g, entry.b, 255]),
-                color_ramp: ramp,
-                image: None,
-                image_key: None,
-                metadata: vec![
-                    ("HEX".to_string(), PickerColorFormat::Hex.format(cv)),
-                    ("RGB".to_string(), PickerColorFormat::Rgb.format(cv)),
-                    ("HSL".to_string(), PickerColorFormat::Hsl.format(cv)),
-                    ("OKLCH".to_string(), PickerColorFormat::Oklch.format(cv)),
-                    (
-                        "On White".to_string(),
-                        format!(
-                            "{:.2}:1 · {}",
-                            report.vs_white,
-                            report.vs_white_level.badge()
-                        ),
-                    ),
-                    (
-                        "On Black".to_string(),
-                        format!(
-                            "{:.2}:1 · {}",
-                            report.vs_black,
-                            report.vs_black_level.badge()
-                        ),
-                    ),
-                ],
-            }
-        })
+        entries
+            .get(clamped)
+            .map(|entry| color_history_detail(entry, default_format))
     } else {
         None
     };
@@ -2183,6 +2514,53 @@ pub fn color_history_model(
         detail,
         primary_action: Some(primary_action),
         ..Model::default()
+    }
+}
+
+/// Build the Master-Detail pane for a single Color Inspector entry.
+pub fn color_history_detail(
+    entry: &ColorHistoryEntry,
+    default_format: PickerColorFormat,
+) -> DetailPane {
+    let cv = color_from_rgb(entry.r, entry.g, entry.b);
+    let report = contrast_report(cv);
+    let ramp = tint_shade_ramp(cv)
+        .into_iter()
+        .map(|s| (s.rgba, s.label.to_string()))
+        .collect();
+    DetailPane {
+        title: entry.hex.clone(),
+        body: format!(
+            "Default copy ({}): {}",
+            default_format.label(),
+            default_format.format(cv)
+        ),
+        color_swatch: Some([entry.r, entry.g, entry.b, 255]),
+        color_ramp: ramp,
+        image: None,
+        image_key: None,
+        metadata: vec![
+            ("HEX".to_string(), PickerColorFormat::Hex.format(cv)),
+            ("RGB".to_string(), PickerColorFormat::Rgb.format(cv)),
+            ("HSL".to_string(), PickerColorFormat::Hsl.format(cv)),
+            ("OKLCH".to_string(), PickerColorFormat::Oklch.format(cv)),
+            (
+                "On White".to_string(),
+                format!(
+                    "{:.2}:1 · {}",
+                    report.vs_white,
+                    report.vs_white_level.badge()
+                ),
+            ),
+            (
+                "On Black".to_string(),
+                format!(
+                    "{:.2}:1 · {}",
+                    report.vs_black,
+                    report.vs_black_level.badge()
+                ),
+            ),
+        ],
     }
 }
 
@@ -2372,8 +2750,16 @@ pub fn fallback_search_rows(query: &str, quicklinks: &[Quicklink]) -> Vec<Result
     rows
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+fn push_truncated_chars(out: &mut String, text: &str, max_chars: usize) {
+    if text.is_ascii() {
+        if text.len() <= max_chars {
+            out.push_str(text);
+        } else {
+            out.push_str(&text[..max_chars]);
+            out.push('…');
+        }
+        return;
+    }
     for (idx, ch) in text.chars().enumerate() {
         if idx >= max_chars {
             out.push('…');
@@ -2381,6 +2767,11 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         }
         out.push(ch);
     }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_add(3)));
+    push_truncated_chars(&mut out, text, max_chars);
     out
 }
 
@@ -2393,20 +2784,451 @@ fn relative_time_ms(ts_ms: i64) -> String {
     relative_time_ms_at(ts_ms, now_ms)
 }
 
-fn relative_time_ms_at(ts_ms: i64, now_ms: i64) -> String {
-    let secs = ((now_ms - ts_ms) / 1000).max(0);
+#[inline]
+fn push_u64_ascii(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_relative_time_ms_at(out: &mut String, ts_ms: i64, now_ms: i64) {
+    let secs = ((now_ms - ts_ms) / 1000).max(0) as u64;
     if secs < 45 {
-        "Just now".to_string()
+        out.push_str("Just now");
     } else if secs < 3600 {
-        format!("{}m ago", secs / 60)
+        push_u64_ascii(out, secs / 60);
+        out.push_str("m ago");
     } else if secs < 86_400 {
-        format!("{}h ago", secs / 3600)
+        push_u64_ascii(out, secs / 3600);
+        out.push_str("h ago");
     } else {
-        format!("{}d ago", secs / 86_400)
+        push_u64_ascii(out, secs / 86_400);
+        out.push_str("d ago");
+    }
+}
+
+fn relative_time_ms_at(ts_ms: i64, now_ms: i64) -> String {
+    let mut out = String::with_capacity(10);
+    push_relative_time_ms_at(&mut out, ts_ms, now_ms);
+    out
+}
+
+const MONTH_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Convert days since Unix epoch (1970-01-01 = 0) to proleptic Gregorian `(year, month, day)`.
+fn civil_from_days(days_since_epoch: i64) -> (i32, u8, u8) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u8, d as u8)
+}
+
+fn push_date_label(out: &mut String, year: i32, month: u8, day: u8) {
+    let mon = MONTH_ABBR
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan");
+    out.push_str(mon);
+    out.push(' ');
+    if day >= 10 {
+        out.push((b'0' + day / 10) as char);
+    }
+    out.push((b'0' + day % 10) as char);
+    out.push_str(", ");
+    if (0..=9999).contains(&year) {
+        let y = year as u32;
+        out.push((b'0' + (y / 1000) as u8) as char);
+        out.push((b'0' + ((y / 100) % 10) as u8) as char);
+        out.push((b'0' + ((y / 10) % 10) as u8) as char);
+        out.push((b'0' + (y % 10) as u8) as char);
+    } else {
+        let _ = write!(out, "{year:04}");
+    }
+}
+
+fn push_clock_12h(out: &mut String, hour24: u8, minute: u8) {
+    let is_pm = hour24 >= 12;
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    let mut buf = [0u8; 8];
+    let mut len = 0usize;
+    if hour12 >= 10 {
+        buf[len] = b'0' + hour12 / 10;
+        len += 1;
+    }
+    buf[len] = b'0' + hour12 % 10;
+    buf[len + 1] = b':';
+    buf[len + 2] = b'0' + minute / 10;
+    buf[len + 3] = b'0' + minute % 10;
+    buf[len + 4] = b' ';
+    buf[len + 5] = if is_pm { b'P' } else { b'A' };
+    buf[len + 6] = b'M';
+    len += 7;
+    if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+        out.push_str(s);
+    }
+}
+
+/// Inline stack-stored day label (`"Nov 29, 2026"` = 11–12 ASCII bytes) so the
+/// 64-slot calendar cache performs ZERO heap allocations and needs no drop glue.
+#[derive(Clone, Copy)]
+struct DayLabelSlot {
+    day_num: i64,
+    buf: [u8; 16],
+    len: u8,
+}
+
+impl DayLabelSlot {
+    const EMPTY: Self = Self {
+        day_num: i64::MIN,
+        buf: [0; 16],
+        len: 0,
+    };
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("History")
+    }
+}
+
+fn format_date_slot(day_num: i64) -> Option<DayLabelSlot> {
+    let (year, month, day) = civil_from_days(day_num);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let mon = MONTH_ABBR
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan")
+        .as_bytes();
+    let mut buf = [0u8; 16];
+    buf[0] = mon[0];
+    buf[1] = mon[1];
+    buf[2] = mon[2];
+    buf[3] = b' ';
+    let mut len = 4usize;
+    if day >= 10 {
+        buf[len] = b'0' + day / 10;
+        len += 1;
+    }
+    buf[len] = b'0' + day % 10;
+    buf[len + 1] = b',';
+    buf[len + 2] = b' ';
+    let y = year as u32;
+    buf[len + 3] = b'0' + (y / 1000) as u8;
+    buf[len + 4] = b'0' + ((y / 100) % 10) as u8;
+    buf[len + 5] = b'0' + ((y / 10) % 10) as u8;
+    buf[len + 6] = b'0' + (y % 10) as u8;
+    len += 7;
+    Some(DayLabelSlot {
+        day_num,
+        buf,
+        len: len as u8,
+    })
+}
+
+/// Precomputed local-calendar fast path for `clipboard_model`.
+///
+/// Uses cached system-timezone constant-offset windows (current + previous DST
+/// season), precomputed `today_start_ms` / `yesterday_start_ms` boundaries,
+/// and a stack-only 64-slot direct-mapped day-label cache so items avoid
+/// per-item `Timestamp::to_zoned` and `strftime` calls, while retaining an
+/// exact `jiff` fallback for timestamps outside both windows.
+struct ClipboardCalendar {
+    tz: Option<jiff::tz::TimeZone>,
+    now_ms: i64,
+    today: Option<jiff::civil::Date>,
+    yesterday: Option<jiff::civil::Date>,
+    cur_offset_ms: i64,
+    cur_start_ms: i64,
+    cur_end_ms: i64,
+    prev_offset_ms: i64,
+    prev_start_ms: i64,
+    today_day_num: i64,
+    today_start_ms: i64,
+    today_end_ms: i64,
+    yesterday_start_ms: i64,
+    day_cache: [DayLabelSlot; 64],
+    last_slow_date: Option<jiff::civil::Date>,
+    last_slow_label: String,
+}
+
+impl ClipboardCalendar {
+    fn for_system(now_ts: jiff::Timestamp) -> Self {
+        let now_ms = now_ts.as_millisecond();
+        let win = system_tz_window();
+        let today_day_num = (now_ms + win.cur_offset_ms).div_euclid(86_400_000);
+        let today_start_ms = today_day_num * 86_400_000 - win.cur_offset_ms;
+        let today_end_ms = today_start_ms + 86_400_000;
+        let yesterday_start_ms = today_start_ms - 86_400_000;
+        if yesterday_start_ms > win.cur_start_ms && today_end_ms < win.cur_end_ms {
+            return Self {
+                tz: None,
+                now_ms,
+                today: None,
+                yesterday: None,
+                cur_offset_ms: win.cur_offset_ms,
+                cur_start_ms: win.cur_start_ms,
+                cur_end_ms: win.cur_end_ms,
+                prev_offset_ms: win.prev_offset_ms,
+                prev_start_ms: win.prev_start_ms,
+                today_day_num,
+                today_start_ms,
+                today_end_ms,
+                yesterday_start_ms,
+                day_cache: [DayLabelSlot::EMPTY; 64],
+                last_slow_date: None,
+                last_slow_label: String::new(),
+            };
+        }
+        let now = now_ts.to_zoned(system_time_zone().clone());
+        Self::new(&now)
+    }
+
+    fn new(now: &jiff::Zoned) -> Self {
+        let tz = now.time_zone().clone();
+        let now_ts = now.timestamp();
+        let now_ms = now_ts.as_millisecond();
+        let cur_offset_ms = i64::from(now.offset().seconds()) * 1_000;
+        let min_ms = jiff::Timestamp::MIN.as_millisecond();
+        let max_ms = jiff::Timestamp::MAX.as_millisecond();
+        let cur_start_ms = tz
+            .preceding(now_ts)
+            .next()
+            .map(|tr| tr.timestamp().as_millisecond())
+            .unwrap_or(min_ms)
+            .max(min_ms);
+        let cur_end_ms = tz
+            .following(now_ts)
+            .next()
+            .map(|tr| tr.timestamp().as_millisecond())
+            .unwrap_or(max_ms)
+            .min(max_ms);
+        let today_day_num = (now_ms + cur_offset_ms).div_euclid(86_400_000);
+        let raw_today_start = today_day_num * 86_400_000 - cur_offset_ms;
+        let raw_today_end = raw_today_start + 86_400_000;
+        let raw_yesterday_start = raw_today_start - 86_400_000;
+        // Only enable direct epoch-ms midnight bounds when the entire Today+Yesterday
+        // span is free of DST transitions; otherwise fall through to per-offset day_num.
+        let (today_start_ms, today_end_ms, yesterday_start_ms) =
+            if raw_yesterday_start > cur_start_ms && raw_today_end < cur_end_ms {
+                (raw_today_start, raw_today_end, raw_yesterday_start)
+            } else {
+                (i64::MAX, i64::MIN, i64::MAX)
+            };
+        let today = now.date();
+        let yesterday = today.yesterday().ok();
+        Self {
+            tz: Some(tz),
+            now_ms,
+            today: Some(today),
+            yesterday,
+            cur_offset_ms,
+            cur_start_ms,
+            cur_end_ms,
+            prev_offset_ms: cur_offset_ms,
+            prev_start_ms: cur_start_ms,
+            today_day_num,
+            today_start_ms,
+            today_end_ms,
+            yesterday_start_ms,
+            day_cache: [DayLabelSlot::EMPTY; 64],
+            last_slow_date: None,
+            last_slow_label: String::new(),
+        }
+    }
+
+    /// Resolve the row's section header and append its secondary time label directly into `detail`.
+    fn section_and_push_time(&mut self, ts_ms: i64, pinned: bool, detail: &mut String) -> String {
+        if ts_ms >= self.cur_start_ms && ts_ms < self.cur_end_ms {
+            if ts_ms >= self.today_start_ms && ts_ms < self.today_end_ms {
+                push_relative_time_ms_at(detail, ts_ms, self.now_ms);
+                return if pinned {
+                    "Pinned".to_string()
+                } else {
+                    "Today".to_string()
+                };
+            }
+            if ts_ms >= self.yesterday_start_ms && ts_ms < self.today_start_ms {
+                let total_min = ((ts_ms - self.yesterday_start_ms) as u64 / 60_000) as u32;
+                let hour24 = (total_min / 60) as u8;
+                let minute = (total_min % 60) as u8;
+                if pinned {
+                    detail.push_str("Yesterday · ");
+                    push_clock_12h(detail, hour24, minute);
+                    return "Pinned".to_string();
+                }
+                push_clock_12h(detail, hour24, minute);
+                return "Yesterday".to_string();
+            }
+            return self.format_const_offset(ts_ms, self.cur_offset_ms, pinned, detail);
+        }
+        if ts_ms >= self.prev_start_ms && ts_ms < self.cur_start_ms {
+            return self.format_const_offset(ts_ms, self.prev_offset_ms, pinned, detail);
+        }
+
+        // Exact timezone-aware fallback for timestamps outside both constant-offset windows.
+        let Ok(ts) = jiff::Timestamp::from_millisecond(ts_ms) else {
+            push_relative_time_ms_at(detail, ts_ms, self.now_ms);
+            return if pinned {
+                "Pinned".to_string()
+            } else {
+                "History".to_string()
+            };
+        };
+        let tz = self
+            .tz
+            .get_or_insert_with(|| system_time_zone().clone())
+            .clone();
+        let today = *self.today.get_or_insert_with(|| {
+            jiff::Timestamp::from_millisecond(self.now_ms)
+                .map(|t| t.to_zoned(tz.clone()).date())
+                .unwrap_or_else(|_| jiff::civil::date(1970, 1, 1))
+        });
+        let yesterday = self.yesterday.or_else(|| today.yesterday().ok());
+        self.yesterday = yesterday;
+        let item_zoned = ts.to_zoned(tz);
+        let item_date = item_zoned.date();
+        if item_date == today {
+            push_relative_time_ms_at(detail, ts_ms, self.now_ms);
+            return if pinned {
+                "Pinned".to_string()
+            } else {
+                "Today".to_string()
+            };
+        }
+        let hour24 = item_zoned.hour() as u8;
+        let minute = item_zoned.minute() as u8;
+        if yesterday == Some(item_date) {
+            if pinned {
+                detail.push_str("Yesterday · ");
+                push_clock_12h(detail, hour24, minute);
+                return "Pinned".to_string();
+            }
+            push_clock_12h(detail, hour24, minute);
+            return "Yesterday".to_string();
+        }
+        if self.last_slow_date != Some(item_date) {
+            self.last_slow_label.clear();
+            push_date_label(
+                &mut self.last_slow_label,
+                i32::from(item_date.year()),
+                item_date.month() as u8,
+                item_date.day() as u8,
+            );
+            self.last_slow_date = Some(item_date);
+        }
+        if pinned {
+            detail.push_str(&self.last_slow_label);
+            detail.push_str(" · ");
+            push_clock_12h(detail, hour24, minute);
+            return "Pinned".to_string();
+        }
+        push_clock_12h(detail, hour24, minute);
+        self.last_slow_label.clone()
+    }
+
+    #[inline]
+    fn format_const_offset(
+        &mut self,
+        ts_ms: i64,
+        offset_ms: i64,
+        pinned: bool,
+        detail: &mut String,
+    ) -> String {
+        let local_ms = ts_ms + offset_ms;
+        let (day_num, rem_ms) = if local_ms >= 0 {
+            let u = local_ms as u64;
+            ((u / 86_400_000) as i64, u % 86_400_000)
+        } else {
+            (
+                local_ms.div_euclid(86_400_000),
+                local_ms.rem_euclid(86_400_000) as u64,
+            )
+        };
+        if day_num == self.today_day_num {
+            push_relative_time_ms_at(detail, ts_ms, self.now_ms);
+            return if pinned {
+                "Pinned".to_string()
+            } else {
+                "Today".to_string()
+            };
+        }
+        let total_min = (rem_ms / 60_000) as u32;
+        let hour24 = (total_min / 60) as u8;
+        let minute = (total_min % 60) as u8;
+        if day_num == self.today_day_num - 1 {
+            if pinned {
+                detail.push_str("Yesterday · ");
+                push_clock_12h(detail, hour24, minute);
+                return "Pinned".to_string();
+            }
+            push_clock_12h(detail, hour24, minute);
+            return "Yesterday".to_string();
+        }
+        let slot_idx = (day_num as usize) & 63;
+        if self.day_cache[slot_idx].day_num == day_num {
+            let label = self.day_cache[slot_idx].as_str();
+            if pinned {
+                detail.push_str(label);
+                detail.push_str(" · ");
+                push_clock_12h(detail, hour24, minute);
+                return "Pinned".to_string();
+            }
+            let out = label.to_string();
+            push_clock_12h(detail, hour24, minute);
+            return out;
+        }
+        if let Some(slot) = format_date_slot(day_num) {
+            self.day_cache[slot_idx] = slot;
+            let label = self.day_cache[slot_idx].as_str();
+            if pinned {
+                detail.push_str(label);
+                detail.push_str(" · ");
+                push_clock_12h(detail, hour24, minute);
+                return "Pinned".to_string();
+            }
+            let out = label.to_string();
+            push_clock_12h(detail, hour24, minute);
+            return out;
+        }
+        let (year, month, day) = civil_from_days(day_num);
+        let mut label = String::with_capacity(16);
+        push_date_label(&mut label, year, month, day);
+        if pinned {
+            detail.push_str(&label);
+            detail.push_str(" · ");
+            push_clock_12h(detail, hour24, minute);
+            return "Pinned".to_string();
+        }
+        push_clock_12h(detail, hour24, minute);
+        label
     }
 }
 
 /// Group Clipboard History items by local calendar day: `Today`, `Yesterday`, or `Dec 2, 2026`.
+#[cfg(test)]
 fn clipboard_date_section(ts_ms: i64, now: &jiff::Zoned) -> String {
     let Ok(ts) = jiff::Timestamp::from_millisecond(ts_ms) else {
         return "History".to_string();
@@ -2419,32 +3241,24 @@ fn clipboard_date_section(ts_ms: i64, now: &jiff::Zoned) -> String {
     } else if today.yesterday().ok() == Some(item_date) {
         "Yesterday".to_string()
     } else {
-        item_date.strftime("%b %-d, %Y").to_string()
+        let mut out = String::with_capacity(14);
+        push_date_label(
+            &mut out,
+            i32::from(item_date.year()),
+            item_date.month() as u8,
+            item_date.day() as u8,
+        );
+        out
     }
 }
 
 /// Format a Clipboard History row's secondary timestamp label cleanly alongside its date section.
+#[cfg(test)]
 fn clipboard_row_time_label(ts_ms: i64, pinned: bool, now: &jiff::Zoned) -> String {
-    let Ok(ts) = jiff::Timestamp::from_millisecond(ts_ms) else {
-        return relative_time_ms_at(ts_ms, now.timestamp().as_millisecond());
-    };
-    let item_zoned = ts.to_zoned(now.time_zone().clone());
-    let today = now.date();
-    let item_date = item_zoned.date();
-    if item_date == today {
-        return relative_time_ms_at(ts_ms, now.timestamp().as_millisecond());
-    }
-    let clock = item_zoned.strftime("%-I:%M %p").to_string();
-    if pinned {
-        let day = if today.yesterday().ok() == Some(item_date) {
-            "Yesterday".to_string()
-        } else {
-            item_date.strftime("%b %-d, %Y").to_string()
-        };
-        format!("{day} · {clock}")
-    } else {
-        clock
-    }
+    let mut out = String::with_capacity(24);
+    let mut cal = ClipboardCalendar::new(now);
+    let _ = cal.section_and_push_time(ts_ms, pinned, &mut out);
+    out
 }
 
 /// Format the full local capture date + time for the Clipboard History Master-Detail pane.
@@ -2455,14 +3269,24 @@ fn format_captured_datetime(ts_ms: i64, now: &jiff::Zoned) -> String {
     let item_zoned = ts.to_zoned(now.time_zone().clone());
     let item_date = item_zoned.date();
     let today = now.date();
-    let clock = item_zoned.strftime("%-I:%M %p").to_string();
+    let hour24 = item_zoned.hour() as u8;
+    let minute = item_zoned.minute() as u8;
+    let mut out = String::with_capacity(26);
     if item_date == today {
-        format!("Today, {clock}")
+        out.push_str("Today, ");
     } else if today.yesterday().ok() == Some(item_date) {
-        format!("Yesterday, {clock}")
+        out.push_str("Yesterday, ");
     } else {
-        format!("{} · {clock}", item_date.strftime("%b %-d, %Y"))
+        push_date_label(
+            &mut out,
+            i32::from(item_date.year()),
+            item_date.month() as u8,
+            item_date.day() as u8,
+        );
+        out.push_str(" · ");
     }
+    push_clock_12h(&mut out, hour24, minute);
+    out
 }
 
 #[cfg(test)]

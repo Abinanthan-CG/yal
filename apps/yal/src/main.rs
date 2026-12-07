@@ -24,6 +24,9 @@ mod tools;
 mod translate;
 mod win_settings;
 
+#[cfg(test)]
+mod perf_bench;
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

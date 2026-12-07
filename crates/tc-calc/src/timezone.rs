@@ -16,7 +16,7 @@ use crate::result::{CalcResult, Payload};
 /// Evaluate world clock, zone conversion, or time-difference queries.
 pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     let raw = query.trim().trim_end_matches('?').trim();
-    if raw.is_empty() || raw.len() > 200 {
+    if raw.is_empty() || raw.len() > 200 || !may_be_timezone_query(raw) {
         return None;
     }
     let folded = fold_ascii(raw);
@@ -50,27 +50,58 @@ fn unchained(mut card: CalcResult) -> CalcResult {
     card
 }
 
+#[inline]
+fn may_be_timezone_query(raw: &str) -> bool {
+    if raw.contains(':') {
+        return true;
+    }
+    for tok in raw.split_whitespace() {
+        if tok.eq_ignore_ascii_case("time")
+            || tok.eq_ignore_ascii_case("diff")
+            || tok.eq_ignore_ascii_case("difference")
+            || tok.eq_ignore_ascii_case("am")
+            || tok.eq_ignore_ascii_case("pm")
+        {
+            return true;
+        }
+        let bytes = tok.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_digit()
+            && (bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"am")
+                || bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"pm"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn fold_ascii(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let mapped = match ch {
-            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
-                'a'
-            }
-            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => {
-                'o'
-            }
-            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
-            'ñ' | 'Ñ' => 'n',
-            'ç' | 'Ç' => 'c',
-            'ß' => 's',
-            other => other.to_ascii_lowercase(),
-        };
-        out.push(mapped);
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            let mapped = match ch {
+                'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
+                    'a'
+                }
+                'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+                'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+                'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => {
+                    'o'
+                }
+                'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+                'ñ' | 'Ñ' => 'n',
+                'ç' | 'Ç' => 'c',
+                'ß' => 's',
+                other => other.to_ascii_lowercase(),
+            };
+            out.push(mapped);
+        }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 fn eval_time_diff(folded: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResult> {

@@ -12,10 +12,10 @@ use crate::result::{CalcResult, Payload};
 /// timestamp expressions against `ctx`.
 pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     let raw = query.trim().trim_end_matches('?').trim();
-    if raw.is_empty() || raw.len() > 200 {
+    if raw.is_empty() || raw.len() > 200 || !may_be_datetime_query(raw) {
         return None;
     }
-    let lower = collapse_ws(raw).to_ascii_lowercase();
+    let lower = collapse_ws_lower(raw);
     let local = ctx.local_now();
 
     // 1. Single named moments & Unix/ISO conversions of now/today.
@@ -24,8 +24,10 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     }
 
     // 2. ISO 8601 timestamp string (e.g. `2024-03-15T14:30:00Z`).
-    if let Some(card) = eval_iso8601(raw, ctx) {
-        return Some(card);
+    if raw.contains('T') {
+        if let Some(card) = eval_iso8601(raw, ctx) {
+            return Some(card);
+        }
     }
 
     // 3. Unix timestamp conversions & ranges.
@@ -34,11 +36,13 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     }
 
     // 4. Clock spans (`10pm to 2am`, `9:30am to 5:15pm`) and clock arithmetic (`3:45pm + 5`).
-    if let Some(card) = eval_clock_span(&lower, raw, ctx) {
-        return Some(card);
-    }
-    if let Some(card) = eval_clock_math(&lower, raw, ctx) {
-        return Some(card);
+    if lower.contains(':') || lower.contains("am") || lower.contains("pm") {
+        if let Some(card) = eval_clock_span(&lower, raw, ctx) {
+            return Some(card);
+        }
+        if let Some(card) = eval_clock_math(&lower, raw, ctx) {
+            return Some(card);
+        }
     }
 
     // 5. Timespan decomposition (`145 mins to timespan`, `90 seconds to mixed`, `100 months in years and months`).
@@ -47,8 +51,10 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     }
 
     // 6. ISO week lookup (`week 44 2026`, `what week is it`, `current week`).
-    if let Some(card) = eval_week_query(&lower, raw, &local) {
-        return Some(card);
+    if lower.starts_with("week ") || lower.ends_with("week") || lower.starts_with("what week") {
+        if let Some(card) = eval_week_query(&lower, raw, &local) {
+            return Some(card);
+        }
     }
 
     // 7. Leap year, days in month/year, workdays/workhours in period, remaining in period.
@@ -94,8 +100,257 @@ fn unchained(mut card: CalcResult) -> CalcResult {
     card
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+fn collapse_ws_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+#[inline]
+fn may_be_datetime_query(raw: &str) -> bool {
+    if raw.contains(':') {
+        return true;
+    }
+    for tok in raw.split_whitespace() {
+        let w = tok.trim_end_matches([',', '.']);
+        if w.is_empty() {
+            continue;
+        }
+        let bytes = w.as_bytes();
+        if bytes[0].is_ascii_digit() {
+            if bytes.len() >= 9 && bytes.iter().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+            if w.contains('-') || w.bytes().filter(|&b| b == b'/' || b == b'.').count() >= 2 {
+                return true;
+            }
+            let suffix_start = w
+                .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+                .unwrap_or(w.len());
+            if suffix_start < w.len() && is_attached_time_suffix(&w[suffix_start..]) {
+                return true;
+            }
+        } else if is_datetime_word_ci(w) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_attached_time_suffix(s: &str) -> bool {
+    let Some(low) = stack_lower_16(s) else {
+        return false;
+    };
+    matches!(
+        low.as_str(),
+        "am" | "pm"
+            | "s"
+            | "sec"
+            | "secs"
+            | "second"
+            | "seconds"
+            | "m"
+            | "min"
+            | "mins"
+            | "minute"
+            | "minutes"
+            | "h"
+            | "hr"
+            | "hrs"
+            | "hour"
+            | "hours"
+            | "d"
+            | "day"
+            | "days"
+            | "w"
+            | "wk"
+            | "wks"
+            | "week"
+            | "weeks"
+            | "mo"
+            | "mos"
+            | "month"
+            | "months"
+            | "y"
+            | "yr"
+            | "yrs"
+            | "year"
+            | "years"
+    )
+}
+
+#[inline]
+fn is_datetime_word_ci(w: &str) -> bool {
+    let b0 = w.as_bytes()[0];
+    if !(b0.is_ascii_alphabetic() || b0 == b'\'') {
+        return false;
+    }
+    let Some(low) = stack_lower_16(w) else {
+        return false;
+    };
+    matches!(
+        low.as_str(),
+        "now"
+            | "time"
+            | "today"
+            | "tomorrow"
+            | "yesterday"
+            | "unix"
+            | "timestamp"
+            | "iso"
+            | "timespan"
+            | "mixed"
+            | "duration"
+            | "human"
+            | "week"
+            | "weeks"
+            | "wk"
+            | "wks"
+            | "day"
+            | "days"
+            | "d"
+            | "hour"
+            | "hours"
+            | "hr"
+            | "hrs"
+            | "h"
+            | "minute"
+            | "minutes"
+            | "min"
+            | "mins"
+            | "second"
+            | "seconds"
+            | "sec"
+            | "secs"
+            | "s"
+            | "month"
+            | "months"
+            | "mo"
+            | "mos"
+            | "year"
+            | "years"
+            | "yr"
+            | "yrs"
+            | "y"
+            | "workday"
+            | "workdays"
+            | "workhours"
+            | "business"
+            | "weekday"
+            | "weekdays"
+            | "moon"
+            | "lunar"
+            | "leap"
+            | "q1"
+            | "q2"
+            | "q3"
+            | "q4"
+            | "until"
+            | "till"
+            | "til"
+            | "'til"
+            | "before"
+            | "since"
+            | "between"
+            | "ago"
+            | "from"
+            | "when"
+            | "next"
+            | "last"
+            | "this"
+            | "mon"
+            | "monday"
+            | "tue"
+            | "tues"
+            | "tuesday"
+            | "wed"
+            | "weds"
+            | "wednesday"
+            | "thu"
+            | "thur"
+            | "thurs"
+            | "thursday"
+            | "fri"
+            | "friday"
+            | "sat"
+            | "saturday"
+            | "sun"
+            | "sunday"
+            | "jan"
+            | "january"
+            | "feb"
+            | "february"
+            | "mar"
+            | "march"
+            | "apr"
+            | "april"
+            | "may"
+            | "jun"
+            | "june"
+            | "jul"
+            | "july"
+            | "aug"
+            | "august"
+            | "sep"
+            | "sept"
+            | "september"
+            | "oct"
+            | "october"
+            | "nov"
+            | "november"
+            | "dec"
+            | "december"
+            | "christmas"
+            | "xmas"
+            | "thanksgiving"
+            | "easter"
+            | "halloween"
+            | "valentine"
+            | "valentines"
+            | "nye"
+            | "independence"
+            | "patricks"
+            | "fools"
+    )
+}
+
+struct StackStr16 {
+    buf: [u8; 16],
+    len: usize,
+}
+
+impl StackStr16 {
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+#[inline]
+fn stack_lower_16(s: &str) -> Option<StackStr16> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x80 {
+            return None;
+        }
+        buf[i] = b.to_ascii_lowercase();
+    }
+    Some(StackStr16 {
+        buf,
+        len: bytes.len(),
+    })
 }
 
 fn span_days(n: i64) -> Option<Span> {
@@ -334,6 +589,13 @@ fn parse_clock_offset(s: &str) -> Option<(f64, f64)> {
 }
 
 fn eval_timespan_phrase(lower: &str, raw: &str) -> Option<CalcResult> {
+    if !lower.ends_with("timespan")
+        && !lower.ends_with("mixed")
+        && !lower.ends_with("duration")
+        && !lower.ends_with("human")
+    {
+        return None;
+    }
     for connector in [" in ", " to ", " as "] {
         if let Some((lhs, rhs)) = lower.split_once(connector) {
             let rhs = rhs.trim();
@@ -391,6 +653,17 @@ fn eval_week_query(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResult> 
 }
 
 fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResult> {
+    if !lower.starts_with("day")
+        && !lower.starts_with("moon")
+        && !lower.starts_with("current moon")
+        && !lower.starts_with("lunar")
+        && !lower.starts_with("is ")
+        && !lower.starts_with("hours left")
+        && !lower.starts_with("work")
+        && !lower.starts_with("business")
+    {
+        return None;
+    }
     let today = local.date();
 
     // `day of year` / `day of the year`
@@ -577,34 +850,38 @@ fn eval_date_distance(
     let today = local.date();
 
     // `<unit> between <d1> and <d2>` (supports both clock times and dates)
-    for (prefix, unit) in [
-        ("hours between ", DistUnit::Hours),
-        ("minutes between ", DistUnit::Minutes),
-        ("seconds between ", DistUnit::Seconds),
-        ("time between ", DistUnit::Duration),
-        ("days between ", DistUnit::Days),
-        ("weeks between ", DistUnit::Weeks),
-        ("months between ", DistUnit::Months),
-        ("years between ", DistUnit::Years),
-        ("workdays between ", DistUnit::Workdays),
-        ("business days between ", DistUnit::Workdays),
-    ] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            if let Some((a, b)) = rest.split_once(" and ") {
-                if let (Some(t1), Some(t2)) =
-                    (parse_clock_time(a.trim()), parse_clock_time(b.trim()))
-                {
-                    let s1 = t1.hour() as i64 * 3600 + t1.minute() as i64 * 60 + t1.second() as i64;
-                    let s2 = t2.hour() as i64 * 3600 + t2.minute() as i64 * 60 + t2.second() as i64;
-                    let diff_secs = if s2 >= s1 { s2 - s1 } else { 86_400 - s1 + s2 };
-                    let lp = format_time_pill(t1, ctx.use_24h_clock);
-                    let rp = format_time_pill(t2, ctx.use_24h_clock);
-                    return Some(format_exact_span_card(raw, diff_secs, unit, &lp, &rp));
+    if lower.contains(" between ") {
+        for (prefix, unit) in [
+            ("hours between ", DistUnit::Hours),
+            ("minutes between ", DistUnit::Minutes),
+            ("seconds between ", DistUnit::Seconds),
+            ("time between ", DistUnit::Duration),
+            ("days between ", DistUnit::Days),
+            ("weeks between ", DistUnit::Weeks),
+            ("months between ", DistUnit::Months),
+            ("years between ", DistUnit::Years),
+            ("workdays between ", DistUnit::Workdays),
+            ("business days between ", DistUnit::Workdays),
+        ] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                if let Some((a, b)) = rest.split_once(" and ") {
+                    if let (Some(t1), Some(t2)) =
+                        (parse_clock_time(a.trim()), parse_clock_time(b.trim()))
+                    {
+                        let s1 =
+                            t1.hour() as i64 * 3600 + t1.minute() as i64 * 60 + t1.second() as i64;
+                        let s2 =
+                            t2.hour() as i64 * 3600 + t2.minute() as i64 * 60 + t2.second() as i64;
+                        let diff_secs = if s2 >= s1 { s2 - s1 } else { 86_400 - s1 + s2 };
+                        let lp = format_time_pill(t1, ctx.use_24h_clock);
+                        let rp = format_time_pill(t2, ctx.use_24h_clock);
+                        return Some(format_exact_span_card(raw, diff_secs, unit, &lp, &rp));
+                    }
+                    let d1 = parse_date_expr(a.trim(), today, Bias::Nearest)?;
+                    let d2 = parse_date_expr(b.trim(), today, Bias::Nearest)?;
+                    let (lo, hi) = if d1 <= d2 { (d1, d2) } else { (d2, d1) };
+                    return Some(format_distance_card(raw, lo, hi, today, unit));
                 }
-                let d1 = parse_date_expr(a.trim(), today, Bias::Nearest)?;
-                let d2 = parse_date_expr(b.trim(), today, Bias::Nearest)?;
-                let (lo, hi) = if d1 <= d2 { (d1, d2) } else { (d2, d1) };
-                return Some(format_distance_card(raw, lo, hi, today, unit));
             }
         }
     }
@@ -632,19 +909,40 @@ fn eval_date_distance(
         if unit.is_sub_day() {
             // Exact wall-clock duration from local `now` to midnight `12:00 am` on `target`
             // (e.g. at 3:47 pm on Nov 25, `hours till 27 nov` = 32.2075 hours, pills `3:47 pm` -> `12:00 am`).
-            let mut target_dt = target
-                .at(0, 0, 0, 0)
-                .to_zoned(local.time_zone().clone())
-                .ok()?;
-            if target_dt.timestamp() < local.timestamp() {
-                if let Ok(next_year) = Date::new(target.year() + 1, target.month(), target.day()) {
-                    if let Ok(z) = next_year.at(0, 0, 0, 0).to_zoned(local.time_zone().clone()) {
-                        target_dt = z;
+            let diff_secs = if local.time_zone().to_fixed_offset().is_ok() {
+                let elapsed_today = local.time().hour() as i64 * 3600
+                    + local.time().minute() as i64 * 60
+                    + local.time().second() as i64;
+                let mut target_date = target;
+                let mut days = today.until(target_date).ok()?.get_days() as i64;
+                if days * 86_400 < elapsed_today {
+                    if let Ok(next_year) = Date::new(
+                        target_date.year() + 1,
+                        target_date.month(),
+                        target_date.day(),
+                    ) {
+                        target_date = next_year;
+                        days = today.until(target_date).ok()?.get_days() as i64;
                     }
                 }
-            }
-            let diff_secs =
-                (target_dt.timestamp().as_second() - local.timestamp().as_second()).max(0);
+                (days * 86_400 - elapsed_today).max(0)
+            } else {
+                let mut target_dt = target
+                    .at(0, 0, 0, 0)
+                    .to_zoned(local.time_zone().clone())
+                    .ok()?;
+                if target_dt.timestamp() < local.timestamp() {
+                    if let Ok(next_year) =
+                        Date::new(target.year() + 1, target.month(), target.day())
+                    {
+                        if let Ok(z) = next_year.at(0, 0, 0, 0).to_zoned(local.time_zone().clone())
+                        {
+                            target_dt = z;
+                        }
+                    }
+                }
+                (target_dt.timestamp().as_second() - local.timestamp().as_second()).max(0)
+            };
             let lp = format_time_pill(local.time(), ctx.use_24h_clock);
             let rp = format_time_pill(Time::midnight(), ctx.use_24h_clock);
             return Some(format_exact_span_card(raw, diff_secs, unit, &lp, &rp));
@@ -685,7 +983,7 @@ fn eval_date_distance(
 }
 
 fn split_countdown_clause(lower: &str) -> Option<(&str, &str)> {
-    const CONNECTORS: &[&str] = &[
+    const LONG_CONNECTORS: &[&str] = &[
         " remaining until ",
         " remaining till ",
         " remaining til ",
@@ -694,14 +992,20 @@ fn split_countdown_clause(lower: &str) -> Option<(&str, &str)> {
         " left til ",
         " left 'til ",
         " left to ",
-        " until ",
-        " till ",
-        " til ",
-        " 'til ",
-        " before ",
-        " to ",
     ];
-    for conn in CONNECTORS {
+    const SHORT_CONNECTORS: &[&str] = &[" until ", " till ", " til ", " 'til ", " before ", " to "];
+    if lower.contains(" left ") || lower.contains(" remaining ") {
+        for conn in LONG_CONNECTORS {
+            if let Some((lhs, rhs)) = lower.split_once(conn) {
+                let l = lhs.trim();
+                let r = rhs.trim();
+                if !l.is_empty() && !r.is_empty() {
+                    return Some((l, r));
+                }
+            }
+        }
+    }
+    for conn in SHORT_CONNECTORS {
         if let Some((lhs, rhs)) = lower.split_once(conn) {
             let l = lhs.trim();
             let r = rhs.trim();
@@ -859,12 +1163,22 @@ fn format_distance_card(
 fn format_decimal_4(val: f64) -> String {
     let rounded = (val * 10_000.0).round() / 10_000.0;
     let rounded = if rounded == 0.0 { 0.0 } else { rounded };
-    let s = format!("{rounded:.4}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if let Some((int_part, frac_part)) = trimmed.split_once('.') {
-        format!("{}.{frac_part}", Formatter::grouped(int_part))
+    let mut s = format!("{rounded:.4}");
+    let trimmed_len = s.trim_end_matches('0').trim_end_matches('.').len();
+    s.truncate(trimmed_len);
+    let dot_idx = s.find('.').unwrap_or(s.len());
+    let sign_len = usize::from(s.starts_with('-'));
+    if dot_idx - sign_len <= 3 {
+        return s;
+    }
+    if dot_idx < s.len() {
+        format!(
+            "{}.{}",
+            Formatter::grouped(&s[..dot_idx]),
+            &s[dot_idx + 1..]
+        )
     } else {
-        Formatter::grouped(trimmed)
+        Formatter::grouped(&s)
     }
 }
 
@@ -1434,28 +1748,36 @@ fn parse_date_expr(input: &str, today: Date, bias: Bias) -> Option<Date> {
     }
 
     // Written month-day or day-month: `August 5`, `25 Dec`, `Dec 25 2026`, `25th of December 2026`.
-    let cleaned: Vec<String> = s
-        .replace(',', " ")
-        .split_whitespace()
-        .filter(|w| *w != "of" && *w != "the")
-        .map(|w| w.to_string())
-        .collect();
+    let mut cleaned = [""; 4];
+    let mut cleaned_len = 0usize;
+    for w in s.split(|c: char| c.is_whitespace() || c == ',') {
+        if w.is_empty() || w == "of" || w == "the" {
+            continue;
+        }
+        if cleaned_len >= 4 {
+            return None;
+        }
+        cleaned[cleaned_len] = w;
+        cleaned_len += 1;
+    }
 
-    if cleaned.len() == 2 || cleaned.len() == 3 {
-        let (month, day, explicit_year) = if let Some(m) = parse_month(&cleaned[0]) {
-            let d = parse_ordinal_day(&cleaned[1])?;
-            let y = cleaned.get(2).and_then(|s| s.parse::<i16>().ok());
-            if cleaned.len() == 3 && y.is_none() {
-                return None;
-            }
+    if cleaned_len == 2 || cleaned_len == 3 {
+        let (month, day, explicit_year) = if let Some(m) = parse_month(cleaned[0]) {
+            let d = parse_ordinal_day(cleaned[1])?;
+            let y = if cleaned_len == 3 {
+                Some(cleaned[2].parse::<i16>().ok()?)
+            } else {
+                None
+            };
             (m, d, y)
         } else {
-            let m = parse_month(&cleaned[1])?;
-            let d = parse_ordinal_day(&cleaned[0])?;
-            let y = cleaned.get(2).and_then(|s| s.parse::<i16>().ok());
-            if cleaned.len() == 3 && y.is_none() {
-                return None;
-            }
+            let m = parse_month(cleaned[1])?;
+            let d = parse_ordinal_day(cleaned[0])?;
+            let y = if cleaned_len == 3 {
+                Some(cleaned[2].parse::<i16>().ok()?)
+            } else {
+                None
+            };
             (m, d, y)
         };
 
@@ -1493,8 +1815,14 @@ fn resolve_yearless_date(month: i8, day: i8, today: Date, bias: Bias) -> Option<
 }
 
 fn holiday_date(name: &str, year: i16) -> Option<Date> {
-    let norm = name.replace(['\'', '’'], "");
-    match norm.as_str() {
+    let owned: String;
+    let norm: &str = if name.contains(['\'', '’']) {
+        owned = name.replace(['\'', '’'], "");
+        &owned
+    } else {
+        name
+    };
+    match norm {
         "new year" | "new years" | "new years day" => Date::new(year, 1, 1).ok(),
         "valentine" | "valentines" | "valentines day" => Date::new(year, 2, 14).ok(),
         "st patricks" | "st patricks day" | "saint patricks day" => Date::new(year, 3, 17).ok(),
@@ -1540,13 +1868,21 @@ fn gregorian_easter(year: i16) -> Option<Date> {
 }
 
 pub(crate) fn parse_clock_time(input: &str) -> Option<Time> {
-    let s = input.trim().to_ascii_lowercase();
-    let (meridiem, core) = if let Some(rest) = s.strip_suffix("am") {
-        (Some(false), rest.trim())
-    } else if let Some(rest) = s.strip_suffix("pm") {
-        (Some(true), rest.trim())
+    let t = input.trim();
+    let tb = t.as_bytes();
+    let has_colon = tb.contains(&b':');
+    let ends_am_pm = tb.len() >= 3
+        && (tb[tb.len() - 2..].eq_ignore_ascii_case(b"am")
+            || tb[tb.len() - 2..].eq_ignore_ascii_case(b"pm"));
+    if !has_colon && !ends_am_pm {
+        return None;
+    }
+    let (meridiem, core) = if tb.len() >= 3 && tb[tb.len() - 2..].eq_ignore_ascii_case(b"am") {
+        (Some(false), t[..t.len() - 2].trim())
+    } else if tb.len() >= 3 && tb[tb.len() - 2..].eq_ignore_ascii_case(b"pm") {
+        (Some(true), t[..t.len() - 2].trim())
     } else {
-        (None, s.as_str())
+        (None, t)
     };
 
     let (h, m, sec) = if let Some((hs, rest)) = core.split_once(':') {

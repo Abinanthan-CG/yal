@@ -32,8 +32,9 @@ use tc_core::CommandId;
 use tc_platform::{Clipboard, FileSystem, Settings};
 use tc_platform_win::HotkeyTrigger;
 use tc_ui::{
-    OnboardingEvent, OnboardingReply, OnboardingStep, OnboardingWindow, Palette, PaletteEvent,
-    PaletteHandle, PaletteReply, SettingsWindow, Theme, ToastKind, ToastModel, Tokens,
+    Model, OnboardingEvent, OnboardingReply, OnboardingStep, OnboardingWindow, Palette,
+    PaletteEvent, PaletteHandle, PaletteReply, SettingsWindow, Theme, ToastKind, ToastModel,
+    Tokens,
 };
 
 use crate::hotkeys::{self, BINDING_LAUNCHER_TOGGLE};
@@ -61,7 +62,8 @@ use activate::{
 };
 use render_model::{
     apply_recording_overlay, build_clipboard_screen_model, build_root_search_rows,
-    model_for_with_icons, rebuild_current_model,
+    model_for_with_icons, rebuild_current_model, supports_selection_detail_fast_path,
+    update_model_for_selection,
 };
 use screens_nav::{
     enter_about, enter_calc_history, enter_clipboard, enter_color_history, enter_create_note,
@@ -229,6 +231,13 @@ fn open_or_focus_onboarding(
     }
 }
 
+struct CachedDetailModel {
+    mode: Mode,
+    query: String,
+    show_detail: bool,
+    model: Model,
+}
+
 fn build(
     launcher: Arc<LauncherState>,
     runner: Arc<Runner>,
@@ -246,6 +255,7 @@ fn build(
         Rc::new(RefCell::new(HotkeyTrigger::default_launcher().format()));
     let settings_window: Rc<RefCell<Option<SettingsWindow>>> = Rc::new(RefCell::new(None));
     let settings_capture: Arc<SettingsCaptureBridge> = Arc::new(SettingsCaptureBridge::default());
+    let last_detail_model: Rc<RefCell<Option<CachedDetailModel>>> = Rc::new(RefCell::new(None));
 
     let rows = suggestions_with_favorites(&launcher, context.as_deref());
     let initial_model = {
@@ -263,6 +273,7 @@ fn build(
     let handler_onboarding_hotkey = Rc::clone(&onboarding_hotkey_label);
     let handler_settings_win = Rc::clone(&settings_window);
     let handler_settings_capture = Arc::clone(&settings_capture);
+    let handler_last_detail_model = Rc::clone(&last_detail_model);
 
     let close_reply = move || {
         if quit_on_close {
@@ -281,6 +292,7 @@ fn build(
     };
 
     let handler = move |event: PaletteEvent| -> PaletteReply {
+        let mut used_selection_fast_path = false;
         let reply = (|| -> PaletteReply {
             match event {
                 PaletteEvent::Shown => {
@@ -461,6 +473,25 @@ fn build(
                     shown.selected = idx;
                     if shown.action_menu_open {
                         return PaletteReply::Keep;
+                    }
+                    if shown.recording_hotkey.is_none()
+                        && supports_selection_detail_fast_path(&shown.mode)
+                    {
+                        let mut cache_slot = handler_last_detail_model.borrow_mut();
+                        if let Some(cached) = cache_slot.as_mut() {
+                            if cached.mode == shown.mode
+                                && cached.query == shown.query
+                                && cached.show_detail == shown.show_detail
+                                && update_model_for_selection(
+                                    &mut cached.model,
+                                    handler_context.as_deref(),
+                                    &mut shown,
+                                )
+                            {
+                                used_selection_fast_path = true;
+                                return PaletteReply::Update(cached.model.clone());
+                            }
+                        }
                     }
                     match rebuild_current_model(handler_context.as_deref(), &mut shown, None) {
                         Some(model) => PaletteReply::Update(model),
@@ -1285,6 +1316,29 @@ fn build(
                 }
             }
         })();
+        if !used_selection_fast_path {
+            if let Some(model) = reply.model() {
+                let shown = lock_shown(&handler_shown);
+                if shown.recording_hotkey.is_none()
+                    && !shown.action_menu_open
+                    && model.action_menu.is_none()
+                    && supports_selection_detail_fast_path(&shown.mode)
+                {
+                    let mut cached = model.clone();
+                    cached.toast = None;
+                    *handler_last_detail_model.borrow_mut() = Some(CachedDetailModel {
+                        mode: shown.mode.clone(),
+                        query: shown.query.clone(),
+                        show_detail: shown.show_detail,
+                        model: cached,
+                    });
+                } else {
+                    *handler_last_detail_model.borrow_mut() = None;
+                }
+            } else if reply.closes() {
+                *handler_last_detail_model.borrow_mut() = None;
+            }
+        }
         if matches!(reply, PaletteReply::Quit) {
             if let Some(ctx) = handler_context.as_ref() {
                 ctx.onboarding.force_clear();

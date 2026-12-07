@@ -39,13 +39,25 @@ pub struct Match {
 pub struct Query {
     text: String,
     characters: Vec<char>,
+    mask: u64,
+    nonspace_mask: u64,
+    is_ascii: bool,
 }
 
 impl Query {
     pub fn new(raw: &str) -> Query {
         let text = normalized(raw);
+        let is_ascii = text.is_ascii();
         let characters = text.chars().collect();
-        Query { text, characters }
+        let mask = char_mask(&text);
+        let nonspace_mask = nonspace_char_mask(&text);
+        Query {
+            text,
+            characters,
+            mask,
+            nonspace_mask,
+            is_ascii,
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -55,6 +67,16 @@ impl Query {
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
+
+    #[inline]
+    pub fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    #[inline]
+    pub fn nonspace_mask(&self) -> u64 {
+        self.nonspace_mask
+    }
 }
 
 /// A candidate folded once, for an index that matches the same text against
@@ -63,13 +85,26 @@ impl Query {
 pub struct Candidate {
     text: String,
     length: usize,
+    mask: u64,
+    is_ascii: bool,
 }
 
 impl Candidate {
     pub fn new(raw: &str) -> Candidate {
         let text = normalized(raw);
-        let length = text.chars().count();
-        Candidate { text, length }
+        let is_ascii = text.is_ascii();
+        let length = if is_ascii {
+            text.len()
+        } else {
+            text.chars().count()
+        };
+        let mask = char_mask(&text);
+        Candidate {
+            text,
+            length,
+            mask,
+            is_ascii,
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -79,15 +114,54 @@ impl Candidate {
     pub fn length(&self) -> usize {
         self.length
     }
+
+    #[inline]
+    pub fn mask(&self) -> u64 {
+        self.mask
+    }
+}
+
+/// Compact 64-bit byte-presence signature for O(1) candidate rejection.
+#[inline]
+pub fn char_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for b in s.bytes() {
+        let bit = match b {
+            b'a'..=b'z' => b - b'a',
+            b'0'..=b'9' => 26 + (b - b'0'),
+            _ => 36 + (b % 28),
+        };
+        mask |= 1u64 << bit;
+    }
+    mask
+}
+
+/// Compact 64-bit byte-presence signature excluding ASCII spaces.
+#[inline]
+pub fn nonspace_char_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for b in s.bytes() {
+        if b == b' ' {
+            continue;
+        }
+        let bit = match b {
+            b'a'..=b'z' => b - b'a',
+            b'0'..=b'9' => 26 + (b - b'0'),
+            _ => 36 + (b % 28),
+        };
+        mask |= 1u64 << bit;
+    }
+    mask
 }
 
 /// The tier a query hits a candidate at.
+#[inline]
 pub fn match_query(query: &Query, candidate: &Candidate) -> Option<Match> {
     let q = query.text.as_str();
     let c = candidate.text.as_str();
     let length = candidate.length;
 
-    if query.text.is_empty() {
+    if q.is_empty() {
         return Some(Match {
             tier: Tier::Exact,
             offset: 0,
@@ -96,29 +170,47 @@ pub fn match_query(query: &Query, candidate: &Candidate) -> Option<Match> {
             spread: 0,
         });
     }
-    if c == q {
-        return Some(Match {
-            tier: Tier::Exact,
-            offset: 0,
-            query_length: query.characters.len(),
-            candidate_length: length,
-            spread: 0,
-        });
+    let q_len = query.characters.len();
+    if q_len > length || (candidate.mask & query.mask) != query.mask {
+        return None;
     }
-    if let Some(rest) = c.strip_prefix(q) {
-        let _ = rest;
+    if q_len == length {
+        return if c == q {
+            Some(Match {
+                tier: Tier::Exact,
+                offset: 0,
+                query_length: q_len,
+                candidate_length: length,
+                spread: 0,
+            })
+        } else {
+            None
+        };
+    }
+    if c.starts_with(q) {
         return Some(Match {
             tier: Tier::Prefix,
             offset: 0,
-            query_length: query.characters.len(),
+            query_length: q_len,
             candidate_length: length,
             spread: 0,
         });
     }
-    if let Some(offset) = c.find(q) {
-        let characters: Vec<char> = c.chars().collect();
-        let index = c[..offset].chars().count();
-        let tier = if is_word_start(&characters, index) {
+    if let Some(offset) = find_subslice(c.as_bytes(), q.as_bytes()) {
+        let (index, word_start) = if candidate.is_ascii {
+            let ws = offset == 0 || !c.as_bytes()[offset - 1].is_ascii_alphanumeric();
+            (offset, ws)
+        } else {
+            let prefix = &c[..offset];
+            let idx = prefix.chars().count();
+            let ws = idx == 0
+                || prefix
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| !ch.is_alphabetic() && !ch.is_numeric());
+            (idx, ws)
+        };
+        let tier = if word_start {
             Tier::WordStart
         } else {
             Tier::Substring
@@ -126,22 +218,27 @@ pub fn match_query(query: &Query, candidate: &Candidate) -> Option<Match> {
         return Some(Match {
             tier,
             offset: index,
-            query_length: query.characters.len(),
+            query_length: q_len,
             candidate_length: length,
             spread: 0,
         });
     }
-    let spread = subsequence_score(&query.characters, c)?;
+    let spread = if candidate.is_ascii && query.is_ascii {
+        subsequence_score_ascii(q.as_bytes(), c.as_bytes())?
+    } else {
+        subsequence_score(&query.characters, c)?
+    };
     Some(Match {
         tier: Tier::Subsequence,
         offset: 0,
-        query_length: query.characters.len(),
+        query_length: q_len,
         candidate_length: length,
         spread,
     })
 }
 
 /// The score a single field's match is worth, without any role to weigh.
+#[inline]
 pub fn raw_score(m: &Match) -> i64 {
     match m.tier {
         Tier::Exact => 100_000,
@@ -153,6 +250,7 @@ pub fn raw_score(m: &Match) -> i64 {
 }
 
 /// The score of a match, or nothing when the query does not fit.
+#[inline]
 pub fn score(query: &Query, candidate: &Candidate) -> Option<i64> {
     match_query(query, candidate).map(|m| raw_score(&m))
 }
@@ -162,6 +260,12 @@ pub fn score(query: &Query, candidate: &Candidate) -> Option<i64> {
 pub fn normalized(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
 
+    if value.bytes().all(|b| b < 0x80) {
+        if !value.bytes().any(|b| b.is_ascii_uppercase()) {
+            return value.to_string();
+        }
+        return value.to_ascii_lowercase();
+    }
     if !value.chars().any(|c| c >= '\u{00AD}') {
         return value.to_lowercase();
     }
@@ -182,13 +286,86 @@ pub fn reference_spread(query_length: usize) -> i64 {
     13 + (n - 1) + 3 * n * (n - 1) / 2
 }
 
-/// Whether the character before the index starts a word.
-fn is_word_start(text: &[char], index: usize) -> bool {
-    if index == 0 {
-        return true;
+/// Fast substring search for short slices without `TwoWaySearcher` setup overhead.
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(0);
     }
-    let before = text[index - 1];
-    !before.is_alphabetic() && !before.is_numeric()
+    if n > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let tail = &needle[1..];
+    let limit = haystack.len() - n;
+    let mut i = 0usize;
+    while i <= limit {
+        let rel = haystack[i..=limit].iter().position(|&b| b == first)?;
+        let pos = i + rel;
+        if &haystack[pos + 1..pos + n] == tail {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
+}
+
+/// Fast ASCII byte-level subsequence scorer.
+fn subsequence_score_ascii(query: &[u8], candidate: &[u8]) -> Option<i64> {
+    let q_len = query.len();
+    let c_len = candidate.len();
+    if q_len == 0 {
+        return Some(0);
+    }
+    let first_pos = candidate.iter().position(|&b| b == query[0])?;
+    if q_len - 1 > c_len - 1 - first_pos {
+        return None;
+    }
+    let mut bonus: i64 = 1;
+    if first_pos == 0 {
+        bonus += 12;
+    } else if !candidate[first_pos - 1].is_ascii_alphanumeric() {
+        bonus += 8;
+    }
+    if q_len == 1 {
+        return Some(bonus);
+    }
+
+    let mut query_index = 1usize;
+    let mut score: i64 = bonus;
+    let mut run: i64 = 0;
+    let mut previous_index: i64 = first_pos as i64;
+    let mut previous: u8 = candidate[first_pos];
+
+    for (rel_idx, &b) in candidate[first_pos + 1..].iter().enumerate() {
+        let index = first_pos + 1 + rel_idx;
+        if b == query[query_index] {
+            let candidate_index = index as i64;
+            let mut b_pts: i64 = 1;
+            if candidate_index == previous_index + 1 {
+                run += 1;
+                b_pts += run * 3;
+            } else {
+                run = 0;
+            }
+            if !previous.is_ascii_alphanumeric() {
+                b_pts += 8;
+            }
+            score += b_pts;
+            previous_index = candidate_index;
+            query_index += 1;
+            if query_index == q_len {
+                return Some(score);
+            }
+            if q_len - query_index > c_len - 1 - index {
+                return None;
+            }
+        }
+        previous = b;
+    }
+
+    None
 }
 
 /// Walks the candidate in place, carrying the previous character.

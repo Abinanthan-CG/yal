@@ -4,6 +4,7 @@
 //! and typed into with a real Windows edit control.
 
 pub mod capture_overlay;
+pub(crate) mod d2d_shared;
 pub mod event;
 pub mod hud;
 pub mod lens_overlay;

@@ -69,6 +69,9 @@ pub fn evaluate(
     ctx: &CalcContext,
 ) -> Option<CalcResult> {
     let rates = ctx.rates.as_deref()?;
+    if !tokens.iter().any(|t| matches!(t, Token::Ident(_))) {
+        return None;
+    }
 
     if let Some(card) = evaluate_conversion(tokens, catalog, rates) {
         return Some(card);
@@ -180,6 +183,19 @@ fn eval_currency_source(
         return Some((1.0, curr));
     }
 
+    // Fast path for 2-token `<number> <currency>` or `<currency> <number>`.
+    if tokens.len() == 2 {
+        match (&tokens[0], &tokens[1]) {
+            (Token::Number(v) | Token::CompactNumber(v), tok @ Token::Ident(_))
+            | (tok @ Token::Ident(_), Token::Number(v) | Token::CompactNumber(v)) => {
+                if let Some(curr) = token_as_currency(tok) {
+                    return Some((*v, curr));
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Standard single-currency expression parsed by `Parser` (handles `$100`,
     // `USD1K`, `13 million idr`, `(100 + 25) usd`, `20% off $100`, etc.).
     let mut parser = Parser::new(tokens);
@@ -200,6 +216,12 @@ fn eval_mixed_sum_terms(
     catalog: &dyn Catalog,
     rates: &ExchangeRates,
 ) -> Option<(f64, CurrencyDef)> {
+    if !tokens
+        .iter()
+        .any(|t| matches!(t, Token::Op(Operator::Add | Operator::Subtract)))
+    {
+        return None;
+    }
     // Split at top-level `+` / `-` operators.
     let mut segments: Vec<(f64, &[Token])> = Vec::new();
     let mut depth = 0usize;
@@ -290,18 +312,17 @@ fn token_as_currency(token: &Token) -> Option<CurrencyDef> {
     let Token::Ident(name) = token else {
         return None;
     };
-    // Keep unit collisions owned by units (e.g., `cup` is volume, not Cuban peso).
-    if crate::units::by_name(name).is_some()
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "pound" | "pounds" | "lb" | "lbs" | "sol" | "btc" | "eth"
-        )
-    {
+    if name.eq_ignore_ascii_case("lb") || name.eq_ignore_ascii_case("lbs") {
         return None;
     }
-    // `pound`/`pounds` stays weight unless explicitly paired with another currency;
-    // currency symbols/codes like `gbp`, `usd`, `inr`, `eur`, `btc`, `eth`, `sol` always match.
-    if matches!(name.to_ascii_lowercase().as_str(), "lb" | "lbs") {
+    // Keep unit collisions owned by units (e.g., `cup` is volume, not Cuban peso).
+    if crate::units::by_name(name).is_some()
+        && !(name.eq_ignore_ascii_case("pound")
+            || name.eq_ignore_ascii_case("pounds")
+            || name.eq_ignore_ascii_case("sol")
+            || name.eq_ignore_ascii_case("btc")
+            || name.eq_ignore_ascii_case("eth"))
+    {
         return None;
     }
     currency::by_name(name)

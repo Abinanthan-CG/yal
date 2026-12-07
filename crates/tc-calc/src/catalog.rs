@@ -78,6 +78,21 @@ pub trait Catalog {
     fn currency_definition(&self, _name: &str) -> Option<crate::currency::CurrencyDef> {
         None
     }
+
+    /// Fast existence check for a unit name without cloning strings.
+    fn has_unit(&self, name: &str) -> bool {
+        self.unit(name).is_some()
+    }
+
+    /// Fast existence check for a currency name without cloning strings.
+    fn has_currency(&self, name: &str) -> bool {
+        self.currency(name).is_some()
+    }
+
+    /// Whether this catalog's vocabulary is a subset of the built-in unit/currency tables.
+    fn is_standard_catalog(&self) -> bool {
+        false
+    }
 }
 
 /// A catalog with every unit and every currency in it.
@@ -110,6 +125,18 @@ impl Catalog for FullCatalog {
 
     fn currency_definition(&self, name: &str) -> Option<crate::currency::CurrencyDef> {
         crate::currency::CurrencyCatalog.currency_definition(name)
+    }
+
+    fn has_unit(&self, name: &str) -> bool {
+        crate::units::knows(name)
+    }
+
+    fn has_currency(&self, name: &str) -> bool {
+        crate::currency::knows(name)
+    }
+
+    fn is_standard_catalog(&self) -> bool {
+        true
     }
 }
 

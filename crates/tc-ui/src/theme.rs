@@ -4,6 +4,120 @@
 //! render target DPI to match the window's monitor so coordinates stay 1:1 DIPs
 //! while rasterizing crisply at native hardware resolution.
 
+/// 257-entry piecewise-linear sRGB-to-linear LUT (`0..=255` plus sentinel `1.0`).
+/// Exact at every 8-bit sRGB value and within `< 6.5e-6` everywhere on `[0.0, 1.0]`.
+#[allow(clippy::excessive_precision)]
+#[rustfmt::skip]
+const SRGB_TO_LINEAR_LUT: [f32; 257] = [
+    0.000000000e+00_f32, 3.035269835e-04_f32, 6.070539671e-04_f32, 9.105809506e-04_f32,
+    1.214107934e-03_f32, 1.517634918e-03_f32, 1.821161901e-03_f32, 2.124688885e-03_f32,
+    2.428215868e-03_f32, 2.731742852e-03_f32, 3.035269835e-03_f32, 3.346535764e-03_f32,
+    3.676507324e-03_f32, 4.024717018e-03_f32, 4.391442037e-03_f32, 4.776953481e-03_f32,
+    5.181516702e-03_f32, 5.605391624e-03_f32, 6.048833023e-03_f32, 6.512090793e-03_f32,
+    6.995410187e-03_f32, 7.499032043e-03_f32, 8.023192985e-03_f32, 8.568125618e-03_f32,
+    9.134058702e-03_f32, 9.721217320e-03_f32, 1.032982303e-02_f32, 1.096009401e-02_f32,
+    1.161224518e-02_f32, 1.228648836e-02_f32, 1.298303234e-02_f32, 1.370208305e-02_f32,
+    1.444384360e-02_f32, 1.520851442e-02_f32, 1.599629337e-02_f32, 1.680737575e-02_f32,
+    1.764195449e-02_f32, 1.850022013e-02_f32, 1.938236096e-02_f32, 2.028856306e-02_f32,
+    2.121901038e-02_f32, 2.217388479e-02_f32, 2.315336618e-02_f32, 2.415763245e-02_f32,
+    2.518685963e-02_f32, 2.624122189e-02_f32, 2.732089164e-02_f32, 2.842603950e-02_f32,
+    2.955683444e-02_f32, 3.071344373e-02_f32, 3.189603307e-02_f32, 3.310476657e-02_f32,
+    3.433980681e-02_f32, 3.560131488e-02_f32, 3.688945040e-02_f32, 3.820437160e-02_f32,
+    3.954623528e-02_f32, 4.091519691e-02_f32, 4.231141062e-02_f32, 4.373502926e-02_f32,
+    4.518620439e-02_f32, 4.666508634e-02_f32, 4.817182423e-02_f32, 4.970656598e-02_f32,
+    5.126945837e-02_f32, 5.286064702e-02_f32, 5.448027644e-02_f32, 5.612849005e-02_f32,
+    5.780543019e-02_f32, 5.951123816e-02_f32, 6.124605423e-02_f32, 6.301001765e-02_f32,
+    6.480326669e-02_f32, 6.662593864e-02_f32, 6.847816984e-02_f32, 7.036009570e-02_f32,
+    7.227185068e-02_f32, 7.421356838e-02_f32, 7.618538148e-02_f32, 7.818742181e-02_f32,
+    8.021982031e-02_f32, 8.228270713e-02_f32, 8.437621154e-02_f32, 8.650046204e-02_f32,
+    8.865558629e-02_f32, 9.084171118e-02_f32, 9.305896285e-02_f32, 9.530746663e-02_f32,
+    9.758734714e-02_f32, 9.989872825e-02_f32, 1.022417331e-01_f32, 1.046164841e-01_f32,
+    1.070231030e-01_f32, 1.094617108e-01_f32, 1.119324278e-01_f32, 1.144353738e-01_f32,
+    1.169706678e-01_f32, 1.195384280e-01_f32, 1.221387722e-01_f32, 1.247718176e-01_f32,
+    1.274376804e-01_f32, 1.301364767e-01_f32, 1.328683216e-01_f32, 1.356333297e-01_f32,
+    1.384316150e-01_f32, 1.412632911e-01_f32, 1.441284709e-01_f32, 1.470272665e-01_f32,
+    1.499597898e-01_f32, 1.529261520e-01_f32, 1.559264637e-01_f32, 1.589608351e-01_f32,
+    1.620293756e-01_f32, 1.651321945e-01_f32, 1.682694002e-01_f32, 1.714411007e-01_f32,
+    1.746474037e-01_f32, 1.778884160e-01_f32, 1.811642442e-01_f32, 1.844749945e-01_f32,
+    1.878207723e-01_f32, 1.912016827e-01_f32, 1.946178304e-01_f32, 1.980693196e-01_f32,
+    2.015562538e-01_f32, 2.050787364e-01_f32, 2.086368701e-01_f32, 2.122307574e-01_f32,
+    2.158605001e-01_f32, 2.195261997e-01_f32, 2.232279573e-01_f32, 2.269658735e-01_f32,
+    2.307400485e-01_f32, 2.345505822e-01_f32, 2.383975738e-01_f32, 2.422811225e-01_f32,
+    2.462013267e-01_f32, 2.501582847e-01_f32, 2.541520943e-01_f32, 2.581828529e-01_f32,
+    2.622506575e-01_f32, 2.663556048e-01_f32, 2.704977910e-01_f32, 2.746773121e-01_f32,
+    2.788942635e-01_f32, 2.831487404e-01_f32, 2.874408377e-01_f32, 2.917706498e-01_f32,
+    2.961382708e-01_f32, 3.005437944e-01_f32, 3.049873141e-01_f32, 3.094689228e-01_f32,
+    3.139887134e-01_f32, 3.185467781e-01_f32, 3.231432091e-01_f32, 3.277780981e-01_f32,
+    3.324515363e-01_f32, 3.371636150e-01_f32, 3.419144249e-01_f32, 3.467040564e-01_f32,
+    3.515325995e-01_f32, 3.564001441e-01_f32, 3.613067798e-01_f32, 3.662525956e-01_f32,
+    3.712376805e-01_f32, 3.762621230e-01_f32, 3.813260114e-01_f32, 3.864294338e-01_f32,
+    3.915724777e-01_f32, 3.967552307e-01_f32, 4.019777798e-01_f32, 4.072402119e-01_f32,
+    4.125426135e-01_f32, 4.178850708e-01_f32, 4.232676700e-01_f32, 4.286904966e-01_f32,
+    4.341536362e-01_f32, 4.396571738e-01_f32, 4.452011945e-01_f32, 4.507857828e-01_f32,
+    4.564110232e-01_f32, 4.620769997e-01_f32, 4.677837961e-01_f32, 4.735314961e-01_f32,
+    4.793201831e-01_f32, 4.851499401e-01_f32, 4.910208498e-01_f32, 4.969329951e-01_f32,
+    5.028864580e-01_f32, 5.088813209e-01_f32, 5.149176654e-01_f32, 5.209955732e-01_f32,
+    5.271151257e-01_f32, 5.332764040e-01_f32, 5.394794890e-01_f32, 5.457244614e-01_f32,
+    5.520114015e-01_f32, 5.583403896e-01_f32, 5.647115057e-01_f32, 5.711248295e-01_f32,
+    5.775804404e-01_f32, 5.840784179e-01_f32, 5.906188409e-01_f32, 5.972017884e-01_f32,
+    6.038273389e-01_f32, 6.104955708e-01_f32, 6.172065624e-01_f32, 6.239603917e-01_f32,
+    6.307571363e-01_f32, 6.375968740e-01_f32, 6.444796820e-01_f32, 6.514056374e-01_f32,
+    6.583748173e-01_f32, 6.653872983e-01_f32, 6.724431570e-01_f32, 6.795424696e-01_f32,
+    6.866853124e-01_f32, 6.938717613e-01_f32, 7.011018919e-01_f32, 7.083757799e-01_f32,
+    7.156935005e-01_f32, 7.230551289e-01_f32, 7.304607401e-01_f32, 7.379104088e-01_f32,
+    7.454042095e-01_f32, 7.529422168e-01_f32, 7.605245047e-01_f32, 7.681511472e-01_f32,
+    7.758222183e-01_f32, 7.835377915e-01_f32, 7.912979403e-01_f32, 7.991027380e-01_f32,
+    8.069522577e-01_f32, 8.148465722e-01_f32, 8.227857544e-01_f32, 8.307698768e-01_f32,
+    8.387990117e-01_f32, 8.468732315e-01_f32, 8.549926081e-01_f32, 8.631572135e-01_f32,
+    8.713671192e-01_f32, 8.796223969e-01_f32, 8.879231179e-01_f32, 8.962693534e-01_f32,
+    9.046611744e-01_f32, 9.130986518e-01_f32, 9.215818563e-01_f32, 9.301108584e-01_f32,
+    9.386857285e-01_f32, 9.473065367e-01_f32, 9.559733532e-01_f32, 9.646862479e-01_f32,
+    9.734452904e-01_f32, 9.822505503e-01_f32, 9.911020971e-01_f32, 1.000000000e+00_f32,
+    1.0_f32,
+];
+
+#[inline]
+fn srgb_to_linear_unit(v: f32) -> f32 {
+    let scaled = v * 255.0;
+    let idx = (scaled as usize).min(255);
+    let frac = scaled - idx as f32;
+    let lo = SRGB_TO_LINEAR_LUT[idx];
+    let hi = SRGB_TO_LINEAR_LUT[idx + 1];
+    lo + (hi - lo) * frac
+}
+
+#[inline]
+fn luminance_sanitized(c: Color) -> f32 {
+    0.2126 * srgb_to_linear_unit(c.red)
+        + 0.7152 * srgb_to_linear_unit(c.green)
+        + 0.0722 * srgb_to_linear_unit(c.blue)
+}
+
+#[inline]
+fn contrast_from_luminances(l1: f32, l2: f32) -> f32 {
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[inline]
+fn hue_factor(mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        6.0 * t
+    } else if t < 0.5 {
+        1.0
+    } else if t < 2.0 / 3.0 {
+        (2.0 / 3.0 - t) * 6.0
+    } else {
+        0.0
+    }
+}
+
 /// A colour, with alpha, in the 0..1 range.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
@@ -90,27 +204,20 @@ impl Color {
     }
 
     /// WCAG 2.1 relative luminance (`0.0` black .. `1.0` white).
+    #[inline]
     pub fn relative_luminance(self) -> f32 {
-        fn linearize(c: f32) -> f32 {
-            let v = Color::sanitize_unit(c);
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * linearize(self.red)
-            + 0.7152 * linearize(self.green)
-            + 0.0722 * linearize(self.blue)
+        0.2126 * srgb_to_linear_unit(Self::sanitize_unit(self.red))
+            + 0.7152 * srgb_to_linear_unit(Self::sanitize_unit(self.green))
+            + 0.0722 * srgb_to_linear_unit(Self::sanitize_unit(self.blue))
     }
 
     /// WCAG 2.1 contrast ratio (`1.0..=21.0`) of `self` composited over opaque `background`.
+    #[inline]
     pub fn contrast_ratio(self, background: Color) -> f32 {
         let fg = self.blend_over(background);
-        let l1 = fg.relative_luminance();
+        let l1 = luminance_sanitized(fg);
         let l2 = background.relative_luminance();
-        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-        (hi + 0.05) / (lo + 0.05)
+        contrast_from_luminances(l1, l2)
     }
 
     /// Adjusts HSL lightness toward dark or light so `self` achieves at least `min_ratio`
@@ -126,38 +233,174 @@ impl Color {
         } else {
             min_ratio.clamp(1.0, 21.0)
         };
-        let min_cr = |c: Color| -> f32 {
-            backgrounds
-                .iter()
-                .map(|&bg| c.contrast_ratio(bg))
-                .fold(
-                    f32::INFINITY,
-                    |acc, cr| {
-                        if cr.is_nan() {
-                            acc
-                        } else {
-                            acc.min(cr)
-                        }
-                    },
-                )
+
+        // Precompute sanitized backgrounds and their relative luminances once.
+        let mut stack_bgs = [(Color::rgb(0, 0, 0), 0.0_f32); 4];
+        let mut heap_bgs = Vec::new();
+        let bg_entries: &[(Color, f32)] = if backgrounds.len() <= stack_bgs.len() {
+            for (slot, &raw_bg) in stack_bgs.iter_mut().zip(backgrounds.iter()) {
+                let bg = raw_bg.sanitized();
+                *slot = (bg, luminance_sanitized(bg));
+            }
+            &stack_bgs[..backgrounds.len()]
+        } else {
+            heap_bgs.reserve(backgrounds.len());
+            for &raw_bg in backgrounds {
+                let bg = raw_bg.sanitized();
+                heap_bgs.push((bg, luminance_sanitized(bg)));
+            }
+            &heap_bgs
         };
-        let initial_cr = min_cr(base);
+
+        let opaque = base.alpha >= 1.0;
+        let min_cr_opaque = |lum: f32| -> f32 {
+            let mut acc = f32::INFINITY;
+            for &(_, bg_lum) in bg_entries {
+                let cr = contrast_from_luminances(lum, bg_lum);
+                if cr < acc {
+                    acc = cr;
+                }
+            }
+            acc
+        };
+        let min_cr_general = |c: Color| -> f32 {
+            if opaque {
+                return min_cr_opaque(luminance_sanitized(c));
+            }
+            let mut acc = f32::INFINITY;
+            for &(bg, bg_lum) in bg_entries {
+                let a_fg = c.alpha;
+                let a_bg = bg.alpha;
+                let out_a = a_fg + a_bg * (1.0 - a_fg);
+                let fg_lum = if out_a <= 1e-6 {
+                    0.0
+                } else {
+                    let inv = 1.0 - a_fg;
+                    let inv_out = 1.0 / out_a;
+                    luminance_sanitized(Color {
+                        red: ((c.red * a_fg + bg.red * a_bg * inv) * inv_out).clamp(0.0, 1.0),
+                        green: ((c.green * a_fg + bg.green * a_bg * inv) * inv_out).clamp(0.0, 1.0),
+                        blue: ((c.blue * a_fg + bg.blue * a_bg * inv) * inv_out).clamp(0.0, 1.0),
+                        alpha: 1.0,
+                    })
+                };
+                let cr = contrast_from_luminances(fg_lum, bg_lum);
+                if cr < acc {
+                    acc = cr;
+                }
+            }
+            acc
+        };
+
+        let base_lum = luminance_sanitized(base);
+        let initial_cr = if opaque {
+            min_cr_opaque(base_lum)
+        } else {
+            min_cr_general(base)
+        };
         if initial_cr >= target {
             return base;
         }
 
         let (h, s, l) = rgb_to_hsl(base.red, base.green, base.blue);
+        let s_eff = if s <= 1e-6 { 0.0 } else { s };
+        let kr = hue_factor(h + 1.0 / 3.0);
+        let kg = hue_factor(h);
+        let kb = hue_factor(h - 1.0 / 3.0);
+        let color_at_l = |cand_l: f32| -> Color {
+            let q = if cand_l < 0.5 {
+                cand_l * (1.0 + s_eff)
+            } else {
+                cand_l + s_eff - cand_l * s_eff
+            };
+            let p = 2.0 * cand_l - q;
+            let span = q - p;
+            Color {
+                red: (p + span * kr).clamp(0.0, 1.0),
+                green: (p + span * kg).clamp(0.0, 1.0),
+                blue: (p + span * kb).clamp(0.0, 1.0),
+                alpha: base.alpha,
+            }
+        };
+
         let mut best_any = (base, initial_cr);
         let mut best_passing: Option<(Color, f32)> = None;
 
-        for end_l in [0.0_f32, 1.0_f32] {
+        // Order directions so the higher-contrast endpoint is searched first.
+        let dirs = if opaque {
+            let cr_black = min_cr_opaque(0.0);
+            let cr_white = min_cr_opaque(1.0);
+            if cr_white >= cr_black {
+                [1.0_f32, 0.0_f32]
+            } else {
+                [0.0_f32, 1.0_f32]
+            }
+        } else {
+            [0.0_f32, 1.0_f32]
+        };
+
+        for end_l in dirs {
+            if opaque {
+                // `0.0` maps to black luminance `0.0` and `1.0` maps to white luminance `1.0`.
+                let end_lum = end_l;
+                // Quasiconvexity of contrast ratio: if even the theoretical upper bound
+                // across `[min(base_lum, end_lum), max(base_lum, end_lum)]` cannot reach
+                // `target` and we already have a passing solution, skip this direction.
+                if best_passing.is_some() {
+                    let mut upper = f32::INFINITY;
+                    for &(_, bg_lum) in bg_entries {
+                        let best_bg_cr = contrast_from_luminances(base_lum, bg_lum)
+                            .max(contrast_from_luminances(end_lum, bg_lum));
+                        if best_bg_cr < upper {
+                            upper = best_bg_cr;
+                        }
+                    }
+                    if upper < target {
+                        continue;
+                    }
+                }
+                // Monotonic fast path: when all backgrounds lie strictly on the opposite
+                // side of `base_lum`, `min_cr` is monotonic along `[l, end_l]`.
+                let monotonic = if end_l > 0.5 {
+                    bg_entries.iter().all(|&(_, bg_lum)| bg_lum <= base_lum)
+                } else {
+                    bg_entries.iter().all(|&(_, bg_lum)| bg_lum >= base_lum)
+                };
+                if monotonic {
+                    let end_cr = min_cr_opaque(end_lum);
+                    if end_cr > best_any.1 {
+                        best_any = (color_at_l(end_l), end_cr);
+                    }
+                    if end_cr >= target {
+                        let mut lo = l;
+                        let mut hi = end_l;
+                        let mut winner = color_at_l(end_l);
+                        for _ in 0..9 {
+                            let mid = (lo + hi) * 0.5;
+                            let mid_col = color_at_l(mid);
+                            if min_cr_opaque(luminance_sanitized(mid_col)) >= target {
+                                hi = mid;
+                                winner = mid_col;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        let dist = (hi - l).abs();
+                        if best_passing.is_none_or(|(_, d)| dist < d) {
+                            best_passing = Some((winner, dist));
+                        }
+                    }
+                    continue;
+                }
+            }
+
             let dir = if end_l > l { 1.0_f32 } else { -1.0_f32 };
             let steps = ((end_l - l).abs() * 10.0).ceil().max(1.0) as usize;
             let mut prev_l = l;
             for step in 1..=steps {
                 let cand_l = (l + dir * (step as f32) * 0.1).clamp(0.0, 1.0);
-                let cand = hsl_to_color(h, s, cand_l, base.alpha);
-                let cr = min_cr(cand);
+                let cand = color_at_l(cand_l);
+                let cr = min_cr_general(cand);
                 if cr > best_any.1 {
                     best_any = (cand, cr);
                 }
@@ -168,8 +411,8 @@ impl Color {
                     let mut winner = cand;
                     for _ in 0..6 {
                         let mid = (lo + hi) * 0.5;
-                        let mid_col = hsl_to_color(h, s, mid, base.alpha);
-                        if min_cr(mid_col) >= target {
+                        let mid_col = color_at_l(mid);
+                        if min_cr_general(mid_col) >= target {
                             hi = mid;
                             winner = mid_col;
                         } else {
@@ -212,47 +455,6 @@ fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     };
     h /= 6.0;
     (h.clamp(0.0, 1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
-}
-
-fn hsl_to_color(h: f32, s: f32, l: f32, alpha: f32) -> Color {
-    if s <= 1e-6 {
-        return Color {
-            red: l,
-            green: l,
-            blue: l,
-            alpha,
-        };
-    }
-    fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
-        if t < 0.0 {
-            t += 1.0;
-        }
-        if t > 1.0 {
-            t -= 1.0;
-        }
-        if t < 1.0 / 6.0 {
-            return p + (q - p) * 6.0 * t;
-        }
-        if t < 0.5 {
-            return q;
-        }
-        if t < 2.0 / 3.0 {
-            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
-        }
-        p
-    }
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
-    };
-    let p = 2.0 * l - q;
-    Color {
-        red: hue_to_rgb(p, q, h + 1.0 / 3.0).clamp(0.0, 1.0),
-        green: hue_to_rgb(p, q, h).clamp(0.0, 1.0),
-        blue: hue_to_rgb(p, q, h - 1.0 / 3.0).clamp(0.0, 1.0),
-        alpha,
-    }
 }
 
 /// Which of the two appearances the palette is wearing.

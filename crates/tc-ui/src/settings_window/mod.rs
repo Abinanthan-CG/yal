@@ -793,6 +793,7 @@ unsafe fn settings_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if emit_closed {
                 let _ = cb(SettingsEvent::Closed);
             }
+            crate::d2d_shared::trim_idle_working_set();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
