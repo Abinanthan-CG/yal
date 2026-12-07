@@ -870,6 +870,9 @@ impl ClipboardStore {
 
     /// Whether a path is inside the store's images directory.
     fn owns(&self, path: &str) -> bool {
+        if path.is_empty() || path.contains('\0') {
+            return false;
+        }
         let candidate = Path::new(path);
         let Ok(rest) = candidate.strip_prefix(&self.images_dir) else {
             return false;
@@ -1126,5 +1129,134 @@ mod image_tests {
         store.remove(&first).expect("remove image");
         assert!(store.items().is_empty());
         assert!(!first_path.exists());
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_adversarial_tail() -> impl Strategy<Value = String> {
+            prop_oneof![
+                2 => prop::collection::vec(
+                    prop_oneof![
+                        Just(".."),
+                        Just("."),
+                        Just("/"),
+                        Just("\\"),
+                        Just("sub"),
+                        Just("foo.png"),
+                        Just("settings.json"),
+                        Just("\0"),
+                        Just("a\0b.png"),
+                        Just("images2"),
+                    ],
+                    1..=6
+                ).prop_map(|parts| parts.join("")),
+                1 => prop_oneof![
+                    Just("..".to_string()),
+                    Just(".".to_string()),
+                    Just("../settings.json".to_string()),
+                    Just("..\\settings.json".to_string()),
+                    Just("sub/../../settings.json".to_string()),
+                    Just("sub\\..\\..\\settings.json".to_string()),
+                    Just("\\?\\C:\\Windows\\System32\\cmd.exe".to_string()),
+                    Just("\\\\?\\C:\\Windows\\System32\\cmd.exe".to_string()),
+                    Just("\\\\server\\share\\pic.png".to_string()),
+                    Just("//server/share/pic.png".to_string()),
+                    Just("".to_string()),
+                    Just("/".to_string()),
+                    Just("\\".to_string()),
+                    Just("foo.png\0.txt".to_string()),
+                ],
+                1 => any::<String>().prop_map(|s| s.chars().take(48).collect()),
+            ]
+        }
+
+        fn arb_valid_filename() -> impl Strategy<Value = String> {
+            "[a-zA-Z0-9_-]{1,16}\\.png"
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 64,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_owns_adversarial_traversal_never_escapes(
+                tail in arb_adversarial_tail(),
+                child_name in arb_valid_filename(),
+                use_slash in any::<bool>(),
+                trailing_sep in any::<bool>(),
+            ) {
+                let dir = TempDir::new().expect("temp dir");
+                let store = ClipboardStore::open(dir.path()).expect("open store");
+                let images_dir = store.images_dir().to_path_buf();
+                let canon_images = std::fs::canonicalize(&images_dir).expect("canon images");
+
+                // images_dir itself (with or without trailing separator) is never owned.
+                let images_str = images_dir.to_string_lossy().to_string();
+                let images_backslash = format!("{images_str}\\");
+                let images_slash = format!("{images_str}/");
+                prop_assert!(!store.owns(&images_str));
+                prop_assert!(!store.owns(&images_backslash));
+                prop_assert!(!store.owns(&images_slash));
+
+                // Sibling directory sharing the `images` prefix is never owned.
+                let sibling = dir.path().join("images2").join(&child_name);
+                prop_assert!(!store.owns(&sibling.to_string_lossy()));
+
+                // Valid child file inside images_dir IS owned (both before and after creation).
+                let valid_child = images_dir.join(&child_name);
+                prop_assert!(store.owns(&valid_child.to_string_lossy()));
+                std::fs::write(&valid_child, b"png").expect("write child");
+                prop_assert!(store.owns(&valid_child.to_string_lossy()));
+
+                // Adversarial paths: absolute/raw, joined under images_dir, or mixed separators.
+                let sep = if use_slash { "/" } else { "\\" };
+                let mut candidates = vec![
+                    tail.clone(),
+                    format!("{images_str}{sep}{tail}"),
+                    format!("\\\\?\\{images_str}\\{tail}"),
+                    format!("{images_str}2{sep}{tail}"),
+                    dir.path().join(&tail).to_string_lossy().to_string(),
+                ];
+                if trailing_sep {
+                    for c in &mut candidates {
+                        c.push_str(sep);
+                    }
+                }
+                for cand in candidates {
+                    if store.owns(&cand) {
+                        // Must have no null bytes, no `..`, and stay strictly under images_dir.
+                        prop_assert!(!cand.contains('\0'), "owns() accepted NUL byte path: {:?}", cand);
+                        let p = Path::new(&cand);
+                        let rest = p.strip_prefix(&images_dir);
+                        prop_assert!(rest.is_ok(), "owns() accepted non-child path: {:?}", cand);
+                        let rest = rest.unwrap();
+                        prop_assert!(
+                            rest.components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_))),
+                            "owns() accepted non-normal component in {:?}",
+                            cand
+                        );
+                        prop_assert!(
+                            rest.components().next().is_some(),
+                            "owns() accepted images_dir itself: {:?}",
+                            cand
+                        );
+                        if let Ok(canon) = std::fs::canonicalize(p) {
+                            prop_assert!(
+                                canon != canon_images && canon.starts_with(&canon_images),
+                                "owns() accepted escaped canonical path {:?} for {:?}",
+                                canon,
+                                cand
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

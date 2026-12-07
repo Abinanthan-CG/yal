@@ -69,6 +69,7 @@ rten-tensor = "0.28"
 walkdir = "2"
 globset = "0.4"
 toml_datetime = "0.7"
+proptest = { version = "1", default-features = false, features = ["std"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",

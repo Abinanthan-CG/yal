@@ -471,4 +471,152 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    struct PropTempDir(std::path::PathBuf);
+
+    impl PropTempDir {
+        fn new(tag: &str) -> Self {
+            Self(unique_settings_test_dir(tag))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for PropTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn settings_string_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just(String::new()),
+                Just("\"\\\n\r\t\u{feff}".to_string()),
+                "[a-zA-Z0-9._:/\\\"'\n\t -]{0,24}",
+                proptest::collection::vec(any::<char>(), 0..=24)
+                    .prop_map(|chars| chars.into_iter().collect::<String>()),
+            ]
+        }
+
+        fn settings_map_strategy() -> impl Strategy<Value = BTreeMap<String, String>> {
+            proptest::collection::btree_map(
+                settings_string_strategy(),
+                settings_string_strategy(),
+                0..=14,
+            )
+        }
+
+        fn non_map_json_bytes() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                Just(b"[1, 2]".to_vec()),
+                Just(b"\"str\"".to_vec()),
+                Just(b"42".to_vec()),
+                Just(b"true".to_vec()),
+                Just(b"null".to_vec()),
+                Just(b"{\"k\": 1}".to_vec()),
+                Just(b"{\"k\": null}".to_vec()),
+                Just(b"{\"k\": []}".to_vec()),
+                Just(b"{corrupt".to_vec()),
+                Just(b"".to_vec()),
+                proptest::collection::vec(any::<u8>(), 1..=96).prop_filter(
+                    "must not accidentally parse as a settings map",
+                    |raw| {
+                        std::str::from_utf8(raw)
+                            .ok()
+                            .and_then(|s| {
+                                let cleaned = s.strip_prefix('\u{feff}').unwrap_or(s);
+                                serde_json::from_str::<BTreeMap<String, String>>(cleaned).ok()
+                            })
+                            .is_none()
+                    },
+                ),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 56,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_windows_settings_round_trips_batch_and_bom(
+                map in settings_map_strategy(),
+                with_bom in any::<bool>(),
+            ) {
+                let dir = PropTempDir::new("prop-rt");
+                let file = dir.path().join("settings.json");
+                let store = WindowsSettings::load(file.clone());
+
+                let pairs: Vec<(&str, &str)> = map
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                store.set_batch(&pairs).expect("set_batch should succeed");
+                prop_assert!(!temp_file_path(&file).exists());
+                prop_assert!(backup_file_path(&file).exists());
+
+                let reloaded = WindowsSettings::load(file);
+                prop_assert_eq!(&reloaded.all(), &map);
+
+                // Direct JSON serialization with or without UTF-8 BOM also round-trips.
+                let bom_file = dir.path().join("settings-bom.json");
+                let json = serde_json::to_string_pretty(&map).expect("serialize map");
+                let payload = if with_bom {
+                    format!("\u{feff}{json}")
+                } else {
+                    json
+                };
+                std::fs::write(&bom_file, payload).expect("write json payload");
+                let loaded_bom = WindowsSettings::load(bom_file);
+                prop_assert_eq!(&loaded_bom.all(), &map);
+            }
+
+            #[test]
+            fn prop_windows_settings_recovers_bak_when_primary_corrupted(
+                bak_map in settings_map_strategy(),
+                corrupt in non_map_json_bytes(),
+                truncate_valid in any::<bool>(),
+                cut_seed in any::<usize>(),
+                bak_with_bom in any::<bool>(),
+            ) {
+                let dir = PropTempDir::new("prop-bak");
+                let file = dir.path().join("settings.json");
+                let bak = backup_file_path(&file);
+
+                let valid_json = serde_json::to_string_pretty(&bak_map).expect("serialize bak");
+                let bak_payload = if bak_with_bom {
+                    format!("\u{feff}{valid_json}")
+                } else {
+                    valid_json.clone()
+                };
+                std::fs::write(&bak, bak_payload).expect("write bak");
+
+                let primary_bytes = if truncate_valid && valid_json.len() > 1 {
+                    let cut = 1 + (cut_seed % (valid_json.len() - 1));
+                    valid_json.as_bytes()[..cut].to_vec()
+                } else {
+                    corrupt
+                };
+                std::fs::write(&file, primary_bytes).expect("write corrupt primary");
+
+                let loaded = WindowsSettings::load(file.clone());
+                prop_assert_eq!(&loaded.all(), &bak_map);
+
+                let live = WindowsSettings {
+                    values: Mutex::new(BTreeMap::new()),
+                    file,
+                };
+                live.reload();
+                prop_assert_eq!(&live.all(), &bak_map);
+            }
+        }
+    }
 }

@@ -85,7 +85,20 @@ impl Rect {
 
     /// Whether the rectangle has no area.
     pub fn is_empty(self) -> bool {
-        self.width <= 0.0 || self.height <= 0.0
+        !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+    }
+
+    /// Whether all coordinates and edges are finite numbers.
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.max_x().is_finite()
+            && self.max_y().is_finite()
     }
 
     /// The area shared with another rectangle, or `None` when they do not meet.
@@ -335,7 +348,7 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
         return restore_placement(input);
     }
     let host = screen_containing(input.window_frame, &input.screens)?;
-    if host.visible_frame.width() <= 0.0 || host.visible_frame.height() <= 0.0 {
+    if !host.visible_frame.is_finite() || host.visible_frame.is_empty() {
         return None;
     }
     if matches!(
@@ -366,7 +379,7 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
     }
 
     let canvas = canvas(host.visible_frame, gap);
-    if canvas.width() <= 0.0 || canvas.height() <= 0.0 {
+    if !canvas.is_finite() || canvas.is_empty() {
         return None;
     }
     let current = input.window_frame;
@@ -380,11 +393,11 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
         }),
         WindowCommandId::AlmostMaximize => {
             let size = (
-                canvas.width() * ALMOST_MAXIMIZE_FRACTION,
-                canvas.height() * ALMOST_MAXIMIZE_FRACTION,
+                (canvas.width() * ALMOST_MAXIMIZE_FRACTION).max(canvas.width().min(1.0)),
+                (canvas.height() * ALMOST_MAXIMIZE_FRACTION).max(canvas.height().min(1.0)),
             );
             Some(Placement {
-                frame: rounded(Anchor::centered().place(size, canvas)),
+                frame: clamped(rounded(Anchor::centered().place(size, canvas)), canvas),
                 screen_id: host.id,
                 anchor: Anchor::centered(),
                 resizes: true,
@@ -394,11 +407,15 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
             // The cap makes this display-independent; 0.6 < 1 stays inside the
             // canvas unclamped.
             let size = (
-                (canvas.width() * REASONABLE_SIZE_FRACTION).min(REASONABLE_SIZE_MAX.0),
-                (canvas.height() * REASONABLE_SIZE_FRACTION).min(REASONABLE_SIZE_MAX.1),
+                (canvas.width() * REASONABLE_SIZE_FRACTION)
+                    .min(REASONABLE_SIZE_MAX.0)
+                    .max(canvas.width().min(1.0)),
+                (canvas.height() * REASONABLE_SIZE_FRACTION)
+                    .min(REASONABLE_SIZE_MAX.1)
+                    .max(canvas.height().min(1.0)),
             );
             Some(Placement {
-                frame: rounded(Anchor::centered().place(size, canvas)),
+                frame: clamped(rounded(Anchor::centered().place(size, canvas)), canvas),
                 screen_id: host.id,
                 anchor: Anchor::centered(),
                 resizes: true,
@@ -407,6 +424,9 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
         // Both keep the untouched axis, but clamp it, so an off-display
         // window comes back.
         WindowCommandId::MaximizeHeight => {
+            if !current.is_finite() || current.is_empty() {
+                return None;
+            }
             let frame = Rect::new(
                 current.min_x(),
                 canvas.min_y(),
@@ -421,6 +441,9 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
             })
         }
         WindowCommandId::MaximizeWidth => {
+            if !current.is_finite() || current.is_empty() {
+                return None;
+            }
             let frame = Rect::new(
                 canvas.min_x(),
                 current.min_y(),
@@ -435,6 +458,9 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
             })
         }
         WindowCommandId::Center => {
+            if !current.is_finite() || current.is_empty() {
+                return None;
+            }
             let size = (
                 current.width().min(canvas.width()),
                 current.height().min(canvas.height()),
@@ -446,12 +472,17 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
                 resizes: true,
             })
         }
-        WindowCommandId::MakeLarger | WindowCommandId::MakeSmaller => Some(Placement {
-            frame: resized(current, canvas, command == WindowCommandId::MakeLarger),
-            screen_id: host.id,
-            anchor: Anchor::centered(),
-            resizes: true,
-        }),
+        WindowCommandId::MakeLarger | WindowCommandId::MakeSmaller => {
+            if !current.is_finite() || current.is_empty() {
+                return None;
+            }
+            Some(Placement {
+                frame: resized(current, canvas, command == WindowCommandId::MakeLarger),
+                screen_id: host.id,
+                anchor: Anchor::centered(),
+                resizes: true,
+            })
+        }
         WindowCommandId::MoveLeft
         | WindowCommandId::MoveRight
         | WindowCommandId::MoveUp
@@ -460,7 +491,7 @@ pub fn placement(input: &PlacementInput) -> Option<Placement> {
         | WindowCommandId::MoveToRightEdge
         | WindowCommandId::MoveToTopEdge
         | WindowCommandId::MoveToBottomEdge => {
-            if current.is_empty() {
+            if !current.is_finite() || current.is_empty() {
                 return None;
             }
             Some(Placement {
@@ -519,6 +550,9 @@ pub fn ordered_screens(screens: &[Screen]) -> Vec<Screen> {
 }
 
 fn display_placement(input: &PlacementInput, host: Screen) -> Option<Placement> {
+    if !input.window_frame.is_finite() || input.window_frame.is_empty() {
+        return None;
+    }
     let ordered = ordered_screens(&input.screens);
     // A single display makes both commands a quiet no-op rather than a
     // pointless re-place.
@@ -535,6 +569,9 @@ fn display_placement(input: &PlacementInput, host: Screen) -> Option<Placement> 
         return None;
     }
     let destination = ordered[((next + ordered.len() as i64) % ordered.len() as i64) as usize];
+    if !destination.visible_frame.is_finite() || destination.visible_frame.is_empty() {
+        return None;
+    }
     let frame = moved(input, host, destination);
     Some(Placement {
         frame,
@@ -587,22 +624,37 @@ fn moved(input: &PlacementInput, from: Screen, to: Screen) -> Rect {
     }
     let relative_x = (frame.min_x() - source.min_x()) / source.width();
     let relative_y = (frame.min_y() - source.min_y()) / source.height();
+    let min_w = to.visible_frame.width().min(1.0);
+    let min_h = to.visible_frame.height().min(1.0);
     let scaled = Rect::new(
         target.min_x() + relative_x * target.width(),
         target.min_y() + relative_y * target.height(),
         to.visible_frame
             .width()
-            .min(frame.width() / source.width() * target.width()),
+            .min((frame.width() / source.width() * target.width()).max(min_w)),
         to.visible_frame
             .height()
-            .min(frame.height() / source.height() * target.height()),
+            .min((frame.height() / source.height() * target.height()).max(min_h)),
     );
-    rounded(clamped(scaled, to.visible_frame))
+    let r = rounded(clamped(scaled, to.visible_frame));
+    let sized = Rect::new(
+        r.x,
+        r.y,
+        r.width.max(min_w).min(to.visible_frame.width()),
+        r.height.max(min_h).min(to.visible_frame.height()),
+    );
+    clamped(sized, to.visible_frame)
 }
 
 fn restore_placement(input: &PlacementInput) -> Option<Placement> {
     let restore_frame = input.restore_frame?;
+    if !restore_frame.is_finite() || restore_frame.is_empty() {
+        return None;
+    }
     let host = screen_containing(restore_frame, &input.screens)?;
+    if !host.visible_frame.is_finite() || host.visible_frame.is_empty() {
+        return None;
+    }
     let overlap = host.visible_frame.intersection(restore_frame);
     // A restore point stranded off every display comes back centred, not
     // unreachable.
@@ -782,14 +834,22 @@ fn half_placement(input: &PlacementInput, half: Half, host: Screen, step: usize)
     } else {
         HalfEdge::Trailing
     };
+    let target_screen = {
+        let candidate = strip[slot / 2];
+        if candidate.visible_frame.is_finite() && !candidate.visible_frame.is_empty() {
+            candidate
+        } else {
+            host
+        }
+    };
     tile_placement(
         Half {
             axis: half.axis,
             edge,
         }
         .fractions(0.5),
-        strip[slot / 2],
-        sanitized_gap(input.gap, strip[slot / 2].visible_frame),
+        target_screen,
+        sanitized_gap(input.gap, target_screen.visible_frame),
     )
 }
 
@@ -980,12 +1040,28 @@ pub fn tile(visible: Rect, x0: f64, x1: f64, y0: f64, y1: f64, gap: f64) -> Rect
 /// The box the free-floating commands work in: the full gap on every side,
 /// not the grid's halves.
 pub fn canvas(visible: Rect, gap: f64) -> Rect {
-    rounded(Rect::new(
+    let inner_w = (visible.width() - 2.0 * gap).max(0.0);
+    let inner_h = (visible.height() - 2.0 * gap).max(0.0);
+    if !visible.is_finite() || inner_w <= 0.0 || inner_h <= 0.0 {
+        return Rect::new(visible.min_x().round(), visible.min_y().round(), 0.0, 0.0);
+    }
+    let min_w = inner_w.max(visible.width().min(1.0));
+    let min_h = inner_h.max(visible.height().min(1.0));
+    let r = rounded(Rect::new(
         visible.min_x() + gap,
         visible.min_y() + gap,
-        (visible.width() - 2.0 * gap).max(0.0),
-        (visible.height() - 2.0 * gap).max(0.0),
-    ))
+        min_w,
+        min_h,
+    ));
+    let sized = Rect::new(
+        r.x,
+        r.y,
+        r.width.max(visible.width().min(1.0)).min(visible.width()),
+        r.height
+            .max(visible.height().min(1.0))
+            .min(visible.height()),
+    );
+    clamped(sized, visible)
 }
 
 /// Never let repeated shrinking collapse a window to nothing.
@@ -1022,7 +1098,16 @@ fn resized(frame: Rect, canvas: Rect, larger: bool) -> Rect {
         width,
         height,
     );
-    rounded(clamped(centred, canvas))
+    let r = rounded(clamped(centred, canvas));
+    let min_w = canvas.width().min(1.0);
+    let min_h = canvas.height().min(1.0);
+    let sized = Rect::new(
+        r.x,
+        r.y,
+        r.width.max(min_w).min(canvas.width()),
+        r.height.max(min_h).min(canvas.height()),
+    );
+    clamped(sized, canvas)
 }
 
 fn shifted(frame: Rect, canvas: Rect, command: WindowCommandId) -> Rect {
@@ -1058,17 +1143,24 @@ pub fn rounded(rect: Rect) -> Rect {
     )
 }
 
+fn clamp_axis(pos: f64, length: f64, box_min: f64, box_max: f64) -> f64 {
+    let mut c = pos.max(box_min).min(box_min.max(box_max - length));
+    if length <= box_max - box_min && c > box_min && c + length > box_max {
+        let prev = c.next_down().max(box_min);
+        if prev + length <= box_max {
+            c = prev;
+        } else {
+            c = box_min;
+        }
+    }
+    c
+}
+
 /// Keeps a frame inside a box without resizing it; an oversized window pins
 /// its leading edge.
 pub fn clamped(frame: Rect, box_: Rect) -> Rect {
-    let x = frame
-        .min_x()
-        .max(box_.min_x())
-        .min((box_.min_x()).max(box_.max_x() - frame.width()));
-    let y = frame
-        .min_y()
-        .max(box_.min_y())
-        .min((box_.min_y()).max(box_.max_y() - frame.height()));
+    let x = clamp_axis(frame.min_x(), frame.width(), box_.min_x(), box_.max_x());
+    let y = clamp_axis(frame.min_y(), frame.height(), box_.min_y(), box_.max_y());
     Rect::new(x, y, frame.width(), frame.height())
 }
 

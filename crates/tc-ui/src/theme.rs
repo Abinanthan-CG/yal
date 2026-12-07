@@ -44,10 +44,33 @@ impl Color {
         }
     }
 
+    /// Clamp a single channel to `0.0..=1.0`, mapping `NaN` to `0.0`.
+    #[inline]
+    fn sanitize_unit(v: f32) -> f32 {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Return a copy of `self` with every channel finite and clamped to `0.0..=1.0`.
+    #[inline]
+    fn sanitized(self) -> Color {
+        Color {
+            red: Self::sanitize_unit(self.red),
+            green: Self::sanitize_unit(self.green),
+            blue: Self::sanitize_unit(self.blue),
+            alpha: Self::sanitize_unit(self.alpha),
+        }
+    }
+
     /// Porter-Duff source-over composite of `self` onto `background`.
     pub fn blend_over(self, background: Color) -> Color {
-        let a_fg = self.alpha.clamp(0.0, 1.0);
-        let a_bg = background.alpha.clamp(0.0, 1.0);
+        let fg = self.sanitized();
+        let bg = background.sanitized();
+        let a_fg = fg.alpha;
+        let a_bg = bg.alpha;
         let out_a = a_fg + a_bg * (1.0 - a_fg);
         if out_a <= 1e-6 {
             return Color {
@@ -59,17 +82,17 @@ impl Color {
         }
         let inv = 1.0 - a_fg;
         Color {
-            red: ((self.red * a_fg + background.red * a_bg * inv) / out_a).clamp(0.0, 1.0),
-            green: ((self.green * a_fg + background.green * a_bg * inv) / out_a).clamp(0.0, 1.0),
-            blue: ((self.blue * a_fg + background.blue * a_bg * inv) / out_a).clamp(0.0, 1.0),
-            alpha: out_a.clamp(0.0, 1.0),
+            red: Self::sanitize_unit((fg.red * a_fg + bg.red * a_bg * inv) / out_a),
+            green: Self::sanitize_unit((fg.green * a_fg + bg.green * a_bg * inv) / out_a),
+            blue: Self::sanitize_unit((fg.blue * a_fg + bg.blue * a_bg * inv) / out_a),
+            alpha: Self::sanitize_unit(out_a),
         }
     }
 
     /// WCAG 2.1 relative luminance (`0.0` black .. `1.0` white).
     pub fn relative_luminance(self) -> f32 {
         fn linearize(c: f32) -> f32 {
-            let v = c.clamp(0.0, 1.0);
+            let v = Color::sanitize_unit(c);
             if v <= 0.04045 {
                 v / 12.92
             } else {
@@ -94,23 +117,37 @@ impl Color {
     /// WCAG contrast against every background in `backgrounds`, picking the smallest shift
     /// that meets the target while preserving hue.
     pub fn contrast_adjust(self, backgrounds: &[Color], min_ratio: f32) -> Color {
+        let base = self.sanitized();
         if backgrounds.is_empty() {
-            return self;
+            return base;
         }
-        let target = min_ratio.clamp(1.0, 21.0);
+        let target = if min_ratio.is_nan() {
+            1.0
+        } else {
+            min_ratio.clamp(1.0, 21.0)
+        };
         let min_cr = |c: Color| -> f32 {
             backgrounds
                 .iter()
                 .map(|&bg| c.contrast_ratio(bg))
-                .fold(f32::INFINITY, f32::min)
+                .fold(
+                    f32::INFINITY,
+                    |acc, cr| {
+                        if cr.is_nan() {
+                            acc
+                        } else {
+                            acc.min(cr)
+                        }
+                    },
+                )
         };
-        let initial_cr = min_cr(self);
+        let initial_cr = min_cr(base);
         if initial_cr >= target {
-            return self;
+            return base;
         }
 
-        let (h, s, l) = rgb_to_hsl(self.red, self.green, self.blue);
-        let mut best_any = (self, initial_cr);
+        let (h, s, l) = rgb_to_hsl(base.red, base.green, base.blue);
+        let mut best_any = (base, initial_cr);
         let mut best_passing: Option<(Color, f32)> = None;
 
         for end_l in [0.0_f32, 1.0_f32] {
@@ -119,7 +156,7 @@ impl Color {
             let mut prev_l = l;
             for step in 1..=steps {
                 let cand_l = (l + dir * (step as f32) * 0.1).clamp(0.0, 1.0);
-                let cand = hsl_to_color(h, s, cand_l, self.alpha);
+                let cand = hsl_to_color(h, s, cand_l, base.alpha);
                 let cr = min_cr(cand);
                 if cr > best_any.1 {
                     best_any = (cand, cr);
@@ -131,7 +168,7 @@ impl Color {
                     let mut winner = cand;
                     for _ in 0..6 {
                         let mid = (lo + hi) * 0.5;
-                        let mid_col = hsl_to_color(h, s, mid, self.alpha);
+                        let mid_col = hsl_to_color(h, s, mid, base.alpha);
                         if min_cr(mid_col) >= target {
                             hi = mid;
                             winner = mid_col;
@@ -728,5 +765,187 @@ mod tests {
         assert_eq!(Theme::hairline(96.0), 1.0);
         assert_eq!(Theme::hairline(144.0), 1.0);
         assert_eq!(Theme::hairline(192.0), 0.5);
+    }
+
+    use proptest::prelude::*;
+
+    fn arb_channel() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            6 => 0.0_f32..=1.0_f32,
+            1 => -2.0_f32..=3.0_f32,
+            1 => Just(0.0_f32),
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(f32::NEG_INFINITY),
+        ]
+    }
+
+    fn arb_color() -> impl Strategy<Value = Color> {
+        (arb_channel(), arb_channel(), arb_channel(), arb_channel()).prop_map(
+            |(red, green, blue, alpha)| Color {
+                red,
+                green,
+                blue,
+                alpha,
+            },
+        )
+    }
+
+    fn arb_opaque_unit_color() -> impl Strategy<Value = Color> {
+        (0.0_f32..=1.0_f32, 0.0_f32..=1.0_f32, 0.0_f32..=1.0_f32).prop_map(|(red, green, blue)| {
+            Color {
+                red,
+                green,
+                blue,
+                alpha: 1.0,
+            }
+        })
+    }
+
+    fn arb_ratio() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            6 => 1.0_f32..=21.0_f32,
+            2 => -5.0_f32..=30.0_f32,
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(f32::NEG_INFINITY),
+        ]
+    }
+
+    fn is_unit_color(c: Color) -> bool {
+        c.red.is_finite()
+            && (0.0..=1.0).contains(&c.red)
+            && c.green.is_finite()
+            && (0.0..=1.0).contains(&c.green)
+            && c.blue.is_finite()
+            && (0.0..=1.0).contains(&c.blue)
+            && c.alpha.is_finite()
+            && (0.0..=1.0).contains(&c.alpha)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_contrast_adjust_always_returns_finite_unit_channels_and_preserves_or_lifts_contrast(
+            fg in arb_color(),
+            bgs in prop::collection::vec(arb_color(), 0..=4),
+            min_ratio in arb_ratio(),
+        ) {
+            let out = fg.contrast_adjust(&bgs, min_ratio);
+            prop_assert!(is_unit_color(out), "invalid output color: {:?}", out);
+
+            let all_valid_opaque = is_unit_color(fg)
+                && fg.alpha == 1.0
+                && !bgs.is_empty()
+                && bgs.iter().all(|&bg| is_unit_color(bg) && bg.alpha == 1.0)
+                && min_ratio.is_finite()
+                && (1.0..=21.0).contains(&min_ratio);
+            if all_valid_opaque {
+                let initial_min = bgs
+                    .iter()
+                    .map(|&bg| fg.contrast_ratio(bg))
+                    .fold(f32::INFINITY, f32::min);
+                let adjusted_min = bgs
+                    .iter()
+                    .map(|&bg| out.contrast_ratio(bg))
+                    .fold(f32::INFINITY, f32::min);
+                prop_assert!(adjusted_min.is_finite());
+                if initial_min >= min_ratio {
+                    prop_assert!((adjusted_min - initial_min).abs() < 1e-4);
+                } else {
+                    prop_assert!(
+                        adjusted_min + 1e-3 >= initial_min,
+                        "contrast dropped from {} to {} (target {})",
+                        initial_min,
+                        adjusted_min,
+                        min_ratio
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn prop_contrast_adjust_opaque_colors_preserve_or_lift_contrast(
+            fg in arb_opaque_unit_color(),
+            bgs in prop::collection::vec(arb_opaque_unit_color(), 1..=4),
+            min_ratio in 1.0_f32..=21.0_f32,
+        ) {
+            let out = fg.contrast_adjust(&bgs, min_ratio);
+            prop_assert!(is_unit_color(out), "invalid output color: {:?}", out);
+            prop_assert_eq!(out.alpha, 1.0);
+
+            let initial_min = bgs
+                .iter()
+                .map(|&bg| fg.contrast_ratio(bg))
+                .fold(f32::INFINITY, f32::min);
+            let adjusted_min = bgs
+                .iter()
+                .map(|&bg| out.contrast_ratio(bg))
+                .fold(f32::INFINITY, f32::min);
+            prop_assert!(adjusted_min.is_finite());
+
+            if initial_min >= min_ratio {
+                prop_assert!(
+                    (adjusted_min - initial_min).abs() < 1e-4,
+                    "expected contrast unchanged ({initial_min} -> {adjusted_min}) when already >= {min_ratio}"
+                );
+            } else {
+                prop_assert!(
+                    adjusted_min + 1e-3 >= initial_min,
+                    "contrast dropped from {} to {} (target {})",
+                    initial_min,
+                    adjusted_min,
+                    min_ratio
+                );
+            }
+
+            if bgs.len() == 1 && min_ratio <= 4.5 {
+                prop_assert!(
+                    adjusted_min >= min_ratio - 0.15,
+                    "single-bg contrast {} below target {} - 0.15 (fg={:?}, bg={:?}, out={:?})",
+                    adjusted_min,
+                    min_ratio,
+                    fg,
+                    bgs[0],
+                    out
+                );
+            }
+        }
+
+        #[test]
+        fn prop_theme_from_preset_all_channels_finite_and_unit(
+            preset_idx in 0usize..ThemePreset::ALL.len(),
+            system_dark in any::<bool>(),
+        ) {
+            let theme = Theme::from_preset(ThemePreset::ALL[preset_idx], system_dark);
+            for c in [
+                theme.background,
+                theme.background_secondary,
+                theme.field,
+                theme.text,
+                theme.text_dim,
+                theme.on_icon,
+                theme.selection,
+                theme.hover,
+                theme.accent,
+                theme.loader,
+                theme.border,
+                theme.footer_surface(),
+                theme.popover_surface(),
+                theme.window_border_rgb(),
+                theme.destructive_color(),
+                theme.success_color(),
+            ] {
+                prop_assert!(is_unit_color(c), "invalid theme color: {:?}", c);
+            }
+            for c in theme.palette {
+                prop_assert!(is_unit_color(c), "invalid palette color: {:?}", c);
+            }
+        }
     }
 }

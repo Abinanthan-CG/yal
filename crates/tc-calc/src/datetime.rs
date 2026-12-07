@@ -1685,13 +1685,27 @@ fn format_week_range(start: Date, end: Date) -> String {
 
 fn parse_duration_seconds(s: &str) -> Option<f64> {
     let parts: Vec<&str> = s.split_whitespace().collect();
-    match parts.as_slice() {
-        [num, unit] => Some(num.parse::<f64>().ok()? * time_unit_seconds(unit)?),
+    let secs = match parts.as_slice() {
+        [num, unit] => {
+            let v = num.parse::<f64>().ok()?;
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            v * time_unit_seconds(unit)?
+        }
         [attached] => {
             let (v, u) = split_attached_number_unit(attached)?;
-            Some(v * time_unit_seconds(u)?)
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            v * time_unit_seconds(u)?
         }
-        _ => None,
+        _ => return None,
+    };
+    if secs.is_finite() && (0.0..=9_007_199_254_740_992.0).contains(&secs) {
+        Some(secs)
+    } else {
+        None
     }
 }
 

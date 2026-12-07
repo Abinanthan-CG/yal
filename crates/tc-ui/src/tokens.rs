@@ -731,4 +731,119 @@ mod tests {
         );
         assert!(Tokens::from_theme_url("version=2&name=x&appearance=dark&colors=#000").is_err());
     }
+
+    use proptest::prelude::*;
+
+    fn is_unit_color(c: Color) -> bool {
+        c.red.is_finite()
+            && (0.0..=1.0).contains(&c.red)
+            && c.green.is_finite()
+            && (0.0..=1.0).contains(&c.green)
+            && c.blue.is_finite()
+            && (0.0..=1.0).contains(&c.blue)
+            && c.alpha.is_finite()
+            && (0.0..=1.0).contains(&c.alpha)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_from_theme_url_never_panics_on_arbitrary_or_mutated_inputs(
+            raw in prop_oneof![
+                3 => any::<String>(),
+                2 => (
+                    prop::option::of("[0-9a-zA-Z%+]{0,8}"),
+                    prop::option::of("[a-zA-Z0-9 %+\\-]{0,20}"),
+                    prop::option::of("[a-zA-Z]{0,10}"),
+                    prop::collection::vec("[#%0-9a-fA-Fg-z]{0,12}", 0..=15),
+                ).prop_map(|(ver, name, app, cols)| {
+                    let mut parts = Vec::new();
+                    if let Some(v) = ver {
+                        parts.push(format!("version={v}"));
+                    }
+                    if let Some(n) = name {
+                        parts.push(format!("name={n}"));
+                    }
+                    if let Some(a) = app {
+                        parts.push(format!("appearance={a}"));
+                    }
+                    if !cols.is_empty() {
+                        parts.push(format!("colors={}", cols.join(",")));
+                    }
+                    format!("https://themes.example/import?{}", parts.join("&"))
+                }),
+            ]
+        ) {
+            if let Ok(tokens) = Tokens::from_theme_url(&raw) {
+                let theme = tokens.theme();
+                for c in [
+                    theme.background,
+                    theme.background_secondary,
+                    theme.field,
+                    theme.text,
+                    theme.text_dim,
+                    theme.on_icon,
+                    theme.selection,
+                    theme.hover,
+                    theme.accent,
+                    theme.loader,
+                    theme.border,
+                ] {
+                    prop_assert!(is_unit_color(c));
+                }
+                for c in theme.palette {
+                    prop_assert!(is_unit_color(c));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_from_theme_url_valid_twelve_colors_parses_cleanly(
+            name in "[A-Za-z0-9]{1,16}",
+            dark in any::<bool>(),
+            use_percent_hash in any::<bool>(),
+            rgb_slots in prop::array::uniform12((any::<u8>(), any::<u8>(), any::<u8>())),
+        ) {
+            let prefix = if use_percent_hash { "%23" } else { "#" };
+            let colors: Vec<String> = rgb_slots
+                .iter()
+                .map(|(r, g, b)| format!("{prefix}{r:02x}{g:02x}{b:02x}"))
+                .collect();
+            let appearance = if dark { "dark" } else { "light" };
+            let url = format!(
+                "https://themes.example/import?version=1&name={name}&appearance={appearance}&colors={}",
+                colors.join(",")
+            );
+            let tokens = Tokens::from_theme_url(&url).expect("valid 12-color URL must parse");
+            prop_assert_eq!(tokens.name.as_str(), name.as_str());
+            prop_assert_eq!(
+                tokens.appearance,
+                if dark { AppearanceName::Dark } else { AppearanceName::Light }
+            );
+            let theme = tokens.theme();
+            for c in [
+                theme.background,
+                theme.background_secondary,
+                theme.field,
+                theme.text,
+                theme.text_dim,
+                theme.on_icon,
+                theme.selection,
+                theme.hover,
+                theme.accent,
+                theme.loader,
+                theme.border,
+            ] {
+                prop_assert!(is_unit_color(c));
+            }
+            for c in theme.palette {
+                prop_assert!(is_unit_color(c));
+            }
+        }
+    }
 }

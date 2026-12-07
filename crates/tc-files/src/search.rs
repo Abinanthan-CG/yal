@@ -48,9 +48,14 @@ pub enum MatchTier {
     PathContains,
 }
 
-/// The words of a query.
+/// The words of a query, case- and accent-folded, dropping words that fold to empty
+/// (such as standalone combining diacritical marks).
 pub fn query_words(query: &str) -> Vec<String> {
-    query.split_whitespace().map(fold).collect()
+    query
+        .split_whitespace()
+        .map(fold)
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 /// Whether every word of the query appears in the name.
@@ -471,5 +476,165 @@ mod tests {
             relative_path_for_search("c:\\users\\café\\Documents\\notes.txt", accent_home),
             "Documents\\notes.txt"
         );
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_unicode_piece() -> impl Strategy<Value = String> {
+            prop_oneof![
+                3 => "[a-zA-Z0-9._ -]{0,16}",
+                2 => prop::collection::vec(
+                    prop_oneof![
+                        Just("a"),
+                        Just("é"),
+                        Just("e\u{0301}"),
+                        Just("\u{0301}"),
+                        Just("ü"),
+                        Just("ñ"),
+                        Just("ß"),
+                        Just("日本語"),
+                        Just("파일"),
+                        Just("🚀"),
+                        Just(" "),
+                        Just("\\"),
+                        Just("/"),
+                        Just("."),
+                        Just("-"),
+                    ],
+                    0..=8
+                ).prop_map(|parts| parts.concat()),
+                1 => any::<String>().prop_map(|s| s.chars().take(24).collect()),
+            ]
+        }
+
+        fn arb_home() -> impl Strategy<Value = std::path::PathBuf> {
+            prop_oneof![
+                Just(std::path::PathBuf::from("C:\\Users\\dabin")),
+                Just(std::path::PathBuf::from("C:\\Users\\dabin\\")),
+                Just(std::path::PathBuf::from("C:\\Users\\café")),
+                Just(std::path::PathBuf::from("C:\\Users\\太郎")),
+                Just(std::path::PathBuf::from("C:\\Users\\🚀dev")),
+            ]
+        }
+
+        fn arb_entry() -> impl Strategy<Value = Entry> {
+            (
+                prop_oneof![
+                    Just("C:\\Users\\dabin\\Documents"),
+                    Just("C:\\Users\\dabin\\development\\AIStudio2API"),
+                    Just("C:\\Users\\dabin\\.hidden"),
+                    Just("C:\\Users\\dabin\\AppData\\Local"),
+                    Just("C:\\Program Files\\Tool"),
+                    Just("C:\\Windows\\System32"),
+                    Just("C:\\$Recycle.Bin\\S-1"),
+                    Just("C:\\Users\\café\\Proj"),
+                    Just("C:\\Users\\太郎\\仕事"),
+                    Just("D:\\External\\🚀"),
+                ],
+                arb_unicode_piece(),
+                any::<i64>(),
+                any::<bool>(),
+            )
+                .prop_map(|(parent, raw_name, modified_ns, is_dir)| {
+                    let name = if raw_name.is_empty() {
+                        "file.txt".to_string()
+                    } else {
+                        raw_name
+                    };
+                    let path = format!("{parent}\\{name}");
+                    Entry {
+                        path,
+                        name,
+                        parent: parent.to_string(),
+                        size: if is_dir { 0 } else { 42 },
+                        modified_ns,
+                        is_dir,
+                    }
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 384,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_search_unicode_bounds_and_match_invariant(
+                home in arb_home(),
+                entries in prop::collection::vec(arb_entry(), 0..=25),
+                query in arb_unicode_piece(),
+                limit in 0usize..=35,
+            ) {
+                let results = search(&entries, &query, &home, limit);
+                prop_assert!(results.len() <= limit);
+
+                let words = query_words(&query);
+                let non_empty_words: Vec<String> = words
+                    .iter()
+                    .filter(|w| !w.is_empty())
+                    .cloned()
+                    .collect();
+                if non_empty_words.is_empty() {
+                    prop_assert!(
+                        results.is_empty(),
+                        "query `{:?}` has no non-empty folded words but matched {} entries",
+                        query,
+                        results.len()
+                    );
+                }
+
+                let allow_path = query.trim().chars().count() >= 3;
+                let mut prev_tier: Option<MatchTier> = None;
+                for item in &results {
+                    let name_hit = matches_words(&item.name, &non_empty_words);
+                    let path_hit = allow_path
+                        && matches_words(relative_path_for_search(&item.path, &home), &non_empty_words);
+                    prop_assert!(
+                        name_hit || path_hit,
+                        "returned entry `{}` ({}) did not match query `{:?}`",
+                        item.name,
+                        item.path,
+                        query
+                    );
+                    let tier = if name_hit {
+                        tier_of(&item.name, &query)
+                    } else {
+                        MatchTier::PathContains
+                    };
+                    if let Some(prev) = prev_tier {
+                        prop_assert!(prev <= tier, "tiers out of order: {:?} before {:?}", prev, tier);
+                    }
+                    prev_tier = Some(tier);
+                }
+            }
+
+            #[test]
+            fn prop_recent_filters_and_sorts_descending(
+                home in arb_home(),
+                entries in prop::collection::vec(arb_entry(), 0..=30),
+                limit in 0usize..=35,
+            ) {
+                let results = recent(&entries, &home, limit);
+                prop_assert!(results.len() <= limit);
+                for item in &results {
+                    prop_assert!(!item.is_dir, "recent must exclude directories");
+                    prop_assert!(is_own_file(item, &home), "recent must only include own files");
+                    prop_assert!(!is_hidden(Path::new(&item.path)));
+                    prop_assert!(!is_program_area(Path::new(&item.path)));
+                }
+                for pair in results.windows(2) {
+                    prop_assert!(
+                        pair[0].modified_ns >= pair[1].modified_ns,
+                        "recent not sorted descending: {} < {}",
+                        pair[0].modified_ns,
+                        pair[1].modified_ns
+                    );
+                }
+            }
+        }
     }
 }

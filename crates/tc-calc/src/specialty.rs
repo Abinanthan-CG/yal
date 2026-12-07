@@ -426,6 +426,9 @@ fn eval_molar_mass(raw: &str) -> Option<CalcResult> {
 
     let mass = parse_chemical_formula(formula)?;
     let rounded = (mass * 1000.0).round() / 1000.0;
+    if !mass.is_finite() || !rounded.is_finite() || rounded <= 0.0 {
+        return None;
+    }
     let num = Formatter::copy_text(rounded);
     let display = format!("{} g/mol", Formatter::grouped(&num));
     let copy_text = format!("{num} g/mol");
@@ -670,7 +673,7 @@ fn eval_transfer_time(raw: &str) -> Option<CalcResult> {
         return None;
     }
     let seconds = bits / bps;
-    if !seconds.is_finite() {
+    if !seconds.is_finite() || !(0.0..=9_007_199_254_740_992.0).contains(&seconds) {
         return None;
     }
     let display = format_timespan_seconds(seconds);
@@ -735,6 +738,9 @@ fn eval_pace(raw: &str) -> Option<CalcResult> {
         let km_per_unit = if is_mile { 1.609_344 } else { 1.0 };
         let kmh = (60.0 / pace_mins) * km_per_unit;
         let mph = kmh / 1.609_344;
+        if !kmh.is_finite() || !mph.is_finite() || kmh <= 0.0 || mph <= 0.0 {
+            return None;
+        }
         let (display, copy_text, target_badge) = match rhs {
             "km/h" | "kph" | "kmh" => {
                 let t = Formatter::copy_text(kmh);
@@ -754,11 +760,17 @@ fn eval_pace(raw: &str) -> Option<CalcResult> {
             }
             "min/km" => {
                 let mk = 60.0 / kmh;
+                if !mk.is_finite() || !(0.0..=1e12).contains(&mk) {
+                    return None;
+                }
                 let s = format_pace_mmss(mk, "min/km");
                 (s.clone(), s, "Pace")
             }
             "min/mile" | "min/mi" => {
                 let mm = 60.0 / mph;
+                if !mm.is_finite() || !(0.0..=1e12).contains(&mm) {
+                    return None;
+                }
                 let s = format_pace_mmss(mm, "min/mi");
                 (s.clone(), s, "Pace")
             }
@@ -784,11 +796,17 @@ fn eval_pace(raw: &str) -> Option<CalcResult> {
             "m/s" => speed * 3.6,
             _ => return None,
         };
+        if !kmh.is_finite() || kmh <= 0.0 {
+            return None;
+        }
         let (pace_mins, label) = if rhs == "min/km" {
             (60.0 / kmh, "min/km")
         } else {
             (60.0 / (kmh / 1.609_344), "min/mi")
         };
+        if !pace_mins.is_finite() || !(0.0..=1e12).contains(&pace_mins) {
+            return None;
+        }
         let s = format_pace_mmss(pace_mins, label);
         return Some(CalcResult::with_badges(
             raw.to_string(),
@@ -1092,6 +1110,9 @@ fn eval_pixel_density_and_css(raw: &str, ctx: &CalcContext) -> Option<CalcResult
         if matches!(rhs, "px" | "pixel" | "pixels") {
             let inches = physical_to_inches(val, src_u)?;
             let px = inches * ppi;
+            if !px.is_finite() {
+                return None;
+            }
             let t = Formatter::copy_text(px);
             return Some(CalcResult::with_badges(
                 raw.to_string(),
@@ -1106,6 +1127,9 @@ fn eval_pixel_density_and_css(raw: &str, ctx: &CalcContext) -> Option<CalcResult
         if matches!(src_u, "px" | "pixel" | "pixels") {
             let inches = val / ppi;
             let (out, sym) = inches_to_physical(inches, rhs)?;
+            if !out.is_finite() {
+                return None;
+            }
             let t = Formatter::copy_text(out);
             return Some(CalcResult::with_badges(
                 raw.to_string(),
@@ -1124,6 +1148,9 @@ fn eval_pixel_density_and_css(raw: &str, ctx: &CalcContext) -> Option<CalcResult
         let (val, src_u) = parse_qty_unit(lhs)?;
         if matches!(src_u, "rem" | "em") && matches!(rhs, "px" | "pixel" | "pixels") {
             let px = val * ctx.rem_px;
+            if !px.is_finite() {
+                return None;
+            }
             let t = Formatter::copy_text(px);
             return Some(CalcResult::with_badges(
                 raw.to_string(),
@@ -1137,6 +1164,9 @@ fn eval_pixel_density_and_css(raw: &str, ctx: &CalcContext) -> Option<CalcResult
         }
         if matches!(src_u, "px" | "pixel" | "pixels") && matches!(rhs, "rem" | "em") {
             let out = val / ctx.rem_px;
+            if !out.is_finite() {
+                return None;
+            }
             let t = Formatter::copy_text(out);
             return Some(CalcResult::with_badges(
                 raw.to_string(),
@@ -1213,6 +1243,9 @@ fn eval_prime_height(raw: &str) -> Option<CalcResult> {
         "ft" | "foot" | "feet" => (meters / 0.3048, "ft", "Feet"),
         _ => return None,
     };
+    if !val.is_finite() {
+        return None;
+    }
     let t = Formatter::copy_text(val);
     Some(CalcResult::with_badges(
         lhs.to_string(),
@@ -1268,6 +1301,9 @@ fn eval_cooking(raw: &str) -> Option<CalcResult> {
         if let Some((dst_g, dst_sym)) = cooking_mass_grams(rhs) {
             let grams = qty * src_ml * density_g_per_ml;
             let out = grams / dst_g;
+            if !out.is_finite() {
+                return None;
+            }
             let t = Formatter::copy_text(out);
             return Some(CalcResult::with_badges(
                 raw.to_string(),
@@ -1286,6 +1322,9 @@ fn eval_cooking(raw: &str) -> Option<CalcResult> {
         if let Some(dst_ml) = cooking_volume_ml(rhs) {
             let ml = (qty * src_g) / density_g_per_ml;
             let out = ml / dst_ml;
+            if !out.is_finite() {
+                return None;
+            }
             let sym = cooking_volume_symbol(rhs);
             let t = Formatter::copy_text(out);
             return Some(CalcResult::with_badges(
@@ -1378,6 +1417,9 @@ fn eval_minor_currency(raw: &str) -> Option<CalcResult> {
     ) {
         let amt = parse_major_currency_amount(lhs)?;
         let minor = amt * 100.0;
+        if !minor.is_finite() {
+            return None;
+        }
         let unit = match rhs {
             "pence" | "penny" => "pence",
             "paise" | "paisa" => "paise",
@@ -1577,6 +1619,9 @@ fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
             "mw" | "milliwatt" | "milliwatts" => (watts * 1000.0, "mW"),
             _ => return None,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let t = Formatter::copy_text(out);
         return Some(CalcResult::with_badges(
             raw.to_string(),
@@ -1599,10 +1644,13 @@ fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
         } else {
             val
         };
-        if watts <= 0.0 {
+        if watts <= 0.0 || !watts.is_finite() {
             return None;
         }
         let dbm = 10.0 * watts.log10() + 30.0;
+        if !dbm.is_finite() {
+            return None;
+        }
         let t = Formatter::copy_text(dbm);
         return Some(CalcResult::with_badges(
             raw.to_string(),
@@ -1631,6 +1679,9 @@ fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
             "k" | "kelvin" => (kelvin, "K"),
             _ => return None,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let clean = if out.abs() < 1e-9 { 0.0 } else { out };
         let t = Formatter::copy_text(clean);
         return Some(CalcResult::with_badges(
@@ -1666,6 +1717,9 @@ fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
             "mi" | "mile" | "miles" => (meters / 1609.344, "mi"),
             _ => return None,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let t = Formatter::copy_text(out);
         return Some(CalcResult::with_badges(
             raw.to_string(),
@@ -1704,6 +1758,9 @@ fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
             "workweek" | "workweeks" => (hours / 40.0, "workweeks"),
             _ => return None,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let t = Formatter::copy_text(out);
         return Some(CalcResult::with_badges(
             raw.to_string(),
@@ -1730,6 +1787,9 @@ fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
             "byte" | "bytes" => (bits / 8.0, "B"),
             _ => return None,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let t = Formatter::copy_text(out);
         return Some(CalcResult::with_badges(
             raw.to_string(),
@@ -1760,6 +1820,9 @@ fn eval_specialized_units(raw: &str) -> Option<CalcResult> {
             "cfm" => (lps / 0.471_947_443_2, "cfm"),
             _ => return None,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let t = Formatter::copy_text(out);
         return Some(CalcResult::with_badges(
             raw.to_string(),

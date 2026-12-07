@@ -130,6 +130,14 @@ impl Palette {
     /// The settings the palette follows.
     pub fn set_settings(&mut self, settings: PaletteSettings) {
         self.settings = settings;
+        let count = self.settings.compact_shortcuts.items().len();
+        if let CompactBar::Shortcut(index) = self.compact {
+            if count == 0 {
+                self.compact = CompactBar::Search;
+            } else if index >= count {
+                self.compact = CompactBar::Shortcut(count - 1);
+            }
+        }
     }
 
     /// Which features are on.
@@ -429,10 +437,18 @@ impl Palette {
             let fields = self.fields.as_mut().expect("the fields are open");
             let count = fields.count.max(1);
             if stroke == Stroke::plain(Key::Tab) {
-                fields.focused = (fields.focused + 1) % count;
+                fields.focused = fields
+                    .focused
+                    .checked_add(1)
+                    .filter(|&next| next < count)
+                    .unwrap_or(0);
                 Some(PaletteAction::NextField)
             } else if stroke == Stroke::shift(Key::Tab) {
-                fields.focused = (fields.focused + count - 1) % count;
+                fields.focused = if fields.focused == 0 {
+                    count - 1
+                } else {
+                    fields.focused - 1
+                };
                 Some(PaletteAction::PreviousField)
             } else if stroke == Stroke::plain(Key::Enter) {
                 leave = true;
@@ -1146,5 +1162,448 @@ mod tests {
         p.open_screen(Screen::Launcher);
         assert_eq!(p.screen(), Screen::Launcher);
         assert_eq!(p.stack().depth(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proptest_tests {
+    use super::*;
+    use crate::files::{classify, extension_of, matches, FileType};
+    use crate::keys::{translate, Key, MacChord, MacModifier, Modifiers, Stroke};
+    use crate::settings::{
+        CompactShortcut, CompactShortcuts, EscapeBehaviour, Features, PaletteSettings, WindowMode,
+        KEY_ANIMATIONS, KEY_APPEARANCE, KEY_ESCAPE_BEHAVIOUR, KEY_INTERFACE_SIZE, KEY_POP_TO_ROOT,
+        KEY_WINDOW_MODE, MAX_COMPACT_SHORTCUTS,
+    };
+    use proptest::prelude::*;
+    use tc_files::index::Entry;
+
+    const ALL_SCREENS: [Screen; 6] = [
+        Screen::Launcher,
+        Screen::Clipboard,
+        Screen::FileSearch,
+        Screen::Emoji,
+        Screen::Settings,
+        Screen::QuickAi,
+    ];
+
+    #[derive(Debug, Clone)]
+    enum PaletteOp {
+        OpenGlobal(Screen, bool),
+        OpenScreen(Screen),
+        Tab,
+        Back,
+        BackToRoot,
+        Reset,
+        Escape,
+        SetQuery(String),
+        SetSettings(PaletteSettings),
+        SetFeatures(Features),
+        MoveCompactSelection(i8),
+    }
+
+    fn arb_screen() -> impl Strategy<Value = Screen> {
+        prop::sample::select(ALL_SCREENS.to_vec())
+    }
+
+    fn arb_escape_behaviour() -> impl Strategy<Value = EscapeBehaviour> {
+        prop_oneof![
+            Just(EscapeBehaviour::NavigateBackOrCloseWindow),
+            Just(EscapeBehaviour::CloseWindowAndPopToRoot),
+        ]
+    }
+
+    fn arb_window_mode() -> impl Strategy<Value = WindowMode> {
+        prop_oneof![Just(WindowMode::Compact), Just(WindowMode::Expanded)]
+    }
+
+    fn arb_compact_shortcuts() -> impl Strategy<Value = CompactShortcuts> {
+        prop::sample::subsequence(CompactShortcut::OPTIONS.to_vec(), 0..=MAX_COMPACT_SHORTCUTS)
+            .prop_map(|items| {
+                let mut cs = CompactShortcuts::default();
+                cs.set(items).expect("unique <= MAX_COMPACT_SHORTCUTS");
+                cs
+            })
+    }
+
+    fn arb_settings() -> impl Strategy<Value = PaletteSettings> {
+        (
+            arb_escape_behaviour(),
+            arb_window_mode(),
+            arb_compact_shortcuts(),
+        )
+            .prop_map(|(escape_behaviour, window_mode, compact_shortcuts)| {
+                PaletteSettings {
+                    escape_behaviour,
+                    window_mode,
+                    compact_shortcuts,
+                    ..PaletteSettings::default()
+                }
+            })
+    }
+
+    fn arb_features() -> impl Strategy<Value = Features> {
+        (any::<bool>(), any::<bool>()).prop_map(|(ai, clipboard)| Features {
+            ai,
+            clipboard,
+            ..Features::default()
+        })
+    }
+
+    fn arb_palette_op() -> impl Strategy<Value = PaletteOp> {
+        prop_oneof![
+            (arb_screen(), any::<bool>()).prop_map(|(s, v)| PaletteOp::OpenGlobal(s, v)),
+            arb_screen().prop_map(PaletteOp::OpenScreen),
+            Just(PaletteOp::Tab),
+            Just(PaletteOp::Back),
+            Just(PaletteOp::BackToRoot),
+            Just(PaletteOp::Reset),
+            Just(PaletteOp::Escape),
+            any::<String>().prop_map(PaletteOp::SetQuery),
+            arb_settings().prop_map(PaletteOp::SetSettings),
+            arb_features().prop_map(PaletteOp::SetFeatures),
+            any::<i8>().prop_map(PaletteOp::MoveCompactSelection),
+        ]
+    }
+
+    fn arb_key() -> impl Strategy<Value = Key> {
+        prop_oneof![
+            any::<char>().prop_map(Key::Character),
+            prop::sample::select(vec![
+                Key::Character('k'),
+                Key::Character('p'),
+                Key::Character('n'),
+                Key::Character('f'),
+                Key::Character('b'),
+                Key::Character('c'),
+                Key::Character('x'),
+                Key::Character(','),
+                Key::Character('w'),
+                Key::Enter,
+                Key::Escape,
+                Key::Tab,
+                Key::Delete,
+                Key::Backspace,
+                Key::Space,
+                Key::Home,
+                Key::End,
+                Key::PageUp,
+                Key::PageDown,
+                Key::Up,
+                Key::Down,
+                Key::Left,
+                Key::Right,
+            ]),
+            any::<u8>().prop_map(Key::Function),
+        ]
+    }
+
+    fn arb_modifiers() -> impl Strategy<Value = Modifiers> {
+        (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
+            |(ctrl, alt, shift, win)| Modifiers {
+                ctrl,
+                alt,
+                shift,
+                win,
+            },
+        )
+    }
+
+    fn arb_stroke() -> impl Strategy<Value = Stroke> {
+        (arb_key(), arb_modifiers()).prop_map(|(key, modifiers)| Stroke { key, modifiers })
+    }
+
+    fn arb_mac_chord() -> impl Strategy<Value = MacChord> {
+        let mods = prop::collection::vec(
+            prop::sample::select(vec![
+                MacModifier::Command,
+                MacModifier::Option,
+                MacModifier::Shift,
+                MacModifier::Control,
+            ]),
+            0..=6,
+        );
+        (arb_key(), mods).prop_map(|(key, modifiers)| MacChord { key, modifiers })
+    }
+
+    fn arb_direction() -> impl Strategy<Value = Direction> {
+        prop::sample::select(vec![
+            Direction::Up,
+            Direction::Down,
+            Direction::Left,
+            Direction::Right,
+        ])
+    }
+
+    fn arb_file_type() -> impl Strategy<Value = FileType> {
+        prop::sample::select(FileType::OPTIONS.to_vec())
+    }
+
+    fn apply_op(p: &mut Palette, op: PaletteOp) -> Option<Screen> {
+        match op {
+            PaletteOp::OpenGlobal(screen, visible) => {
+                p.open_global(screen, visible);
+                None
+            }
+            PaletteOp::OpenScreen(screen) => {
+                p.open_screen(screen);
+                None
+            }
+            PaletteOp::Tab => Some(p.tab()),
+            PaletteOp::Back => {
+                p.back();
+                None
+            }
+            PaletteOp::BackToRoot => {
+                p.back_to_root();
+                None
+            }
+            PaletteOp::Reset => {
+                p.reset();
+                None
+            }
+            PaletteOp::Escape => {
+                p.escape();
+                None
+            }
+            PaletteOp::SetQuery(q) => {
+                p.set_query(&q);
+                None
+            }
+            PaletteOp::SetSettings(s) => {
+                p.set_settings(s);
+                None
+            }
+            PaletteOp::SetFeatures(f) => {
+                p.set_features(f);
+                None
+            }
+            PaletteOp::MoveCompactSelection(delta) => {
+                p.move_compact_selection(delta);
+                None
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn palette_stateful_model_invariants(
+            ops in prop::collection::vec(arb_palette_op(), 1..=60)
+        ) {
+            let mut p = Palette::new();
+            for op in ops {
+                let expects_root = matches!(
+                    op,
+                    PaletteOp::BackToRoot
+                        | PaletteOp::Reset
+                        | PaletteOp::OpenScreen(Screen::Launcher)
+                );
+                let is_tab = matches!(op, PaletteOp::Tab);
+
+                let tab_ret = apply_op(&mut p, op);
+
+                prop_assert!(p.stack().depth() >= 1);
+
+                if expects_root {
+                    prop_assert_eq!(p.screen(), Screen::Launcher);
+                    prop_assert_eq!(p.stack().depth(), 1);
+                }
+
+                if is_tab {
+                    let returned = tab_ret.expect("Tab returns Screen");
+                    prop_assert_eq!(returned, p.screen());
+                    prop_assert!(p.cycle().contains(&p.screen()));
+                }
+
+                let shortcut = p.compact_shortcut();
+                match p.compact_bar() {
+                    CompactBar::Search => prop_assert!(shortcut.is_none()),
+                    CompactBar::Shortcut(idx) => {
+                        let items = p.settings().compact_shortcuts.items();
+                        prop_assert!(idx < items.len());
+                        prop_assert_eq!(shortcut, Some(items[idx]));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn escape_always_converges_to_closed(
+            setup in prop::collection::vec(arb_palette_op(), 0..=40),
+            escape_behaviour in arb_escape_behaviour(),
+            window_mode in arb_window_mode(),
+        ) {
+            let mut p = Palette::new();
+            for op in setup {
+                apply_op(&mut p, op);
+            }
+            let mut settings = p.settings().clone();
+            settings.escape_behaviour = escape_behaviour;
+            settings.window_mode = window_mode;
+            p.set_settings(settings);
+
+            let initial_depth = p.stack().depth();
+            let max_steps = initial_depth + 2;
+            let mut closed = false;
+            for _ in 0..max_steps {
+                let outcome = p.escape();
+                prop_assert!(p.stack().depth() >= 1);
+                if outcome == EscapeOutcome::Closed {
+                    closed = true;
+                    break;
+                }
+            }
+            prop_assert!(closed, "escape() failed to converge within {} steps", max_steps);
+            if escape_behaviour == EscapeBehaviour::CloseWindowAndPopToRoot {
+                prop_assert_eq!(p.screen(), Screen::Launcher);
+                prop_assert_eq!(p.stack().depth(), 1);
+            }
+        }
+
+        #[test]
+        fn action_menu_and_keys_fuzz(
+            use_files_menu in any::<bool>(),
+            menu_ops in prop::collection::vec(
+                prop_oneof![
+                    any::<String>().prop_map(|q| (Some(q), None)),
+                    arb_direction().prop_map(|d| (None, Some(d))),
+                ],
+                1..=40
+            ),
+            setup_ops in prop::collection::vec(arb_palette_op(), 0..=15),
+            row_fields in 0usize..=8,
+            strokes in prop::collection::vec(arb_stroke(), 1..=40),
+            mac_chords in prop::collection::vec(arb_mac_chord(), 1..=20),
+        ) {
+            let mut menu = if use_files_menu {
+                ActionMenu::files()
+            } else {
+                ActionMenu::palette()
+            };
+            for (query_opt, dir_opt) in menu_ops {
+                if let Some(q) = query_opt {
+                    menu.set_query(&q);
+                }
+                if let Some(dir) = dir_opt {
+                    match dir {
+                        Direction::Up | Direction::Left => menu.move_up(),
+                        Direction::Down | Direction::Right => menu.move_down(),
+                    }
+                }
+                let visible = menu.visible();
+                if visible.is_empty() {
+                    prop_assert_eq!(menu.selected, 0);
+                    prop_assert!(menu.selected_action().is_none());
+                } else {
+                    prop_assert!(menu.selected < visible.len());
+                    prop_assert!(menu.selected_action().is_some());
+                }
+            }
+
+            let mut p = Palette::new();
+            for op in setup_ops {
+                apply_op(&mut p, op);
+            }
+            p.set_row_fields(row_fields);
+            for stroke in strokes {
+                let _ = p.key(stroke);
+                prop_assert!(p.stack().depth() >= 1);
+            }
+
+            for chord in mac_chords {
+                let translated = translate(&chord);
+                prop_assert!(!translated.is_empty());
+                for stroke in translated {
+                    prop_assert!(!stroke.modifiers.win);
+                    let _ = stroke.label();
+                }
+            }
+        }
+
+        #[test]
+        fn file_type_and_palette_settings_fuzz(
+            names in prop::collection::vec((any::<String>(), any::<bool>(), arb_file_type()), 1..=20),
+            raw_inputs in prop::collection::vec(any::<String>(), 1..=12),
+        ) {
+            for (name, is_dir, filter) in names {
+                let entry = Entry {
+                    path: format!("C:\\tmp\\{name}"),
+                    name,
+                    parent: "C:\\tmp".to_string(),
+                    size: 0,
+                    modified_ns: 0,
+                    is_dir,
+                };
+                let ext = extension_of(&entry);
+                prop_assert!(!ext.contains('.'));
+                prop_assert_eq!(&ext, &ext.to_lowercase());
+
+                let kind = classify(&entry);
+                if is_dir {
+                    prop_assert_eq!(kind, FileType::Folders);
+                    prop_assert!(matches(&entry, FileType::Folders));
+                }
+                prop_assert!(matches(&entry, FileType::All));
+                let _ = matches(&entry, filter);
+            }
+
+            let mut settings = PaletteSettings::default();
+            for raw in raw_inputs {
+                let before = settings.clone();
+                if !settings.set_appearance(&raw) {
+                    prop_assert_eq!(settings.appearance, before.appearance);
+                }
+                let before = settings.clone();
+                if !settings.set_animations(&raw) {
+                    prop_assert_eq!(settings.animations, before.animations);
+                }
+                let before = settings.clone();
+                if !settings.set_interface_size(&raw) {
+                    prop_assert_eq!(settings.interface_size, before.interface_size);
+                }
+                let before = settings.clone();
+                if !settings.set_window_mode(&raw) {
+                    prop_assert_eq!(settings.window_mode, before.window_mode);
+                }
+                let before = settings.clone();
+                if !settings.set_escape_behaviour(&raw) {
+                    prop_assert_eq!(settings.escape_behaviour, before.escape_behaviour);
+                }
+                let before = settings.clone();
+                if !settings.set_pop_to_root(&raw) {
+                    prop_assert_eq!(settings.pop_to_root, before.pop_to_root);
+                }
+                let _ = settings.value_of(&raw);
+                let _ = settings.next_value(&raw);
+            }
+
+            for key in [
+                KEY_APPEARANCE,
+                KEY_ANIMATIONS,
+                KEY_INTERFACE_SIZE,
+                KEY_WINDOW_MODE,
+                KEY_ESCAPE_BEHAVIOUR,
+                KEY_POP_TO_ROOT,
+            ] {
+                prop_assert!(settings.value_of(key).is_some());
+                let next = settings.next_value(key).expect("known key has next_value");
+                let accepted = match key {
+                    KEY_APPEARANCE => settings.set_appearance(&next),
+                    KEY_ANIMATIONS => settings.set_animations(&next),
+                    KEY_INTERFACE_SIZE => settings.set_interface_size(&next),
+                    KEY_WINDOW_MODE => settings.set_window_mode(&next),
+                    KEY_ESCAPE_BEHAVIOUR => settings.set_escape_behaviour(&next),
+                    KEY_POP_TO_ROOT => settings.set_pop_to_root(&next),
+                    _ => false,
+                };
+                prop_assert!(accepted, "next_value({key}) = {next:?} was rejected by setter");
+            }
+        }
     }
 }

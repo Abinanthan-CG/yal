@@ -1165,7 +1165,12 @@ impl SettingsViewState {
     }
 
     pub fn clamp_scroll(&mut self, layout: &ContentLayout) {
-        self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll(layout));
+        let max_scroll = self.max_scroll(layout);
+        self.scroll_offset = if self.scroll_offset.is_nan() {
+            0.0
+        } else {
+            self.scroll_offset.clamp(0.0, max_scroll)
+        };
     }
 
     /// Hit-test a window-relative DIP coordinate against close button, sidebar, and scrolled content.

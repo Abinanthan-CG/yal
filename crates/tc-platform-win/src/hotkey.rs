@@ -2496,4 +2496,420 @@ mod tests {
         assert!(!second_called.load(Ordering::SeqCst));
         assert!(lock_or_recover(&slot).is_some());
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        const ALL_ROUNDTRIP_VKS: &[u32] = &[
+            0x20,
+            0x0D,
+            0x1B,
+            0x09,
+            0x08,
+            0x2E,
+            0x2D,
+            VK_SNAPSHOT,
+            0x24,
+            0x23,
+            0x21,
+            0x22,
+            0x25,
+            0x26,
+            0x27,
+            0x28,
+            0xBC,
+            0xBE,
+            0xBF,
+            0xBA,
+            0xDE,
+            0xDB,
+            0xDD,
+            0xBD,
+            0xBB,
+            0xC0,
+            0xDC,
+            0x30,
+            0x31,
+            0x32,
+            0x33,
+            0x34,
+            0x35,
+            0x36,
+            0x37,
+            0x38,
+            0x39,
+            0x41,
+            0x42,
+            0x43,
+            0x44,
+            0x45,
+            0x46,
+            0x47,
+            0x48,
+            0x49,
+            0x4A,
+            0x4B,
+            0x4C,
+            0x4D,
+            0x4E,
+            0x4F,
+            0x50,
+            0x51,
+            0x52,
+            0x53,
+            0x54,
+            0x55,
+            0x56,
+            0x57,
+            0x58,
+            0x59,
+            0x5A,
+            0x70,
+            0x71,
+            0x72,
+            0x73,
+            0x74,
+            0x75,
+            0x76,
+            0x77,
+            0x78,
+            0x79,
+            0x7A,
+            0x7B,
+            0x7C,
+            0x7D,
+            0x7E,
+            0x7F,
+            0x80,
+            0x81,
+            0x82,
+            0x83,
+        ];
+
+        const BARE_ALLOWED_VKS: &[u32] = &[
+            0x70,
+            0x71,
+            0x72,
+            0x73,
+            0x74,
+            0x75,
+            0x76,
+            0x77,
+            0x78,
+            0x79,
+            0x7A,
+            0x7B,
+            VK_SNAPSHOT,
+        ];
+
+        const EVENT_VKS: &[u32] = &[
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LWIN,
+            VK_RWIN,
+            VK_CONTROL,
+            VK_MENU,
+            VK_SHIFT,
+            VK_CAPITAL,
+            VK_ESCAPE,
+            VK_SPACE,
+            VK_TAB,
+            VK_BACK,
+            VK_RETURN,
+            0x41,
+            0x43,
+            0x4A,
+            0x4B,
+            0x56,
+            0x70,
+            0x74,
+            0x7B,
+            0x31,
+        ];
+
+        fn modifier_key_strategy() -> impl Strategy<Value = ModifierKey> {
+            prop_oneof![
+                Just(ModifierKey::Ctrl),
+                Just(ModifierKey::Alt),
+                Just(ModifierKey::Shift),
+                Just(ModifierKey::Win),
+            ]
+        }
+
+        fn modifier_side_strategy() -> impl Strategy<Value = ModifierSide> {
+            prop_oneof![
+                Just(ModifierSide::Any),
+                Just(ModifierSide::Left),
+                Just(ModifierSide::Right),
+            ]
+        }
+
+        fn non_empty_modifiers_strategy() -> impl Strategy<Value = HotkeyModifiers> {
+            (1u8..=15u8).prop_map(|mask| HotkeyModifiers {
+                ctrl: (mask & 1) != 0,
+                alt: (mask & 2) != 0,
+                shift: (mask & 4) != 0,
+                win: (mask & 8) != 0,
+            })
+        }
+
+        fn valid_trigger_strategy() -> impl Strategy<Value = HotkeyTrigger> {
+            prop_oneof![
+                (
+                    non_empty_modifiers_strategy(),
+                    prop::sample::select(ALL_ROUNDTRIP_VKS)
+                )
+                    .prop_map(|(modifiers, vk)| HotkeyTrigger::Chord { modifiers, vk }),
+                prop::sample::select(BARE_ALLOWED_VKS).prop_map(|vk| HotkeyTrigger::Chord {
+                    modifiers: HotkeyModifiers::default(),
+                    vk,
+                }),
+                (modifier_key_strategy(), modifier_side_strategy())
+                    .prop_map(|(key, side)| HotkeyTrigger::SingleTap { key, side }),
+                (modifier_key_strategy(), modifier_side_strategy())
+                    .prop_map(|(key, side)| HotkeyTrigger::DoubleTap { key, side }),
+            ]
+        }
+
+        fn timestamp_strategy() -> impl Strategy<Value = u32> {
+            prop_oneof![(u32::MAX - 500)..=u32::MAX, 0u32..=500, any::<u32>(),]
+        }
+
+        fn key_event_strategy() -> impl Strategy<Value = KeyEvent> {
+            (
+                prop_oneof![prop::sample::select(EVENT_VKS), 0u32..=0xFF],
+                any::<bool>(),
+                timestamp_strategy(),
+                any::<bool>(),
+            )
+                .prop_map(|(vk, is_down, timestamp_ms, injected)| KeyEvent {
+                    vk,
+                    is_down,
+                    timestamp_ms,
+                    injected,
+                })
+        }
+
+        #[derive(Debug, Clone)]
+        enum MatcherOp {
+            Feed(KeyEvent),
+            SetHyperkey(bool),
+            ClearStale { exclude_vk: u32, held_mask: u16 },
+            SyncMissedAlt { vk: u32, lalt: bool, ralt: bool },
+            SetBindings(Vec<HotkeyTrigger>),
+        }
+
+        fn matcher_op_strategy() -> impl Strategy<Value = MatcherOp> {
+            prop_oneof![
+                6 => key_event_strategy().prop_map(MatcherOp::Feed),
+                1 => any::<bool>().prop_map(MatcherOp::SetHyperkey),
+                1 => (prop::sample::select(EVENT_VKS), any::<u16>())
+                    .prop_map(|(exclude_vk, held_mask)| MatcherOp::ClearStale {
+                        exclude_vk,
+                        held_mask,
+                    }),
+                1 => (prop::sample::select(EVENT_VKS), any::<bool>(), any::<bool>())
+                    .prop_map(|(vk, lalt, ralt)| MatcherOp::SyncMissedAlt { vk, lalt, ralt }),
+                1 => prop::collection::vec(valid_trigger_strategy(), 0..=6)
+                    .prop_map(MatcherOp::SetBindings),
+            ]
+        }
+
+        fn held_by_mask(vk: u32, held_mask: u16) -> bool {
+            let bit = match vk {
+                VK_LCONTROL => 0,
+                VK_RCONTROL => 1,
+                VK_LMENU => 2,
+                VK_RMENU => 3,
+                VK_LSHIFT => 4,
+                VK_RSHIFT => 5,
+                VK_LWIN => 6,
+                VK_RWIN => 7,
+                VK_CAPITAL => 8,
+                _ => (vk % 7) + 9,
+            };
+            (held_mask & (1u16 << bit)) != 0
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 512,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_hotkey_trigger_parse_never_panics_and_canonicalizes(
+                raw in prop_oneof![
+                    any::<String>(),
+                    "[A-Za-z0-9 +_\\-\\.\\/;,:'\\[\\]\\`\\\\]{0,40}",
+                ],
+            ) {
+                if let Some(trigger) = HotkeyTrigger::parse(&raw) {
+                    let formatted = trigger.format();
+                    prop_assert_eq!(HotkeyTrigger::parse(&formatted), Some(trigger));
+                }
+            }
+
+            #[test]
+            fn prop_hotkey_trigger_format_parse_round_trips(
+                trigger in valid_trigger_strategy(),
+            ) {
+                let formatted = trigger.format();
+                prop_assert_eq!(HotkeyTrigger::parse(&formatted), Some(trigger));
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 384,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_hotkey_matcher_and_capture_state_machines_preserve_invariants(
+                initial_triggers in prop::collection::vec(valid_trigger_strategy(), 0..=6),
+                initial_hyperkey in any::<bool>(),
+                ops in prop::collection::vec(matcher_op_strategy(), 1..=64),
+            ) {
+                let make_bindings = |triggers: &[HotkeyTrigger]| -> Vec<HotkeyBinding> {
+                    triggers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &t)| HotkeyBinding::new(format!("bind.{i}"), t))
+                        .collect()
+                };
+
+                let mut active_bindings = make_bindings(&initial_triggers);
+                let mut matcher = HotkeyMatcher::new(active_bindings.clone());
+                matcher.set_hyperkey_enabled(initial_hyperkey);
+
+                let mut capture = HotkeyCapture::new(initial_hyperkey);
+
+                for op in ops {
+                    match op {
+                        MatcherOp::Feed(event) => {
+                            let hyper_on = matcher.is_hyperkey_enabled();
+                            let decision = matcher.feed(event);
+                            if event.injected {
+                                prop_assert_eq!(decision, HookDecision::Pass);
+                            } else {
+                                if hyper_on && event.vk == VK_CAPITAL {
+                                    prop_assert_eq!(&decision, &HookDecision::Swallow);
+                                }
+                                match &decision {
+                                    HookDecision::TriggerSwallow { id, .. }
+                                    | HookDecision::TriggerPass(id) => {
+                                        prop_assert!(active_bindings.iter().any(|b| &b.id == id));
+                                    }
+                                    HookDecision::Pass | HookDecision::Swallow => {}
+                                }
+                            }
+
+                            let outcome = capture.feed(event);
+                            if event.injected {
+                                prop_assert_eq!(outcome, CaptureOutcome::PendingPass);
+                            } else {
+                                match outcome {
+                                    CaptureOutcome::Captured(HotkeyTrigger::Chord {
+                                        modifiers,
+                                        vk,
+                                    }) => {
+                                        prop_assert!(classify_modifier_vk(vk).is_none());
+                                        prop_assert!(
+                                            !modifiers.is_empty() || (0x70..=0x7B).contains(&vk)
+                                        );
+                                    }
+                                    CaptureOutcome::Captured(HotkeyTrigger::DoubleTap {
+                                        side,
+                                        ..
+                                    }) => {
+                                        prop_assert_eq!(side, ModifierSide::Any);
+                                    }
+                                    CaptureOutcome::Captured(HotkeyTrigger::SingleTap { .. }) => {
+                                        prop_assert!(false, "HotkeyCapture never emits SingleTap");
+                                    }
+                                    CaptureOutcome::Cancelled => {
+                                        prop_assert_eq!(event.vk, VK_ESCAPE);
+                                        prop_assert!(event.is_down);
+                                    }
+                                    CaptureOutcome::PendingPass | CaptureOutcome::PendingSwallow => {}
+                                }
+                            }
+                        }
+                        MatcherOp::SetHyperkey(enabled) => {
+                            matcher.set_hyperkey_enabled(enabled);
+                            capture.set_hyperkey_enabled(enabled);
+                        }
+                        MatcherOp::ClearStale { exclude_vk, held_mask } => {
+                            matcher.clear_stale_keys(exclude_vk, |vk| held_by_mask(vk, held_mask));
+                            capture.clear_stale_keys(exclude_vk, |vk| held_by_mask(vk, held_mask));
+                        }
+                        MatcherOp::SyncMissedAlt { vk, lalt, ralt } => {
+                            matcher.sync_missed_alt_down(vk, |q| match q {
+                                VK_LMENU => lalt,
+                                VK_RMENU => ralt,
+                                _ => false,
+                            });
+                        }
+                        MatcherOp::SetBindings(triggers) => {
+                            active_bindings = make_bindings(&triggers);
+                            matcher.set_bindings(active_bindings.clone());
+                        }
+                    }
+                }
+
+                // Reconciling when OS reports nothing held clears all tracked modifiers/hyperkey.
+                matcher.clear_stale_keys(0, |_| false);
+                prop_assert_eq!(matcher.modifiers.count_held(), 0);
+                prop_assert!(!matcher.hyperkey_down);
+                prop_assert!(matcher.suppressed_vks.is_empty());
+
+                capture.clear_stale_keys(0, |_| false);
+                prop_assert_eq!(capture.modifiers.count_held(), 0);
+                prop_assert!(!capture.hyperkey_down);
+            }
+
+            #[test]
+            fn prop_snippet_expander_respects_capacity_and_match_invariants(
+                keywords in prop::collection::vec("[!a-zA-Z0-9._-]{0,8}", 0..=6),
+                events in prop::collection::vec(
+                    (
+                        prop_oneof![prop::sample::select(EVENT_VKS), 0x30u32..=0xDF],
+                        0u8..=15u8,
+                        any::<bool>(),
+                    ),
+                    1..=96,
+                ),
+            ) {
+                let mut expander = SnippetExpander::new(keywords.clone());
+                for (vk, mod_mask, is_down) in events {
+                    let mods = HotkeyModifiers {
+                        ctrl: (mod_mask & 1) != 0,
+                        alt: (mod_mask & 2) != 0,
+                        shift: (mod_mask & 4) != 0,
+                        win: (mod_mask & 8) != 0,
+                    };
+                    let res = expander.feed_key(vk, mods, is_down);
+                    prop_assert!(expander.buffer.len() <= SNIPPET_BUFFER_CAPACITY);
+                    if !is_down {
+                        prop_assert!(res.is_none());
+                    }
+                    if let Some((matched, erase_len)) = res {
+                        prop_assert!(!matched.is_empty());
+                        prop_assert!(keywords.contains(&matched));
+                        prop_assert_eq!(erase_len, matched.chars().count() + 1);
+                        prop_assert!(vk == VK_SPACE || vk == VK_TAB);
+                        prop_assert!(expander.buffer.is_empty());
+                    }
+                }
+            }
+        }
+    }
 }

@@ -126,6 +126,9 @@ fn time_to_reach(
     } else {
         crate::units::convert(duration.amount, &duration.unit, &unit)
     };
+    if !amount.is_finite() {
+        return Ok(None);
+    }
     Ok(Some(CalcResult::phrase(
         query,
         Payload::measurement(amount, &unit),

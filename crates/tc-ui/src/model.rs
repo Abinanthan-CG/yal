@@ -203,6 +203,9 @@ impl ActionMenuModel {
         metrics: Metrics,
         window_height: f32,
     ) -> Option<usize> {
+        if !x_dip.is_finite() || !y_dip.is_finite() {
+            return None;
+        }
         let (left, top, right, bottom) = self.rect(metrics, window_height);
         if x_dip < left || x_dip > right || y_dip < top || y_dip > bottom {
             return None;
@@ -219,7 +222,7 @@ impl ActionMenuModel {
         }
         let filtered = self.filtered_indices();
         let scroll = self.scroll_start_for_slots(filtered.len(), slots);
-        let target = scroll + idx;
+        let target = scroll.checked_add(idx)?;
         if target < filtered.len() {
             Some(target)
         } else {
@@ -605,7 +608,11 @@ impl PaletteLayout {
     /// Adjust `scroll_offset` so `selected` is fully inside the visible viewport.
     pub fn scroll_for_selected(&self, selected: usize, current_scroll: f32) -> f32 {
         let max_scroll = self.max_scroll();
-        let mut scroll = current_scroll.clamp(0.0, max_scroll);
+        let mut scroll = if current_scroll.is_nan() {
+            0.0
+        } else {
+            current_scroll.clamp(0.0, max_scroll)
+        };
         if let Some(row) = self.rows.get(selected) {
             let viewport = self.viewport_height();
             // Include any immediately preceding section header so jumping up via
@@ -627,7 +634,11 @@ impl PaletteLayout {
                 scroll = (row_bottom - viewport).max(0.0);
             }
         }
-        scroll.clamp(0.0, max_scroll)
+        if scroll.is_nan() {
+            0.0
+        } else {
+            scroll.clamp(0.0, max_scroll)
+        }
     }
 }
 
@@ -847,7 +858,11 @@ impl Model {
         let layout = self.layout(metrics);
         if let Some(grid) = self.grid.as_ref() {
             let max_scroll = layout.max_scroll();
-            let mut scroll = self.scroll_offset.clamp(0.0, max_scroll);
+            let mut scroll = if self.scroll_offset.is_nan() {
+                0.0
+            } else {
+                self.scroll_offset.clamp(0.0, max_scroll)
+            };
             if grid.selected < grid.cells.len() {
                 let r = grid.selected / grid.cols();
                 let cell_top = r as f32 * GRID_CELL_HEIGHT;
@@ -859,7 +874,11 @@ impl Model {
                     scroll = (cell_bottom - viewport).max(0.0);
                 }
             }
-            self.scroll_offset = scroll.clamp(0.0, max_scroll);
+            self.scroll_offset = if scroll.is_nan() {
+                0.0
+            } else {
+                scroll.clamp(0.0, max_scroll)
+            };
         } else {
             self.scroll_offset = layout.scroll_for_selected(self.selected, self.scroll_offset);
         }
@@ -867,7 +886,7 @@ impl Model {
 
     /// Hit-test a 2D point `(x_dip, y_dip)` against either the Emoji Grid or the row list.
     pub fn hit_test_dip(&self, x_dip: f32, y_dip: f32, metrics: Metrics) -> Option<usize> {
-        if self.editor.is_some() {
+        if self.editor.is_some() || !x_dip.is_finite() || !y_dip.is_finite() {
             return None;
         }
         let layout = self.layout(metrics);
@@ -888,13 +907,16 @@ impl Model {
                 return None;
             }
             let cell_w = (right - left) / cols as f32;
+            if !cell_w.is_finite() || cell_w <= 0.0 {
+                return None;
+            }
             let col = ((x_dip - left) / cell_w).floor() as usize;
             let content_y = (y_dip - layout.list_top) + self.scroll_offset;
-            if content_y < 0.0 {
+            if !content_y.is_finite() || content_y < 0.0 {
                 return None;
             }
             let row = (content_y / GRID_CELL_HEIGHT).floor() as usize;
-            let idx = row * cols + col.min(cols - 1);
+            let idx = row.checked_mul(cols)?.checked_add(col.min(cols - 1))?;
             return if idx < grid.cells.len() {
                 Some(idx)
             } else {
@@ -914,12 +936,27 @@ impl Model {
     /// Apply a mouse-wheel delta (in DIPs; positive scrolls down).
     pub fn scroll_by(&mut self, delta_y: f32, metrics: Metrics) {
         let layout = self.layout(metrics);
-        self.scroll_offset = (self.scroll_offset + delta_y).clamp(0.0, layout.max_scroll());
+        let max_scroll = layout.max_scroll();
+        let base = if self.scroll_offset.is_nan() {
+            0.0
+        } else {
+            self.scroll_offset.clamp(0.0, max_scroll)
+        };
+        self.scroll_offset = if delta_y.is_nan() {
+            base
+        } else {
+            (base + delta_y).clamp(0.0, max_scroll)
+        };
     }
 
     /// Legacy flat hit-test helper retained for uniform-row unit tests.
     pub fn row_at(&self, y: f32, list_top: f32, row_height: f32) -> Option<usize> {
-        if row_height <= 0.0 || y < list_top {
+        if !y.is_finite()
+            || !list_top.is_finite()
+            || !row_height.is_finite()
+            || row_height <= 0.0
+            || y < list_top
+        {
             return None;
         }
         let index = ((y - list_top) / row_height).floor() as usize;
@@ -1390,5 +1427,318 @@ mod tests {
         empty.selected = 9;
         empty.select_down();
         assert_eq!(empty.selected, 0);
+    }
+
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum ModelOp {
+        ResizeRows(Vec<(u8, bool)>),
+        ToggleCompact(bool),
+        ToggleDetail(bool),
+        ToggleEditor(bool),
+        ToggleActionMenu(Option<usize>),
+        SelectNext,
+        SelectPrev,
+        SelectNextSection,
+        SelectPrevSection,
+        SetSelected(usize),
+        EnsureVisible,
+        ScrollBy(f32),
+        HitTest(f32, f32),
+        ComputeLayout,
+    }
+
+    fn arb_f32_with_extremes() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            6 => -5000.0_f32..=5000.0_f32,
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(f32::NEG_INFINITY),
+            1 => Just(f32::MAX),
+            1 => Just(f32::MIN),
+        ]
+    }
+
+    fn arb_model_op() -> impl Strategy<Value = ModelOp> {
+        prop_oneof![
+            2 => prop::collection::vec((0u8..=5u8, any::<bool>()), 0..=60).prop_map(ModelOp::ResizeRows),
+            1 => any::<bool>().prop_map(ModelOp::ToggleCompact),
+            1 => any::<bool>().prop_map(ModelOp::ToggleDetail),
+            1 => any::<bool>().prop_map(ModelOp::ToggleEditor),
+            1 => prop::option::of(0usize..=16).prop_map(ModelOp::ToggleActionMenu),
+            2 => Just(ModelOp::SelectNext),
+            2 => Just(ModelOp::SelectPrev),
+            2 => Just(ModelOp::SelectNextSection),
+            2 => Just(ModelOp::SelectPrevSection),
+            1 => (0usize..=100).prop_map(ModelOp::SetSelected),
+            2 => Just(ModelOp::EnsureVisible),
+            2 => arb_f32_with_extremes().prop_map(ModelOp::ScrollBy),
+            2 => (arb_f32_with_extremes(), arb_f32_with_extremes()).prop_map(|(x, y)| ModelOp::HitTest(x, y)),
+            1 => Just(ModelOp::ComputeLayout),
+        ]
+    }
+
+    #[derive(Clone, Debug)]
+    enum ActionMenuOp {
+        ResizeItems(usize),
+        SetQuery(String),
+        SelectNext,
+        SelectPrev,
+        SetSelected(usize),
+        ScrollStart(usize, usize),
+        HitTest(f32, f32, f32),
+    }
+
+    fn arb_action_menu_op() -> impl Strategy<Value = ActionMenuOp> {
+        prop_oneof![
+            2 => (0usize..=30).prop_map(ActionMenuOp::ResizeItems),
+            2 => any::<String>().prop_map(ActionMenuOp::SetQuery),
+            3 => Just(ActionMenuOp::SelectNext),
+            3 => Just(ActionMenuOp::SelectPrev),
+            1 => (0usize..=64).prop_map(ActionMenuOp::SetSelected),
+            2 => (0usize..=40, 0usize..=16).prop_map(|(t, s)| ActionMenuOp::ScrollStart(t, s)),
+            2 => (arb_f32_with_extremes(), arb_f32_with_extremes(), prop_oneof![
+                3 => 80.0_f32..=900.0_f32,
+                1 => arb_f32_with_extremes(),
+            ]).prop_map(|(x, y, h)| ActionMenuOp::HitTest(x, y, h)),
+        ]
+    }
+
+    #[derive(Clone, Debug)]
+    enum GridOp {
+        SetColumns(usize),
+        ResizeCells(usize),
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SetSelected(usize),
+        SetHovered(Option<usize>),
+        HitTest(f32, f32, f32),
+    }
+
+    fn arb_grid_op() -> impl Strategy<Value = GridOp> {
+        prop_oneof![
+            2 => (0usize..=12).prop_map(GridOp::SetColumns),
+            2 => (0usize..=50).prop_map(GridOp::ResizeCells),
+            2 => Just(GridOp::SelectLeft),
+            2 => Just(GridOp::SelectRight),
+            2 => Just(GridOp::SelectUp),
+            2 => Just(GridOp::SelectDown),
+            1 => (0usize..=80).prop_map(GridOp::SetSelected),
+            1 => prop::option::of(0usize..=80).prop_map(GridOp::SetHovered),
+            2 => (arb_f32_with_extremes(), arb_f32_with_extremes(), arb_f32_with_extremes())
+                .prop_map(|(x, y, scroll)| GridOp::HitTest(x, y, scroll)),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 256,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_model_stateful_sequences_preserve_selection_and_scroll_bounds(
+            ops in prop::collection::vec(arb_model_op(), 1..=40)
+        ) {
+            let metrics = Metrics::default();
+            let section_names = ["", "Pinned", "Apps", "Commands", "Files", "Calculator"];
+            let mut model = Model::default();
+
+            for op in ops {
+                match op {
+                    ModelOp::ResizeRows(specs) => {
+                        model.rows = specs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (sec, is_calc))| {
+                                let mut r = Row::named(format!("Item {i}"))
+                                    .with_section(section_names[(sec as usize) % section_names.len()]);
+                                r.is_calculator = is_calc;
+                                r
+                            })
+                            .collect();
+                    }
+                    ModelOp::ToggleCompact(v) => model.compact = v,
+                    ModelOp::ToggleDetail(v) => {
+                        model.detail = v.then(DetailPane::default);
+                    }
+                    ModelOp::ToggleEditor(v) => {
+                        model.editor = v.then(EditorModel::default);
+                    }
+                    ModelOp::ToggleActionMenu(v) => {
+                        model.action_menu = v.map(sample_action_menu);
+                    }
+                    ModelOp::SelectNext => {
+                        model.select_next();
+                        if model.rows.is_empty() {
+                            prop_assert_eq!(model.selected, 0);
+                        } else {
+                            prop_assert!(model.selected < model.rows.len());
+                        }
+                    }
+                    ModelOp::SelectPrev => {
+                        model.select_previous();
+                        if model.rows.is_empty() {
+                            prop_assert_eq!(model.selected, 0);
+                        } else {
+                            prop_assert!(model.selected < model.rows.len());
+                        }
+                    }
+                    ModelOp::SelectNextSection => {
+                        model.select_next_section();
+                        if model.rows.is_empty() {
+                            prop_assert_eq!(model.selected, 0);
+                        } else {
+                            prop_assert!(model.selected < model.rows.len());
+                        }
+                    }
+                    ModelOp::SelectPrevSection => {
+                        model.select_previous_section();
+                        if model.rows.is_empty() {
+                            prop_assert_eq!(model.selected, 0);
+                        } else {
+                            prop_assert!(model.selected < model.rows.len());
+                        }
+                    }
+                    ModelOp::SetSelected(idx) => model.selected = idx,
+                    ModelOp::EnsureVisible => {
+                        model.ensure_selected_visible(metrics);
+                        let max_scroll = model.layout(metrics).max_scroll();
+                        prop_assert!(model.scroll_offset.is_finite());
+                        prop_assert!(model.scroll_offset >= 0.0 && model.scroll_offset <= max_scroll);
+                    }
+                    ModelOp::ScrollBy(delta) => {
+                        model.scroll_by(delta, metrics);
+                        let max_scroll = model.layout(metrics).max_scroll();
+                        prop_assert!(model.scroll_offset.is_finite());
+                        prop_assert!(model.scroll_offset >= 0.0 && model.scroll_offset <= max_scroll);
+                    }
+                    ModelOp::HitTest(x, y) => {
+                        if let Some(hit) = model.hit_test_dip(x, y, metrics) {
+                            prop_assert!(hit < model.rows.len());
+                        }
+                    }
+                    ModelOp::ComputeLayout => {
+                        let layout = model.layout(metrics);
+                        prop_assert!(layout.list_top.is_finite() && layout.list_bottom.is_finite());
+                        prop_assert!(layout.content_height.is_finite() && layout.window_height.is_finite());
+                        prop_assert!(layout.list_bottom >= layout.list_top);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prop_action_menu_and_grid_stateful_sequences_never_panic_and_stay_bounded(
+            menu_ops in prop::collection::vec(arb_action_menu_op(), 1..=32),
+            grid_ops in prop::collection::vec(arb_grid_op(), 1..=32),
+        ) {
+            let metrics = Metrics::default();
+            let mut menu = ActionMenuModel::default();
+            for op in menu_ops {
+                match op {
+                    ActionMenuOp::ResizeItems(n) => {
+                        menu.items = sample_action_menu(n).items;
+                    }
+                    ActionMenuOp::SetQuery(q) => menu.query = q,
+                    ActionMenuOp::SelectNext => {
+                        menu.select_next();
+                        let filtered_len = menu.filtered_indices().len();
+                        if filtered_len == 0 {
+                            prop_assert_eq!(menu.selected, 0);
+                        } else {
+                            prop_assert!(menu.selected < filtered_len);
+                        }
+                    }
+                    ActionMenuOp::SelectPrev => {
+                        menu.select_previous();
+                        let filtered_len = menu.filtered_indices().len();
+                        if filtered_len == 0 {
+                            prop_assert_eq!(menu.selected, 0);
+                        } else {
+                            prop_assert!(menu.selected < filtered_len);
+                        }
+                    }
+                    ActionMenuOp::SetSelected(idx) => menu.selected = idx,
+                    ActionMenuOp::ScrollStart(total, max_slots) => {
+                        let start = menu.scroll_start_for_slots(total, max_slots);
+                        prop_assert!(start <= total);
+                    }
+                    ActionMenuOp::HitTest(x, y, wh) => {
+                        let slots = menu.visible_slots(metrics, wh);
+                        prop_assert!((1..=ACTION_MENU_MAX_VISIBLE).contains(&slots));
+                        let filtered_len = menu.filtered_indices().len();
+                        if let Some(hit) = menu.hit_test_dip(x, y, metrics, wh) {
+                            prop_assert!(hit < filtered_len);
+                        }
+                    }
+                }
+            }
+
+            let mut grid = GridModel::default();
+            for op in grid_ops {
+                match op {
+                    GridOp::SetColumns(c) => grid.columns = c,
+                    GridOp::ResizeCells(n) => {
+                        grid.cells = (0..n)
+                            .map(|i| GridCell {
+                                glyph: format!("{i}"),
+                                name: format!("Cell {i}"),
+                                pinned: i % 3 == 0,
+                            })
+                            .collect();
+                    }
+                    GridOp::SelectLeft => {
+                        grid.select_left();
+                        if grid.cells.is_empty() {
+                            prop_assert_eq!(grid.selected, 0);
+                        } else {
+                            prop_assert!(grid.selected < grid.cells.len());
+                        }
+                    }
+                    GridOp::SelectRight => {
+                        grid.select_right();
+                        if grid.cells.is_empty() {
+                            prop_assert_eq!(grid.selected, 0);
+                        } else {
+                            prop_assert!(grid.selected < grid.cells.len());
+                        }
+                    }
+                    GridOp::SelectUp => {
+                        grid.select_up();
+                        if grid.cells.is_empty() {
+                            prop_assert_eq!(grid.selected, 0);
+                        } else {
+                            prop_assert!(grid.selected < grid.cells.len());
+                        }
+                    }
+                    GridOp::SelectDown => {
+                        grid.select_down();
+                        if grid.cells.is_empty() {
+                            prop_assert_eq!(grid.selected, 0);
+                        } else {
+                            prop_assert!(grid.selected < grid.cells.len());
+                        }
+                    }
+                    GridOp::SetSelected(idx) => grid.selected = idx,
+                    GridOp::SetHovered(h) => grid.hovered = h,
+                    GridOp::HitTest(x, y, scroll) => {
+                        let _ = grid.active_cell();
+                        let model = Model {
+                            grid: Some(grid.clone()),
+                            scroll_offset: scroll,
+                            ..Model::default()
+                        };
+                        if let Some(hit) = model.hit_test_dip(x, y, metrics) {
+                            prop_assert!(hit < grid.cells.len());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

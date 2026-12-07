@@ -72,11 +72,31 @@ impl DetailTextState {
     }
 
     pub fn clamp_scroll(&mut self) {
-        self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll());
+        let max_scroll = self.max_scroll();
+        self.scroll_offset = if self.scroll_offset.is_nan() {
+            0.0
+        } else {
+            self.scroll_offset.clamp(0.0, max_scroll)
+        };
     }
 
     pub fn scroll_by(&mut self, delta_dip: f32) {
-        self.scroll_offset = (self.scroll_offset + delta_dip).clamp(0.0, self.max_scroll());
+        let max_scroll = self.max_scroll();
+        let base = if self.scroll_offset.is_nan() {
+            0.0
+        } else {
+            self.scroll_offset.clamp(0.0, max_scroll)
+        };
+        self.scroll_offset = if delta_dip.is_nan() {
+            base
+        } else {
+            let next = base + delta_dip;
+            if next.is_nan() {
+                base
+            } else {
+                next.clamp(0.0, max_scroll)
+            }
+        };
     }
 
     pub fn contains_point(&self, x_dip: f32, y_dip: f32) -> bool {
@@ -997,25 +1017,48 @@ pub(super) fn compute_detail_scrollbar_thumb(
         return None;
     }
     let safe_vp = if viewport_height.is_finite() {
-        viewport_height.max(0.0)
+        f64::from(viewport_height.max(0.0))
     } else {
         0.0
     };
     let safe_content = if content_height.is_finite() {
-        content_height.max(1.0)
+        f64::from(content_height.max(1.0))
     } else {
         1.0
     };
     let ratio = (safe_vp / safe_content).clamp(0.12, 1.0);
-    let min_thumb = 18.0_f32.min(track_h);
-    let thumb_h = (track_h * ratio).clamp(min_thumb, track_h);
+    let top_f64 = f64::from(track_top);
+    let bottom_f64 = f64::from(track_bottom);
+    let track_h_f64 = bottom_f64 - top_f64;
+    let min_thumb = 18.0_f64.min(track_h_f64);
+    let thumb_h_f64 = (track_h_f64 * ratio).clamp(min_thumb, track_h_f64);
     let raw_progress = if scroll_offset.is_finite() {
-        scroll_offset / max_scroll
+        f64::from(scroll_offset) / f64::from(max_scroll)
     } else {
         0.0
     };
     let progress = raw_progress.clamp(0.0, 1.0);
-    let thumb_top = track_top + progress * (track_h - thumb_h);
+    let mut thumb_top = (top_f64 + progress * (track_h_f64 - thumb_h_f64)) as f32;
+    let mut thumb_h = thumb_h_f64 as f32;
+    if thumb_top < track_top {
+        thumb_top = track_top;
+    }
+    // Guard against f32 rounding or absorption pushing `thumb_top + thumb_h` past `track_bottom`
+    // at extreme coordinate magnitudes (including when `thumb_h < 0.5 * ULP(track_bottom)`).
+    let overshoots =
+        |t: f32, h: f32| t + h > track_bottom || f64::from(t) + f64::from(h) > bottom_f64;
+    if overshoots(thumb_top, thumb_h) {
+        thumb_top = ((bottom_f64 - f64::from(thumb_h)) as f32).max(track_top);
+        while overshoots(thumb_top, thumb_h) && thumb_top > track_top {
+            thumb_top = thumb_top.next_down().max(track_top);
+        }
+        if overshoots(thumb_top, thumb_h) {
+            thumb_h = (bottom_f64 - f64::from(thumb_top)) as f32;
+            while overshoots(thumb_top, thumb_h) && thumb_h > 0.0 {
+                thumb_h = thumb_h.next_down();
+            }
+        }
+    }
     Some((thumb_top, thumb_h))
 }
 
@@ -1056,5 +1099,235 @@ mod scrollbar_tests {
             compute_detail_scrollbar_thumb(0.0, 100.0, 50.0, 200.0, 10.0, f32::NAN),
             None
         );
+
+        // Extreme coordinate magnitudes never overshoot `track_bottom` due to f32 tie-to-even.
+        let (big_top, big_h) =
+            compute_detail_scrollbar_thumb(100_000_008.0, 100_000_056.0, 28.0, 48.0, 100.0, 100.0)
+                .expect("valid huge-magnitude track");
+        assert!(big_top >= 100_000_008.0);
+        assert!(big_h > 0.0);
+        assert!(big_top + big_h <= 100_000_056.0);
+        assert!(f64::from(big_top) + f64::from(big_h) <= f64::from(100_000_056.0_f32));
+
+        // Extreme ULP absorption blind spot: thumb_h (51.2) < 0.5 * ULP(1_073_742_080.0) = 64.0.
+        let (ulp_top, ulp_h) = compute_detail_scrollbar_thumb(
+            1_073_741_952.0_f32,
+            1_073_742_080.0_f32,
+            51.2,
+            128.0,
+            100.0,
+            100.0,
+        )
+        .expect("valid extreme-ULP track");
+        assert!(ulp_top >= 1_073_741_952.0_f32);
+        assert!(ulp_h > 0.0);
+        assert!(ulp_top + ulp_h <= 1_073_742_080.0_f32);
+        assert!(f64::from(ulp_top) + f64::from(ulp_h) <= f64::from(1_073_742_080.0_f32));
+    }
+
+    #[test]
+    fn detail_text_state_clamp_and_scroll_sanitize_nan() {
+        let mut state = DetailTextState {
+            scroll_offset: f32::NAN,
+            content_height: 300.0,
+            viewport_rect: Some((0.0, 0.0, 200.0, 100.0)),
+            ..DetailTextState::default()
+        };
+        state.clamp_scroll();
+        assert_eq!(state.scroll_offset, 0.0);
+
+        state.scroll_offset = 42.0;
+        state.scroll_by(f32::NAN);
+        assert_eq!(state.scroll_offset, 42.0);
+
+        state.scroll_offset = f32::NAN;
+        state.scroll_by(f32::NAN);
+        assert_eq!(state.scroll_offset, 0.0);
+
+        state.scroll_offset = f32::NAN;
+        state.scroll_by(35.0);
+        assert_eq!(state.scroll_offset, 35.0);
+
+        state.scroll_offset = 500.0;
+        state.scroll_by(f32::NAN);
+        assert_eq!(state.scroll_offset, 200.0);
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_unicode_piece() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => proptest::collection::vec(any::<char>(), 0..=24)
+                .prop_map(|chars| chars.into_iter().collect::<String>()),
+            3 => prop::sample::select(vec![
+                String::new(),
+                "hello_world 123".to_string(),
+                "a😀b🚀🔥✨".to_string(),
+                "👨‍👩‍👧‍👦 🏳️‍🌈".to_string(),
+                "日本語の文章 中文测试 한국어".to_string(),
+                "e\u{0301}a\u{0308}o\u{0302}".to_string(),
+                "line1\r\nline2\r\n\t  ...!!!".to_string(),
+                "   \t\r\n   ".to_string(),
+                "!@#$%^&*()-+=[]{}|;:',.<>?/".to_string(),
+            ]),
+        ]
+    }
+
+    fn arb_unicode_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            1 => Just(String::new()),
+            5 => proptest::collection::vec(arb_unicode_piece(), 0..=4)
+                .prop_map(|parts| parts.concat()),
+        ]
+    }
+
+    fn arb_utf16_offset() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            4 => 0u32..=128u32,
+            1 => Just(0u32),
+            1 => Just(u32::MAX),
+            2 => any::<u32>(),
+        ]
+    }
+
+    fn arb_extreme_f32() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            4 => -1_000.0f32..=1_000.0f32,
+            2 => 0.0f32..=24.0f32,
+            2 => any::<f32>(),
+            1 => Just(0.0f32),
+            1 => Just(-0.0f32),
+            1 => Just(1.0f32),
+            1 => Just(17.99f32),
+            1 => Just(18.0f32),
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(f32::NEG_INFINITY),
+            1 => Just(f32::MAX),
+            1 => Just(f32::MIN),
+            1 => Just(f32::MIN_POSITIVE),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn utf16_slice_and_word_bounds_never_panic_and_preserve_surrogate_pairs(
+            text in arb_unicode_text(),
+            a in arb_utf16_offset(),
+            b in arb_utf16_offset(),
+            pos in arb_utf16_offset(),
+        ) {
+            let utf16_units: Vec<u16> = text.encode_utf16().collect();
+            let utf16_len = utf16_units.len() as u32;
+
+            // `utf16_slice` is symmetric, never panics, and never splits surrogate pairs.
+            let sliced_ab = utf16_slice(&text, a, b);
+            let sliced_ba = utf16_slice(&text, b, a);
+            prop_assert_eq!(&sliced_ab, &sliced_ba);
+            if text.is_empty() || a == b {
+                prop_assert!(sliced_ab.is_empty());
+            }
+            prop_assert_eq!(utf16_slice(&text, 0, u32::MAX), text.as_str());
+
+            // `word_bounds_utf16` stays within `0..=utf16_len` and aligns with UTF-16 char boundaries.
+            let (start, end) = word_bounds_utf16(&text, pos);
+            prop_assert!(start <= end);
+            prop_assert!(end <= utf16_len);
+            if text.is_empty() {
+                prop_assert_eq!((start, end), (0, 0));
+                prop_assert_eq!(utf16_slice(&text, start, end), "");
+            } else {
+                prop_assert!(start < end);
+                let word = utf16_slice(&text, start, end);
+                let word_u16: Vec<u16> = word.encode_utf16().collect();
+                prop_assert_eq!(word_u16.as_slice(), &utf16_units[start as usize..end as usize]);
+                // Re-querying any offset inside the returned word yields the exact same bounds.
+                prop_assert_eq!(word_bounds_utf16(&text, start), (start, end));
+                prop_assert_eq!(word_bounds_utf16(&text, end - 1), (start, end));
+            }
+        }
+
+        #[test]
+        fn compute_detail_scrollbar_thumb_handles_extreme_f32_safely(
+            track_top in arb_extreme_f32(),
+            track_bottom in arb_extreme_f32(),
+            viewport_height in arb_extreme_f32(),
+            content_height in arb_extreme_f32(),
+            scroll_offset in arb_extreme_f32(),
+            max_scroll in arb_extreme_f32(),
+        ) {
+            let track_h = track_bottom - track_top;
+            let result = compute_detail_scrollbar_thumb(
+                track_top,
+                track_bottom,
+                viewport_height,
+                content_height,
+                scroll_offset,
+                max_scroll,
+            );
+            let invalid = !track_h.is_finite()
+                || track_h < 18.0
+                || !max_scroll.is_finite()
+                || max_scroll <= 1.0;
+            if invalid {
+                prop_assert_eq!(result, None);
+            } else {
+                let (top, h) = result.expect("valid track and max_scroll must yield a thumb");
+                prop_assert!(top.is_finite(), "non-finite thumb top: {top}");
+                prop_assert!(h.is_finite(), "non-finite thumb height: {h}");
+                prop_assert!(top >= track_top, "top {top} < track_top {track_top}");
+                prop_assert!(h > 0.0, "thumb height {h} must be positive");
+                prop_assert!(
+                    top + h <= track_bottom,
+                    "top + h ({} + {} = {}) exceeded track_bottom ({})",
+                    top,
+                    h,
+                    top + h,
+                    track_bottom
+                );
+                prop_assert!(
+                    f64::from(top) + f64::from(h) <= f64::from(track_bottom),
+                    "f64(top) + f64(h) ({} + {} = {}) exceeded f64(track_bottom) ({})",
+                    top,
+                    h,
+                    f64::from(top) + f64::from(h),
+                    f64::from(track_bottom)
+                );
+            }
+        }
+
+        #[test]
+        fn detail_text_state_clamp_and_scroll_never_produce_nan(
+            initial_offset in arb_extreme_f32(),
+            delta in arb_extreme_f32(),
+            content_height in 0.0_f32..=10_000.0_f32,
+            viewport_h in 0.0_f32..=2_000.0_f32,
+        ) {
+            let mut state = DetailTextState {
+                scroll_offset: initial_offset,
+                content_height,
+                viewport_rect: Some((0.0, 0.0, 300.0, viewport_h)),
+                ..DetailTextState::default()
+            };
+            let max_scroll = state.max_scroll();
+            state.clamp_scroll();
+            prop_assert!(state.scroll_offset.is_finite());
+            prop_assert!(state.scroll_offset >= 0.0 && state.scroll_offset <= max_scroll);
+
+            state.scroll_offset = initial_offset;
+            state.scroll_by(delta);
+            prop_assert!(state.scroll_offset.is_finite());
+            prop_assert!(state.scroll_offset >= 0.0 && state.scroll_offset <= max_scroll);
+        }
     }
 }

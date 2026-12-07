@@ -41,8 +41,18 @@ impl ColorValue {
     /// sRGB stored, so one set of components means every format derives from
     /// one source.
     pub fn from_hsl(hue: f64, saturation: f64, lightness: f64, alpha: f64) -> ColorValue {
-        let saturation = saturation.clamp(0.0, 1.0);
-        let lightness = lightness.clamp(0.0, 1.0);
+        let hue = if hue.is_finite() {
+            let wrapped = hue.rem_euclid(360.0);
+            if wrapped >= 360.0 {
+                0.0
+            } else {
+                wrapped
+            }
+        } else {
+            0.0
+        };
+        let saturation = clamp(saturation);
+        let lightness = clamp(lightness);
         let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
         let sector = hue / 60.0;
         let second = chroma * (1.0 - (sector % 2.0 - 1.0).abs());
@@ -625,5 +635,144 @@ mod digits {
         }
         let trimmed = text.trim_end_matches('0');
         trimmed.strip_suffix('.').unwrap_or(trimmed).to_string()
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_edge_f64() -> impl Strategy<Value = f64> {
+        prop_oneof![
+            4 => 0.0f64..=1.0f64,
+            2 => -1000.0f64..=1000.0f64,
+            1 => prop_oneof![
+                Just(f64::NAN),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                Just(-0.0),
+                Just(0.0),
+                Just(1.0),
+                Just(360.0),
+                Just(-360.0),
+                Just(-60.0),
+                Just(720.0),
+                Just(1e12),
+                Just(-1e12),
+                Just(f64::MIN),
+                Just(f64::MAX),
+            ],
+        ]
+    }
+
+    fn arb_color_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            2 => any::<String>().prop_map(|s| s.chars().take(80).collect()),
+            2 => r"[#a-zA-Z0-9(),./% +\-\t\n]{0,70}",
+            1 => prop_oneof![
+                Just("#fff".to_string()),
+                Just("#12345678".to_string()),
+                Just("rgb(255, 0, 128)".to_string()),
+                Just("rgba(0, 0, 0, 0.5)".to_string()),
+                Just("hsl(-60deg, 100%, 50%)".to_string()),
+                Just("oklch(0.5 0.2 120deg / 0.5)".to_string()),
+                Just("#".to_string() + &"f".repeat(2100)),
+                Just("rgb(1e309, 0, 0)".to_string()),
+                Just("oklch(nan 0 0)".to_string()),
+                Just("hsl(999999999999999999999999999999, 50%, 50%)".to_string()),
+            ],
+        ]
+    }
+
+    fn assert_clamped(c: &ColorValue) -> Result<(), TestCaseError> {
+        for (label, ch) in [
+            ("red", c.red),
+            ("green", c.green),
+            ("blue", c.blue),
+            ("alpha", c.alpha),
+        ] {
+            prop_assert!(ch.is_finite(), "{} is not finite: {}", label, ch);
+            prop_assert!((0.0..=1.0).contains(&ch), "{} out of range: {}", label, ch);
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_color_parse_arbitrary_utf8_never_panics(input in arb_color_text()) {
+            if let Some(parsed) = ColorValue::parse(&input) {
+                assert_clamped(&parsed)?;
+            }
+        }
+
+        #[test]
+        fn prop_color_constructors_always_clamped_and_finite(
+            a in arb_edge_f64(),
+            b in arb_edge_f64(),
+            c in arb_edge_f64(),
+            alpha in arb_edge_f64(),
+        ) {
+            assert_clamped(&ColorValue::new(a, b, c, alpha))?;
+            assert_clamped(&ColorValue::from_hsl(a, b, c, alpha))?;
+            assert_clamped(&ColorValue::from_oklch(a, b, c, alpha))?;
+        }
+
+        #[test]
+        fn prop_from_hsl_normalizes_hue_modulo_360(
+            hue in -1080.0f64..=1080.0f64,
+            sat in 0.0f64..=1.0f64,
+            light in 0.0f64..=1.0f64,
+            alpha in 0.0f64..=1.0f64,
+        ) {
+            let raw = ColorValue::from_hsl(hue, sat, light, alpha);
+            let wrapped = ColorValue::from_hsl(hue.rem_euclid(360.0), sat, light, alpha);
+            assert_clamped(&raw)?;
+            prop_assert!((raw.red - wrapped.red).abs() < 1e-9, "red mismatch for hue={}: {:?} vs {:?}", hue, raw, wrapped);
+            prop_assert!((raw.green - wrapped.green).abs() < 1e-9, "green mismatch for hue={}: {:?} vs {:?}", hue, raw, wrapped);
+            prop_assert!((raw.blue - wrapped.blue).abs() < 1e-9, "blue mismatch for hue={}: {:?} vs {:?}", hue, raw, wrapped);
+            prop_assert!((raw.alpha - wrapped.alpha).abs() < 1e-9);
+        }
+
+        #[test]
+        fn prop_color_formats_clean_and_offered_reparse(
+            r in 0.0f64..=1.0f64,
+            g in 0.0f64..=1.0f64,
+            b in 0.0f64..=1.0f64,
+            a in 0.0f64..=1.0f64,
+        ) {
+            let color = ColorValue::new(r, g, b, a);
+            for format in ColorFormat::ALL {
+                let formatted = format.string(&color);
+                prop_assert!(!formatted.is_empty());
+                let lower = formatted.to_ascii_lowercase();
+                prop_assert!(
+                    !lower.contains("nan") && !lower.contains("inf"),
+                    "format {:?} produced non-finite text `{}` for {:?}",
+                    format,
+                    formatted,
+                    color
+                );
+            }
+            for format in ColorFormat::offered(&color) {
+                let formatted = format.string(&color);
+                let reparsed = ColorValue::parse(&formatted);
+                prop_assert!(
+                    reparsed.is_some(),
+                    "offered format {:?} produced unparseable text `{}` for {:?}",
+                    format,
+                    formatted,
+                    color
+                );
+                let back = reparsed.unwrap();
+                assert_clamped(&back)?;
+            }
+        }
     }
 }

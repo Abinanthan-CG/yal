@@ -18,5 +18,8 @@ tc-core = { path = "../tc-core" }
 tc-platform = { path = "../tc-platform" }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
+
 [lints]
 workspace = true

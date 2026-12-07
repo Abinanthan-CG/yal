@@ -626,7 +626,7 @@ fn descending_f64(left: f64, right: f64) -> i32 {
 
 /// Compare two names the way a file list does: digits count as numbers, and
 /// case does not count at all.
-fn natural_compare(left: &str, right: &str) -> Ordering {
+pub fn natural_compare(left: &str, right: &str) -> Ordering {
     let mut left = Chunks::new(left);
     let mut right = Chunks::new(right);
     loop {
@@ -1276,5 +1276,188 @@ mod tests {
             rank("alp", &nan_items),
             vec!["Alpine".to_string(), "Alpha".to_string()]
         );
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_alias_hit() -> impl Strategy<Value = AliasHit> {
+            prop_oneof![
+                Just(AliasHit::None),
+                Just(AliasHit::Prefix),
+                Just(AliasHit::Exact),
+            ]
+        }
+
+        fn arb_term_hit() -> impl Strategy<Value = TermHit> {
+            prop_oneof![
+                Just(TermHit::None),
+                (1usize..=8usize).prop_map(|length| TermHit::Exact { length }),
+                (1usize..=8usize).prop_map(|length| TermHit::Prefix { length }),
+                (1usize..=8usize).prop_map(|length| TermHit::Overbounds { length }),
+            ]
+        }
+
+        fn arb_frecency() -> impl Strategy<Value = f64> {
+            prop_oneof![
+                Just(f64::NAN),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                Just(0.0),
+                Just(-0.0),
+                Just(1.0),
+                -100.0f64..1000.0f64,
+            ]
+        }
+
+        fn arb_scored() -> impl Strategy<
+            Value = (
+                AliasHit,
+                bool,
+                bool,
+                i64,
+                bool,
+                bool,
+                i64,
+                TermHit,
+                bool,
+                f64,
+                i32,
+                String,
+            ),
+        > {
+            (
+                arb_alias_hit(),
+                any::<bool>(),
+                any::<bool>(),
+                prop_oneof![Just(i64::MIN), Just(i64::MAX), -10i64..100i64],
+                any::<bool>(),
+                any::<bool>(),
+                prop_oneof![Just(i64::MIN), Just(i64::MAX), -10i64..100i64],
+                arb_term_hit(),
+                any::<bool>(),
+                arb_frecency(),
+                -5i32..=5i32,
+                prop::sample::select(vec![
+                    "Alpha".to_string(),
+                    "alpha".to_string(),
+                    "Item 2".to_string(),
+                    "Item 10".to_string(),
+                    "Café 2".to_string(),
+                    "微信".to_string(),
+                ]),
+            )
+        }
+
+        fn to_scored(
+            t: (
+                AliasHit,
+                bool,
+                bool,
+                i64,
+                bool,
+                bool,
+                i64,
+                TermHit,
+                bool,
+                f64,
+                i32,
+                String,
+            ),
+        ) -> Scored {
+            let (
+                alias,
+                is_boosted,
+                title_exact,
+                title,
+                title_prefix,
+                subtitle_exact,
+                subtitle,
+                term,
+                has_alias,
+                frecency,
+                priority,
+                name,
+            ) = t;
+            Scored {
+                facts: Some(Facts {
+                    alias,
+                    is_boosted,
+                    title_exact,
+                    title,
+                    title_prefix,
+                    subtitle_exact,
+                    subtitle,
+                    term,
+                }),
+                signals: Signals {
+                    alias: if has_alias || alias != AliasHit::None {
+                        Some(SearchText::new("a", false))
+                    } else {
+                        None
+                    },
+                    usage: LauncherUsage {
+                        frecency,
+                        search_terms: Vec::new(),
+                    },
+                    priority,
+                    title: name,
+                    boosted_terms: BTreeSet::new(),
+                },
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 512,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn internal_compare_and_tiebreak_obey_strict_weak_ordering(
+                raw_a in arb_scored(),
+                raw_b in arb_scored(),
+                raw_c in arb_scored(),
+                query_len in 1usize..=8usize,
+            ) {
+                let a = to_scored(raw_a);
+                let b = to_scored(raw_b);
+                let c = to_scored(raw_c);
+
+                for x in [&a, &b, &c] {
+                    prop_assert_eq!(compare(x, x, query_len), 0);
+                    prop_assert_eq!(tiebreak(x, x), 0);
+                }
+
+                let ab = compare(&a, &b, query_len);
+                let ba = compare(&b, &a, query_len);
+                let bc = compare(&b, &c, query_len);
+                let cb = compare(&c, &b, query_len);
+                let ac = compare(&a, &c, query_len);
+                let ca = compare(&c, &a, query_len);
+
+                prop_assert_eq!(ab, -ba);
+                prop_assert_eq!(bc, -cb);
+                prop_assert_eq!(ac, -ca);
+
+                if ab < 0 && bc < 0 {
+                    prop_assert!(ac < 0, "transitivity < failed: ab={ab}, bc={bc}, ac={ac}");
+                }
+                if ab > 0 && bc > 0 {
+                    prop_assert!(ac > 0, "transitivity > failed: ab={ab}, bc={bc}, ac={ac}");
+                }
+                if ab == 0 && bc == 0 {
+                    prop_assert_eq!(ac, 0, "equivalence transitivity failed");
+                }
+                if ab < 0 && bc == 0 {
+                    prop_assert!(ac < 0, "mixed transitivity (<, ==) failed: ac={ac}");
+                }
+                if ab == 0 && bc < 0 {
+                    prop_assert!(ac < 0, "mixed transitivity (==, <) failed: ac={ac}");
+                }
+            }
+        }
     }
 }

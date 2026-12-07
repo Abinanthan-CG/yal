@@ -1836,3 +1836,272 @@ fn trim_window_caps_unpinned_entries_without_evicting_new_items_over_pins() {
         .iter()
         .any(|entry| entry.text.as_deref() == Some("brand new")));
 }
+
+// MARK: - Property tests
+
+mod prop_tests {
+    use super::*;
+    use crate::store::SEARCH_LIMIT;
+    use proptest::prelude::*;
+
+    fn arb_classify_input() -> impl Strategy<Value = String> {
+        prop_oneof![
+            3 => any::<String>().prop_map(|s| s.chars().take(150).collect()),
+            2 => prop_oneof![
+                Just("mailto:user@example.com".to_string()),
+                Just("MAILTO:日本語@example.com".to_string()),
+                Just("www.example.com/path".to_string()),
+                Just("WWW.日本語.com".to_string()),
+                Just("https://example.com/🚀".to_string()),
+                Just("vscode://file/C:/foo".to_string()),
+                Just("#ff00aa".to_string()),
+                Just("  rgb(10, 20, 30)  ".to_string()),
+                Just("hsl(120deg, 50%, 50%)".to_string()),
+                Just("oklch(65% 0.15 40deg / 0.5)".to_string()),
+                Just("   \t\n\r  ".to_string()),
+                Just("\0\x01\x1f".to_string()),
+                Just("e\u{0301}cafe\u{0301}.com".to_string()),
+                Just("🚀🎉".to_string()),
+            ],
+            1 => (2049usize..=2200).prop_map(|len| {
+                let mut s = "https://example.com/".to_string();
+                while s.len() < len {
+                    s.push('a');
+                }
+                s
+            }),
+            1 => (2049usize..=2200).prop_map(|len| format!("{}#ff00aa", " ".repeat(len))),
+        ]
+    }
+
+    #[derive(Debug, Clone)]
+    enum StoreOp {
+        AddText(String),
+        TogglePin(usize),
+        Remove(usize),
+        Search(String, usize),
+        Reload,
+    }
+
+    fn arb_store_op() -> impl Strategy<Value = StoreOp> {
+        prop_oneof![
+            4 => prop_oneof![
+                "[a-z0-9 ]{1,12}",
+                Just("needle alpha".to_string()),
+                Just("https://example.com".to_string()),
+                Just("#112233".to_string()),
+                Just("user@example.com".to_string()),
+                Just("café 日本語 🚀".to_string()),
+            ].prop_map(StoreOp::AddText),
+            3 => (0usize..=32).prop_map(StoreOp::TogglePin),
+            2 => (0usize..=32).prop_map(StoreOp::Remove),
+            2 => (
+                prop_oneof![
+                    Just("".to_string()),
+                    Just("a".to_string()),
+                    Just("needle".to_string()),
+                    Just("example".to_string()),
+                    Just("café".to_string()),
+                    Just("nonexistent".to_string()),
+                ],
+                0usize..ClipboardFilter::ALL.len(),
+            ).prop_map(|(q, f)| StoreOp::Search(q, f)),
+            1 => Just(StoreOp::Reload),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_classify_unicode_and_boundaries(input in arb_classify_input()) {
+            let form = classify(&input);
+            if input.len() > 2048 || input.trim().is_empty() {
+                prop_assert_eq!(form, TextForm::Plain);
+            } else if ColorValue::parse(input.trim()).is_some() {
+                prop_assert_eq!(form, TextForm::Color);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 48,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_store_stateful_sequences_preserve_invariants_and_reload(
+            ops in prop::collection::vec(arb_store_op(), 1..=35),
+        ) {
+            let (dir, mut store) = store();
+            for op in ops {
+                match op {
+                    StoreOp::AddText(text) => {
+                        store.add_text(&text, None).expect("add_text");
+                    }
+                    StoreOp::TogglePin(idx) => {
+                        let len = store.items().len();
+                        if len > 0 {
+                            let target = store.items()[idx % len].clone();
+                            store.toggle_pinned(&target).expect("toggle_pinned");
+                        }
+                    }
+                    StoreOp::Remove(idx) => {
+                        let len = store.items().len();
+                        if len > 0 {
+                            let target = store.items()[idx % len].clone();
+                            store.remove(&target).expect("remove");
+                        }
+                    }
+                    StoreOp::Search(query, filter_idx) => {
+                        let filter = ClipboardFilter::ALL[filter_idx];
+                        let results = store.search(&query, filter);
+                        // Pins always precede unpinned entries in search results.
+                        let mut seen_unpinned = false;
+                        for item in &results {
+                            prop_assert!(filter.matches(item));
+                            if item.is_pinned() {
+                                prop_assert!(!seen_unpinned, "pinned item appeared after unpinned");
+                            } else {
+                                seen_unpinned = true;
+                            }
+                        }
+                    }
+                    StoreOp::Reload => {
+                        let before: Vec<(String, Option<i64>)> = store
+                            .items()
+                            .iter()
+                            .map(|i| (i.id.clone(), i.pinned_at))
+                            .collect();
+                        store.load().expect("reload");
+                        let after: Vec<(String, Option<i64>)> = store
+                            .items()
+                            .iter()
+                            .map(|i| (i.id.clone(), i.pinned_at))
+                            .collect();
+                        prop_assert_eq!(after, before, "reload changed resident order or pins");
+                    }
+                }
+
+                let unpinned = store.items().iter().filter(|i| !i.is_pinned()).count();
+                prop_assert!(unpinned <= MEMORY_WINDOW);
+            }
+
+            // Final fresh reopen from disk matches in-memory resident state.
+            let before: Vec<(String, Option<i64>, Option<String>)> = store
+                .items()
+                .iter()
+                .map(|i| (i.id.clone(), i.pinned_at, i.text.clone()))
+                .collect();
+            let mut reopened = ClipboardStore::open(dir.path()).expect("reopen");
+            reopened.load().expect("load reopened");
+            let after: Vec<(String, Option<i64>, Option<String>)> = reopened
+                .items()
+                .iter()
+                .map(|i| (i.id.clone(), i.pinned_at, i.text.clone()))
+                .collect();
+            prop_assert_eq!(after, before, "reopened store diverged from in-memory state");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 16,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_store_pinned_never_starves_unpinned_search(
+            pin_count in 21usize..=60,
+            unpinned_count in 205usize..=240,
+        ) {
+            let (_dir, mut store) = store();
+            let now = crate::store::now_millis();
+            let total = pin_count + unpinned_count;
+            let mut seed = Vec::with_capacity(total);
+            for i in 0..unpinned_count {
+                let mut item = ClipboardItem::text(format!("shared_token unpinned {i}"), None);
+                item.created_at = now - (total - i) as i64 * 100;
+                seed.push(item);
+            }
+            for i in 0..pin_count {
+                let mut item = ClipboardItem::text(format!("shared_token pinned {i}"), None);
+                item.created_at = now - (pin_count - i) as i64 * 100;
+                item.pinned_at = Some(item.created_at);
+                seed.push(item);
+            }
+            store.import_entries(&seed).expect("import seed");
+
+            let results = store.search("shared_token", ClipboardFilter::All);
+            let pinned_hits = results.iter().filter(|i| i.is_pinned()).count();
+            let unpinned_hits = results.iter().filter(|i| !i.is_pinned()).count();
+            prop_assert_eq!(pinned_hits, pin_count);
+            prop_assert_eq!(unpinned_hits, SEARCH_LIMIT);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 10,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_store_memory_window_caps_unpinned_while_keeping_pins(
+            pin_count in 1usize..=25,
+            extra_unpinned in 1usize..=120,
+            extra_adds in 1usize..=5,
+        ) {
+            let (dir, mut store) = store();
+            let now = crate::store::now_millis();
+            let total_unpinned = MEMORY_WINDOW + extra_unpinned;
+            let total = total_unpinned + pin_count;
+            let mut seed = Vec::with_capacity(total);
+            for i in 0..pin_count {
+                let mut item = ClipboardItem::text(format!("win_pin_{i}"), None);
+                item.created_at = now - (total - i) as i64 * 10;
+                item.pinned_at = Some(item.created_at);
+                seed.push(item);
+            }
+            for i in 0..total_unpinned {
+                let mut item = ClipboardItem::text(format!("win_unpin_{i}"), None);
+                item.created_at = now - (total_unpinned - i) as i64 * 10;
+                seed.push(item);
+            }
+            store.import_entries(&seed).expect("import window seed");
+
+            for k in 0..extra_adds {
+                store
+                    .add_text(&format!("win_fresh_{k}"), None)
+                    .expect("add fresh");
+            }
+
+            let resident_pins = store.items().iter().filter(|i| i.is_pinned()).count();
+            let resident_unpinned = store.items().iter().filter(|i| !i.is_pinned()).count();
+            prop_assert_eq!(resident_pins, pin_count);
+            prop_assert_eq!(resident_unpinned, MEMORY_WINDOW);
+
+            let before: Vec<(String, Option<i64>)> = store
+                .items()
+                .iter()
+                .map(|i| (i.id.clone(), i.pinned_at))
+                .collect();
+            let mut reopened = ClipboardStore::open(dir.path()).expect("reopen");
+            reopened.load().expect("load");
+            let after: Vec<(String, Option<i64>)> = reopened
+                .items()
+                .iter()
+                .map(|i| (i.id.clone(), i.pinned_at))
+                .collect();
+            prop_assert_eq!(after, before);
+        }
+    }
+}

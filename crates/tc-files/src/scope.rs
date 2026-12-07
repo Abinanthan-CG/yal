@@ -742,4 +742,120 @@ mod tests {
         assert!(glob_matches("a[b", "a[b"));
         assert!(!glob_matches("a[b", "ab"));
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_glob_text() -> impl Strategy<Value = String> {
+            prop_oneof![
+                3 => prop::collection::vec(
+                    prop_oneof![
+                        Just("*"),
+                        Just("**"),
+                        Just("?"),
+                        Just("[a-z]"),
+                        Just("[!a-z]"),
+                        Just("[0-9]"),
+                        Just("[!]"),
+                        Just("[]"),
+                        Just("["),
+                        Just("]"),
+                        Just("-"),
+                        Just("/"),
+                        Just("\\"),
+                        Just("~"),
+                        Just("~/"),
+                        Just("a"),
+                        Just("b"),
+                        Just("."),
+                        Just("é"),
+                        Just("日"),
+                        Just("🚀"),
+                        Just(" "),
+                    ],
+                    0..=16
+                ).prop_map(|parts| parts.concat()),
+                1 => (2usize..=12).prop_map(|k| format!("{}b", "a*".repeat(k))),
+                1 => any::<String>().prop_map(|s| s.chars().take(32).collect()),
+            ]
+        }
+
+        fn arb_candidate_name() -> impl Strategy<Value = String> {
+            prop_oneof![
+                2 => "[a-zA-Z0-9._ -]{0,20}",
+                1 => (1usize..=64).prop_map(|n| format!("{}c", "a".repeat(n))),
+                1 => any::<String>().prop_map(|s| s.chars().take(32).collect()),
+            ]
+        }
+
+        fn arb_exact_name() -> impl Strategy<Value = String> {
+            prop_oneof![
+                2 => "[a-zA-Z0-9._-]{1,20}",
+                1 => prop::collection::vec(
+                    prop_oneof![
+                        Just("a"),
+                        Just("A"),
+                        Just("é"),
+                        Just("É"),
+                        Just("日"),
+                        Just("🚀"),
+                        Just("_"),
+                        Just("."),
+                    ],
+                    1..=10
+                ).prop_map(|parts| parts.concat()),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 384,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_glob_and_ignore_pattern_adversarial_fast_no_panic(
+                pattern_text in arb_glob_text(),
+                name in arb_candidate_name(),
+                subdir in arb_candidate_name(),
+            ) {
+                let home = PathBuf::from("C:\\Users\\dabin");
+                let path = home.join(&subdir).join(&name);
+
+                let started = std::time::Instant::now();
+                let _ = glob_matches(&pattern_text, &name);
+                let pattern = IgnorePattern::parse(&pattern_text);
+                let matched = pattern.matches(&name, &path, &home);
+                let elapsed = started.elapsed();
+                prop_assert!(
+                    elapsed < std::time::Duration::from_millis(50),
+                    "glob/pattern matching took too long ({:?}) for pattern `{:?}` on `{:?}`",
+                    elapsed,
+                    pattern_text,
+                    name
+                );
+
+                if pattern_text.trim().is_empty() {
+                    prop_assert!(!matched, "empty/whitespace pattern must never match");
+                }
+            }
+
+            #[test]
+            fn prop_ignore_pattern_exact_matches_case_folded_name(
+                name in arb_exact_name(),
+                subdir in "[a-zA-Z0-9_-]{1,8}",
+            ) {
+                let home = PathBuf::from("C:\\Users\\dabin");
+                let path = home.join(&subdir).join(&name);
+                let pattern = IgnorePattern::exact(&name);
+                let with_suffix = format!("{name}_suffix");
+                prop_assert_eq!(pattern.kind, IgnorePatternKind::Exact);
+                prop_assert!(pattern.matches(&name, &path, &home));
+                prop_assert!(pattern.matches(&name.to_lowercase(), &path, &home));
+                prop_assert!(!pattern.matches(&with_suffix, &path, &home));
+            }
+        }
+    }
 }

@@ -892,4 +892,103 @@ mod tests {
         assert!(encode_dib_rgba(4097, 1, &[]).is_err());
         assert!(encode_dib_rgba(2, 2, &[0u8; 12]).is_err());
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn semi_structured_dib_bytes() -> impl Strategy<Value = Vec<u8>> {
+            (
+                prop_oneof![
+                    Just(40u32),
+                    Just(52u32),
+                    Just(56u32),
+                    Just(108u32),
+                    any::<u32>()
+                ],
+                prop_oneof![-4i32..=16, Just(i32::MIN), Just(4097i32), any::<i32>()],
+                prop_oneof![-16i32..=16, Just(i32::MIN), Just(4097i32), any::<i32>()],
+                prop_oneof![Just(1u16), Just(0u16), Just(2u16)],
+                prop_oneof![Just(24u16), Just(32u16), Just(16u16), any::<u16>()],
+                prop_oneof![Just(BI_RGB), Just(BI_BITFIELDS), Just(1u32), any::<u32>()],
+                prop_oneof![Just(0u32), 1u32..=8, Just(u32::MAX)],
+                proptest::collection::vec(any::<u8>(), 0..=472),
+            )
+                .prop_map(|(hdr, w, h, planes, bpp, comp, clr_used, tail)| {
+                    let mut buf = make_header(hdr, w, h, planes, bpp, comp, clr_used);
+                    buf.extend_from_slice(&tail);
+                    buf.truncate(512);
+                    buf
+                })
+        }
+
+        fn rgba_image_strategy() -> impl Strategy<Value = (u32, u32, Vec<u8>)> {
+            (1u32..=32, 1u32..=32).prop_flat_map(|(w, h)| {
+                let len = (w as usize) * (h as usize) * 4;
+                (
+                    Just(w),
+                    Just(h),
+                    proptest::collection::vec(any::<u8>(), len),
+                )
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 512,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_parse_dib_rgba_never_panics_on_arbitrary_bytes(
+                raw in prop_oneof![
+                    proptest::collection::vec(any::<u8>(), 0..=512),
+                    semi_structured_dib_bytes(),
+                ],
+            ) {
+                if let Some((w, h, rgba)) = parse_dib_rgba(&raw) {
+                    prop_assert!((1..=MAX_DIB_DIMENSION).contains(&w));
+                    prop_assert!((1..=MAX_DIB_DIMENSION).contains(&h));
+                    prop_assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+                }
+            }
+
+            #[test]
+            fn prop_encode_and_parse_dib_rgba_round_trips(
+                (w, h, mut rgba) in rgba_image_strategy(),
+                force_all_zero_alpha in any::<bool>(),
+                nonzero_pixel_seed in any::<usize>(),
+                nonzero_alpha in 1u8..=255,
+            ) {
+                let pixel_count = (w as usize) * (h as usize);
+                if force_all_zero_alpha {
+                    for px in rgba.as_chunks_mut::<4>().0 {
+                        px[3] = 0;
+                    }
+                } else if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+                    let idx = (nonzero_pixel_seed % pixel_count) * 4;
+                    rgba[idx + 3] = nonzero_alpha;
+                }
+
+                let encoded = encode_dib_rgba(w, h, &rgba).expect("valid RGBA should encode");
+                prop_assert_eq!(encoded.len(), BITMAPINFOHEADER_SIZE + rgba.len());
+
+                let (dec_w, dec_h, decoded) =
+                    parse_dib_rgba(&encoded).expect("encoded DIB should decode");
+                prop_assert_eq!((dec_w, dec_h), (w, h));
+
+                let expected = if force_all_zero_alpha {
+                    let mut opaque = rgba.clone();
+                    for px in opaque.as_chunks_mut::<4>().0 {
+                        px[3] = 255;
+                    }
+                    opaque
+                } else {
+                    rgba
+                };
+                prop_assert_eq!(decoded, expected);
+            }
+        }
+    }
 }

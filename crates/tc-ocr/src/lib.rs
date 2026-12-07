@@ -284,14 +284,36 @@ impl NeuralOcrEngine {
 }
 
 fn bilerp_rgba(rgba: &[u8], w: u32, h: u32, sx: f32, sy: f32) -> [f32; 3] {
-    let sx = sx.clamp(0.0, (w - 1) as f32);
-    let sy = sy.clamp(0.0, (h - 1) as f32);
-    let x0 = sx.floor() as u32;
-    let y0 = sy.floor() as u32;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = sx - x0 as f32;
-    let fy = sy - y0 as f32;
+    if w == 0 || h == 0 {
+        return [0.0; 3];
+    }
+    let Some(expected_len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return [0.0; 3];
+    };
+    if rgba.len() < expected_len {
+        return [0.0; 3];
+    }
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let sx = if sx.is_nan() {
+        0.0
+    } else {
+        sx.clamp(0.0, max_x)
+    };
+    let sy = if sy.is_nan() {
+        0.0
+    } else {
+        sy.clamp(0.0, max_y)
+    };
+    let x0 = (sx.floor() as u32).min(w - 1);
+    let y0 = (sy.floor() as u32).min(h - 1);
+    let x1 = x0.saturating_add(1).min(w - 1);
+    let y1 = y0.saturating_add(1).min(h - 1);
+    let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+    let fy = (sy - y0 as f32).clamp(0.0, 1.0);
 
     let sample = |x: u32, y: u32| -> [f32; 3] {
         let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
@@ -320,14 +342,31 @@ fn extract_db_boxes(
     src_w: f32,
     src_h: f32,
 ) -> Vec<TextBox> {
-    let mut visited = vec![false; mh * mw];
+    let Some(total) = mh.checked_mul(mw) else {
+        return Vec::new();
+    };
+    if total == 0
+        || map.len() < total
+        || !sx_scale.is_finite()
+        || !sy_scale.is_finite()
+        || sx_scale <= 0.0
+        || sy_scale <= 0.0
+        || !src_w.is_finite()
+        || !src_h.is_finite()
+        || src_w <= 0.0
+        || src_h <= 0.0
+    {
+        return Vec::new();
+    }
+
+    let mut visited = vec![false; total];
     let mut boxes = Vec::new();
     let mut queue = VecDeque::new();
 
     for sy in 0..mh {
         for sx in 0..mw {
             let start = sy * mw + sx;
-            if visited[start] || map[start] <= DET_THRESH {
+            if visited[start] || !map[start].is_finite() || map[start] <= DET_THRESH {
                 continue;
             }
             visited[start] = true;
@@ -350,7 +389,7 @@ fn extract_db_boxes(
                 ] {
                     if nx < mw && ny < mh {
                         let nidx = ny * mw + nx;
-                        if !visited[nidx] && map[nidx] > DET_THRESH {
+                        if !visited[nidx] && map[nidx].is_finite() && map[nidx] > DET_THRESH {
                             visited[nidx] = true;
                             queue.push_back((nx, ny));
                         }
@@ -373,7 +412,7 @@ fn extract_db_boxes(
                 }
             }
             let score = box_sum / box_cnt.max(1) as f32;
-            if score < DET_BOX_THRESH {
+            if !score.is_finite() || score < DET_BOX_THRESH {
                 continue;
             }
 
@@ -478,7 +517,13 @@ pub(crate) fn ctc_greedy_decode(
     let mut prev_idx = 0usize;
 
     for t in 0..steps {
-        let Some(row) = raw.get(t * classes..(t + 1) * classes) else {
+        let Some(start) = t.checked_mul(classes) else {
+            break;
+        };
+        let Some(end) = start.checked_add(classes) else {
+            break;
+        };
+        let Some(row) = raw.get(start..end) else {
             break;
         };
         let mut best_i = 0usize;
@@ -810,5 +855,298 @@ mod tests {
         assert_eq!(blocks[1].line_count, 2);
         assert_eq!(blocks[2].text, "日本語の文章です。");
         assert_eq!(blocks[2].line_count, 2);
+    }
+}
+
+#[cfg(test)]
+mod proptest_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_wild_f32() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            4 => -1_000.0f32..=1_000.0f32,
+            2 => any::<f32>(),
+            1 => Just(0.0f32),
+            1 => Just(-0.0f32),
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(f32::NEG_INFINITY),
+            1 => Just(f32::MAX),
+            1 => Just(f32::MIN),
+            1 => Just(f32::MIN_POSITIVE),
+        ]
+    }
+
+    fn arb_finite_coord() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            6 => -10_000.0f32..=10_000.0f32,
+            1 => Just(0.0f32),
+            1 => Just(1.0e-6f32),
+            1 => Just(-1.0e-6f32),
+            1 => Just(f32::MAX),
+            1 => Just(f32::MIN),
+        ]
+    }
+
+    fn arb_wild_text_box() -> impl Strategy<Value = TextBox> {
+        (
+            arb_wild_f32(),
+            arb_wild_f32(),
+            arb_wild_f32(),
+            arb_wild_f32(),
+            arb_wild_f32(),
+        )
+            .prop_map(|(x0, y0, x1, y1, score)| TextBox {
+                x0,
+                y0,
+                x1,
+                y1,
+                score,
+            })
+    }
+
+    fn arb_norm_text_box() -> impl Strategy<Value = TextBox> {
+        (
+            arb_finite_coord(),
+            arb_finite_coord(),
+            arb_finite_coord(),
+            arb_finite_coord(),
+            0.0f32..=1.0f32,
+        )
+            .prop_map(|(ax, ay, bx, by, score)| TextBox {
+                x0: ax.min(bx),
+                y0: ay.min(by),
+                x1: ax.max(bx),
+                y1: ay.max(by),
+                score,
+            })
+    }
+
+    fn arb_ocr_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            2 => Just(String::new()),
+            2 => Just("   \t\n ".to_string()),
+            3 => proptest::collection::vec(any::<char>(), 0..=24)
+                .prop_map(|cs| cs.into_iter().collect::<String>()),
+            2 => prop::sample::select(vec![
+                "Hello".to_string(),
+                "world!".to_string(),
+                "日本語の".to_string(),
+                "文章です。".to_string(),
+                "中文测试".to_string(),
+                "한국어".to_string(),
+                "🔥🦀✨".to_string(),
+                "  padded text  ".to_string(),
+            ]),
+        ]
+    }
+
+    fn arb_wild_line_box() -> impl Strategy<Value = OcrLineBox> {
+        (arb_wild_text_box(), arb_ocr_text()).prop_map(|(b, text)| OcrLineBox {
+            x0: b.x0,
+            y0: b.y0,
+            x1: b.x1,
+            y1: b.y1,
+            text,
+            score: b.score,
+        })
+    }
+
+    fn arb_norm_line_box() -> impl Strategy<Value = OcrLineBox> {
+        (arb_norm_text_box(), arb_ocr_text()).prop_map(|(b, text)| OcrLineBox {
+            x0: b.x0,
+            y0: b.y0,
+            x1: b.x1,
+            y1: b.y1,
+            text,
+            score: b.score,
+        })
+    }
+
+    fn arb_prob_cell() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            5 => 0.0f32..=1.0f32,
+            2 => 0.5f32..=1.0f32,
+            1 => arb_wild_f32(),
+        ]
+    }
+
+    fn arb_prob_map() -> impl Strategy<Value = (usize, usize, Vec<f32>)> {
+        (0usize..=24, 0usize..=24).prop_flat_map(|(mw, mh)| {
+            prop::collection::vec(arb_prob_cell(), mw * mh).prop_map(move |map| (mw, mh, map))
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 256,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn sort_and_merge_same_line_boxes_invariants(
+            wild_boxes in prop::collection::vec(arb_wild_text_box(), 0..=40),
+            norm_boxes in prop::collection::vec(arb_norm_text_box(), 0..=40),
+        ) {
+            let wild_in_len = wild_boxes.len();
+            let wild_out = sort_and_merge_same_line_boxes(wild_boxes);
+            prop_assert!(wild_out.len() <= wild_in_len);
+
+            let norm_in_len = norm_boxes.len();
+            let norm_out = sort_and_merge_same_line_boxes(norm_boxes);
+            prop_assert!(norm_out.len() <= norm_in_len);
+            for b in &norm_out {
+                prop_assert!(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite());
+                prop_assert!(b.x0 <= b.x1 && b.y0 <= b.y1);
+            }
+        }
+
+        #[test]
+        fn group_lines_into_blocks_invariants(
+            wild_lines in prop::collection::vec(arb_wild_line_box(), 0..=40),
+            norm_lines in prop::collection::vec(arb_norm_line_box(), 0..=40),
+        ) {
+            let wild_expected = wild_lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+            let wild_blocks = group_lines_into_blocks(&wild_lines);
+            let wild_sum: usize = wild_blocks.iter().map(|b| b.line_count).sum();
+            prop_assert_eq!(wild_sum, wild_expected);
+            for block in &wild_blocks {
+                prop_assert!(block.line_count >= 1);
+                prop_assert!(!block.text.trim().is_empty());
+            }
+
+            let norm_expected = norm_lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+            let norm_blocks = group_lines_into_blocks(&norm_lines);
+            let norm_sum: usize = norm_blocks.iter().map(|b| b.line_count).sum();
+            prop_assert_eq!(norm_sum, norm_expected);
+            for block in &norm_blocks {
+                prop_assert!(block.line_count >= 1);
+                prop_assert!(!block.text.trim().is_empty());
+                prop_assert!(block.x0.is_finite() && block.y0.is_finite() && block.x1.is_finite() && block.y1.is_finite());
+                prop_assert!(block.x0 <= block.x1 && block.y0 <= block.y1);
+            }
+        }
+
+        #[test]
+        fn ctc_greedy_decode_logit_fuzz(
+            raw in prop::collection::vec(arb_wild_f32(), 0..=128),
+            steps in prop_oneof![
+                4 => 0usize..=32,
+                1 => Just(usize::MAX),
+                1 => Just(usize::MAX / 2),
+                1 => Just(1usize << 30),
+            ],
+            classes in prop_oneof![
+                4 => 0usize..=32,
+                1 => Just(usize::MAX),
+                1 => Just(usize::MAX / 2),
+                1 => Just(1usize << 30),
+            ],
+            dict in prop::collection::vec(
+                proptest::collection::vec(any::<char>(), 0..=8)
+                    .prop_map(|cs| cs.into_iter().collect::<String>()),
+                0..=16,
+            ),
+        ) {
+            let decoded = ctc_greedy_decode(&raw, steps, classes, &dict);
+            if steps == 0 || classes == 0 {
+                prop_assert!(decoded.is_empty());
+            }
+            if classes > 0 && raw.len() < classes {
+                prop_assert!(decoded.is_empty());
+            }
+
+            // All-NaN and all-NEG_INFINITY rows must never emit tokens.
+            let small_steps = steps.min(8);
+            let small_classes = classes.min(8);
+            let nan_logits = vec![f32::NAN; small_steps * small_classes];
+            prop_assert!(ctc_greedy_decode(&nan_logits, small_steps, small_classes, &dict).is_empty());
+            let neg_inf_logits = vec![f32::NEG_INFINITY; small_steps * small_classes];
+            prop_assert!(
+                ctc_greedy_decode(&neg_inf_logits, small_steps, small_classes, &dict).is_empty()
+            );
+
+            // Controlled deterministic logit sequence must collapse repeats/blanks and decode
+            // dictionary glyphs + trailing space token cleanly.
+            if !dict.is_empty() {
+                let c = dict.len() + 2;
+                let last = dict.len();
+                let peaks = [1usize, 1, 0, last, dict.len() + 1, dict.len() + 1];
+                let mut seq = vec![-1.0f32; peaks.len() * c];
+                for (t, &peak) in peaks.iter().enumerate() {
+                    seq[t * c + peak] = 5.0;
+                }
+                let expected = format!("{}{} ", dict[0], dict[last - 1]);
+                prop_assert_eq!(ctc_greedy_decode(&seq, peaks.len(), c, &dict), expected);
+            }
+        }
+
+        #[test]
+        fn extract_db_boxes_and_bilerp_rgba_fuzz(
+            (mw, mh, map) in arb_prob_map(),
+            short_len in 0usize..=64,
+            wild_sx_scale in arb_wild_f32(),
+            wild_sy_scale in arb_wild_f32(),
+            wild_src_w in arb_wild_f32(),
+            wild_src_h in arb_wild_f32(),
+            pos_sx_scale in 0.1f32..=16.0f32,
+            pos_sy_scale in 0.1f32..=16.0f32,
+            pos_src_w in 1.0f32..=4096.0f32,
+            pos_src_h in 1.0f32..=4096.0f32,
+            img_w in 0u32..=16,
+            img_h in 0u32..=16,
+            rgba_len in 0usize..=256,
+            sample_x in arb_wild_f32(),
+            sample_y in arb_wild_f32(),
+        ) {
+            // Valid positive dimensions & full map must satisfy all geometric/score invariants.
+            let valid_boxes = extract_db_boxes(
+                &map,
+                mw,
+                mh,
+                pos_sx_scale,
+                pos_sy_scale,
+                pos_src_w,
+                pos_src_h,
+            );
+            for b in &valid_boxes {
+                prop_assert!(0.0 <= b.x0 && b.x0 < b.x1 && b.x1 <= pos_src_w);
+                prop_assert!(0.0 <= b.y0 && b.y0 < b.y1 && b.y1 <= pos_src_h);
+                prop_assert!(b.x1 - b.x0 >= 4.0 && b.y1 - b.y0 >= 4.0);
+                prop_assert!(b.score.is_finite());
+                prop_assert!(b.score >= DET_BOX_THRESH);
+            }
+
+            // Wild scales / src bounds / truncated map must never panic and must keep finite scores.
+            let truncated = &map[..short_len.min(map.len())];
+            let wild_boxes = extract_db_boxes(
+                truncated,
+                mw,
+                mh,
+                wild_sx_scale,
+                wild_sy_scale,
+                wild_src_w,
+                wild_src_h,
+            );
+            for b in &wild_boxes {
+                prop_assert!(b.score.is_finite());
+            }
+
+            // bilerp_rgba with arbitrary dimensions (including 0), short buffer, and wild coords.
+            let rgba = vec![128u8; rgba_len];
+            let sampled = bilerp_rgba(&rgba, img_w, img_h, sample_x, sample_y);
+            for ch in sampled {
+                prop_assert!(ch.is_finite() && (0.0..=255.0).contains(&ch));
+            }
+            if img_w > 0 && img_h > 0 {
+                let exact_rgba = vec![200u8; (img_w as usize) * (img_h as usize) * 4];
+                let exact_sampled = bilerp_rgba(&exact_rgba, img_w, img_h, sample_x, sample_y);
+                for ch in exact_sampled {
+                    prop_assert!(ch.is_finite() && (ch - 200.0).abs() <= 1e-3);
+                }
+            }
+        }
     }
 }

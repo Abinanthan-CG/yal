@@ -243,3 +243,107 @@ mod tests {
         assert!(stack.contains(Screen::Launcher));
     }
 }
+
+#[cfg(test)]
+mod proptest_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const ALL_SCREENS: [Screen; 6] = [
+        Screen::Launcher,
+        Screen::Clipboard,
+        Screen::FileSearch,
+        Screen::Emoji,
+        Screen::Settings,
+        Screen::QuickAi,
+    ];
+
+    #[derive(Debug, Clone)]
+    enum StackOp {
+        Push(Screen),
+        Pop,
+        PopToRoot,
+        OpenGlobal(Screen, bool),
+    }
+
+    fn arb_screen() -> impl Strategy<Value = Screen> {
+        prop::sample::select(ALL_SCREENS.to_vec())
+    }
+
+    fn arb_stack_op() -> impl Strategy<Value = StackOp> {
+        prop_oneof![
+            arb_screen().prop_map(StackOp::Push),
+            Just(StackOp::Pop),
+            Just(StackOp::PopToRoot),
+            (arb_screen(), any::<bool>()).prop_map(|(s, v)| StackOp::OpenGlobal(s, v)),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn screen_stack_matches_reference_model(
+            ops in prop::collection::vec(arb_stack_op(), 1..=80)
+        ) {
+            let mut stack = ScreenStack::new();
+            let mut model = vec![Screen::Launcher];
+
+            for op in ops {
+                let depth_before = stack.depth();
+                match op {
+                    StackOp::Push(screen) => {
+                        stack.push(screen);
+                        if screen.is_root() {
+                            model.clear();
+                            model.push(Screen::Launcher);
+                        } else {
+                            model.push(screen);
+                        }
+                    }
+                    StackOp::Pop => {
+                        let got = stack.pop();
+                        let expected = if model.len() <= 1 { None } else { model.pop() };
+                        prop_assert_eq!(got, expected);
+                        prop_assert_eq!(got.is_none(), depth_before == 1);
+                    }
+                    StackOp::PopToRoot => {
+                        stack.pop_to_root();
+                        model.clear();
+                        model.push(Screen::Launcher);
+                        prop_assert_eq!(stack.depth(), 1);
+                        prop_assert_eq!(stack.current(), Screen::Launcher);
+                    }
+                    StackOp::OpenGlobal(screen, visible) => {
+                        stack.open_global(screen, visible);
+                        if visible {
+                            if screen.is_root() {
+                                model.clear();
+                                model.push(Screen::Launcher);
+                            } else {
+                                model.push(screen);
+                            }
+                        } else {
+                            model.clear();
+                            model.push(screen);
+                            prop_assert_eq!(stack.depth(), 1);
+                            prop_assert_eq!(stack.current(), screen);
+                        }
+                    }
+                }
+
+                prop_assert!(stack.depth() >= 1);
+                prop_assert_eq!(stack.depth(), model.len());
+                prop_assert_eq!(stack.current(), *model.last().expect("model non-empty"));
+                prop_assert!(stack.contains(stack.current()));
+                for screen in ALL_SCREENS {
+                    prop_assert_eq!(stack.contains(screen), model.contains(&screen));
+                }
+            }
+        }
+    }
+}

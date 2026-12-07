@@ -388,9 +388,27 @@ impl IndexStore {
         }
 
         let allow_path_match = query.trim().chars().count() >= 3;
-        let sql_word_count = words.len().min(MAX_SQL_LIKE_WORDS);
-        let sql_words = &words[..sql_word_count];
-        let extra_words = &words[sql_word_count..];
+        let mut sql_words: Vec<String> = Vec::new();
+        let mut extra_words: Vec<String> = Vec::new();
+        for word in &words {
+            if word.contains('\0') {
+                // SQLite FTS5 parses MATCH expressions as NUL-terminated C strings and
+                // LIKE also stops at NUL, so verify NUL-containing words in Rust while
+                // using any NUL-free fragments as safe SQL/FTS prefilters.
+                extra_words.push(word.clone());
+                for part in word.split('\0').filter(|p| !p.is_empty()) {
+                    if sql_words.len() < MAX_SQL_LIKE_WORDS
+                        && !sql_words.iter().any(|existing| existing == part)
+                    {
+                        sql_words.push(part.to_string());
+                    }
+                }
+            } else if sql_words.len() < MAX_SQL_LIKE_WORDS {
+                sql_words.push(word.clone());
+            } else {
+                extra_words.push(word.clone());
+            }
+        }
 
         let mut results = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -405,8 +423,8 @@ impl IndexStore {
             self.append_fts_matches(
                 &name_match,
                 "e.name_folded",
-                sql_words,
-                extra_words,
+                &sql_words,
+                &extra_words,
                 false,
                 limit,
                 &mut seen,
@@ -418,8 +436,8 @@ impl IndexStore {
                 self.append_fts_matches(
                     &path_match,
                     "e.path_folded",
-                    sql_words,
-                    extra_words,
+                    &sql_words,
+                    &extra_words,
                     true,
                     limit,
                     &mut seen,
@@ -433,20 +451,20 @@ impl IndexStore {
         self.append_like_matches(
             "name_folded",
             true,
-            sql_words,
-            extra_words,
+            &sql_words,
+            &extra_words,
             false,
             limit,
             &mut seen,
             &mut results,
         )?;
 
-        if results.len() < limit {
+        if results.len() < limit && !sql_words.is_empty() {
             self.append_like_matches(
                 "name_folded",
                 false,
-                sql_words,
-                extra_words,
+                &sql_words,
+                &extra_words,
                 false,
                 limit,
                 &mut seen,
@@ -458,8 +476,8 @@ impl IndexStore {
             self.append_like_matches(
                 "path_folded",
                 false,
-                sql_words,
-                extra_words,
+                &sql_words,
+                &extra_words,
                 true,
                 limit,
                 &mut seen,
@@ -540,27 +558,29 @@ impl IndexStore {
     ) -> Result<(), StoreError> {
         let mut sql = String::from(
             "SELECT path, name, parent, size, modified_ns, is_dir
-             FROM file_index_entries
-             WHERE ",
+             FROM file_index_entries",
         );
         let mut bind_values: Vec<Value> = Vec::with_capacity(sql_words.len() + 1);
 
-        for (i, word) in sql_words.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(" AND ");
-            }
-            let idx = bind_values.len() + 1;
-            if i == 0 && first_is_prefix {
-                if has_like_special(word) {
-                    sql.push_str(&format!("{column} LIKE ?{idx} ESCAPE '\\'"));
-                    bind_values.push(Value::Text(format!("{}%", escape_like(word))));
-                } else {
-                    sql.push_str(&format!("{column} LIKE ?{idx}"));
-                    bind_values.push(Value::Text(format!("{word}%")));
+        if !sql_words.is_empty() {
+            sql.push_str(" WHERE ");
+            for (i, word) in sql_words.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" AND ");
                 }
-            } else {
-                sql.push_str(&format!("{column} LIKE ?{idx} ESCAPE '\\'"));
-                bind_values.push(Value::Text(format!("%{}%", escape_like(word))));
+                let idx = bind_values.len() + 1;
+                if i == 0 && first_is_prefix {
+                    if has_like_special(word) {
+                        sql.push_str(&format!("{column} LIKE ?{idx} ESCAPE '\\'"));
+                        bind_values.push(Value::Text(format!("{}%", escape_like(word))));
+                    } else {
+                        sql.push_str(&format!("{column} LIKE ?{idx}"));
+                        bind_values.push(Value::Text(format!("{word}%")));
+                    }
+                } else {
+                    sql.push_str(&format!("{column} LIKE ?{idx} ESCAPE '\\'"));
+                    bind_values.push(Value::Text(format!("%{}%", escape_like(word))));
+                }
             }
         }
         if extra_words.is_empty() {
@@ -1582,5 +1602,246 @@ mod tests {
             .expect("fts accent query");
         assert_eq!(fts_hits.len(), 1);
         assert_eq!(fts_hits[0].name, "café.txt");
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_segment() -> impl Strategy<Value = String> {
+            prop_oneof![
+                3 => prop::collection::vec(
+                    prop_oneof![
+                        Just("alpha"),
+                        Just("beta"),
+                        Just("report"),
+                        Just("café"),
+                        Just("résumé"),
+                        Just("naïve"),
+                        Just("日本語"),
+                        Just("🚀"),
+                        Just("a"),
+                        Just("z"),
+                        Just("100%"),
+                        Just("under_score"),
+                        Just("quote\"name"),
+                        Just("proj-2026"),
+                    ],
+                    1..=3
+                ).prop_map(|parts| parts.join("_")),
+                1 => "[a-zA-Z0-9._%-]{1,14}",
+            ]
+        }
+
+        fn arb_entries() -> impl Strategy<Value = Vec<Entry>> {
+            prop::collection::vec((arb_segment(), arb_segment(), any::<bool>()), 1..=20).prop_map(
+                |specs| {
+                    let mut out = Vec::with_capacity(specs.len());
+                    for (i, (dir_seg, name_seg, is_dir)) in specs.into_iter().enumerate() {
+                        let parent = format!("C:\\Users\\dabin\\{dir_seg}");
+                        let name = format!("{name_seg}_{i}");
+                        let path = format!("{parent}\\{name}");
+                        out.push(Entry {
+                            path,
+                            name,
+                            parent,
+                            size: if is_dir { 0 } else { (i as u64) * 10 + 1 },
+                            modified_ns: 1_700_000_000_000 + i as i64,
+                            is_dir,
+                        });
+                    }
+                    out
+                },
+            )
+        }
+
+        fn arb_adversarial_query() -> impl Strategy<Value = String> {
+            prop_oneof![
+                2 => prop::collection::vec(
+                    prop_oneof![
+                        Just("\""),
+                        Just("\"\"\""),
+                        Just("*"),
+                        Just("OR"),
+                        Just("AND"),
+                        Just("NOT"),
+                        Just("NEAR"),
+                        Just("^"),
+                        Just("-"),
+                        Just("("),
+                        Just(")"),
+                        Just(":"),
+                        Just("\0"),
+                        Just("abc\0def"),
+                        Just("a\0b"),
+                        Just("foo\"bar"),
+                        Just("café"),
+                        Just("cafe"),
+                        Just("é"),
+                        Just("e\u{0301}"),
+                        Just("\u{0301}"),
+                        Just("日本語"),
+                        Just("🚀"),
+                        Just("%"),
+                        Just("_"),
+                        Just("\\"),
+                        Just("100%"),
+                        Just("under_score"),
+                        Just("a"),
+                        Just("ab"),
+                        Just("alpha"),
+                        Just("report"),
+                    ],
+                    1..=6
+                ).prop_map(|parts| parts.join(" ")),
+                1 => prop::collection::vec(
+                    prop_oneof![
+                        Just("a"),
+                        Just("b"),
+                        Just("alpha"),
+                        Just("café"),
+                        Just("0"),
+                        Just("1"),
+                        Just("2"),
+                        Just("3"),
+                    ],
+                    34..=42
+                ).prop_map(|parts| {
+                    parts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, p)| format!("{p}{idx}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }),
+                1 => (
+                    prop_oneof![Just("a"), Just("é"), Just("%"), Just("_"), Just("0")],
+                    prop_oneof![Just("alp"), Just("bet"), Just("caf"), Just("日本語")],
+                    prop_oneof![Just("report"), Just("proj"), Just("score"), Just("quote\"")],
+                ).prop_map(|(w1, w2, w3)| format!("{w1} {w2} {w3}")),
+                1 => any::<String>().prop_map(|s| s.chars().take(32).collect()),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 64,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_search_candidates_adversarial_fts_and_superset(
+                entries in arb_entries(),
+                query in arb_adversarial_query(),
+                limit in 0usize..=25,
+            ) {
+                let mut store = IndexStore::open_in_memory().expect("in-memory store");
+                let mut by_parent: std::collections::BTreeMap<String, Vec<Entry>> =
+                    std::collections::BTreeMap::new();
+                for entry in &entries {
+                    by_parent
+                        .entry(entry.parent.clone())
+                        .or_default()
+                        .push(entry.clone());
+                }
+                for (dir, rows) in &by_parent {
+                    store.rewrite_entries(dir, rows);
+                }
+
+                let bounded = store.search_candidates(&query, limit);
+                prop_assert!(
+                    bounded.is_ok(),
+                    "search_candidates failed for query `{:?}`: {:?}",
+                    query,
+                    bounded.err()
+                );
+                let bounded = bounded.unwrap();
+                prop_assert!(bounded.len() <= limit);
+                let bounded_paths: HashSet<&str> =
+                    bounded.iter().map(|e| e.path.as_str()).collect();
+                prop_assert_eq!(bounded_paths.len(), bounded.len(), "duplicate paths returned");
+
+                let full_limit = entries.len();
+                let full = store.search_candidates(&query, full_limit);
+                prop_assert!(
+                    full.is_ok(),
+                    "full search_candidates failed for query `{:?}`: {:?}",
+                    query,
+                    full.err()
+                );
+                let full = full.unwrap();
+                let full_paths: HashSet<&str> = full.iter().map(|e| e.path.as_str()).collect();
+                prop_assert_eq!(full_paths.len(), full.len(), "duplicate paths in full results");
+
+                let words: Vec<String> = query
+                    .split_whitespace()
+                    .map(fold)
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let allow_path = query.trim().chars().count() >= 3;
+
+                if words.is_empty() {
+                    prop_assert!(full.is_empty());
+                } else {
+                    for entry in &entries {
+                        let name_folded = fold(&entry.name);
+                        let path_folded = fold(&entry.path);
+                        let expected_hit = words.iter().all(|w| name_folded.contains(w))
+                            || (allow_path && words.iter().all(|w| path_folded.contains(w)));
+                        if expected_hit {
+                            prop_assert!(
+                                full_paths.contains(entry.path.as_str()),
+                                "missing expected match `{}` for query `{:?}` (words={:?})",
+                                entry.path,
+                                query,
+                                words
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 48,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_search_candidates_plus_search_matches_full_scan(
+                entries in arb_entries(),
+                query in arb_adversarial_query(),
+                limit in 0usize..=25,
+            ) {
+                let home = Path::new("C:\\Users\\dabin");
+                let mut store = IndexStore::open_in_memory().expect("in-memory store");
+                let mut by_parent: std::collections::BTreeMap<String, Vec<Entry>> =
+                    std::collections::BTreeMap::new();
+                for entry in &entries {
+                    by_parent
+                        .entry(entry.parent.clone())
+                        .or_default()
+                        .push(entry.clone());
+                }
+                for (dir, rows) in &by_parent {
+                    store.rewrite_entries(dir, rows);
+                }
+
+                let candidates = store
+                    .search_candidates(&query, entries.len())
+                    .expect("candidates must not error");
+                let via_store = crate::search::search(&candidates, &query, home, limit);
+                let via_scan = crate::search::search(&entries, &query, home, limit);
+                prop_assert_eq!(
+                    via_store,
+                    via_scan,
+                    "store+search diverged from full-scan search for query `{:?}`",
+                    query
+                );
+            }
+        }
     }
 }

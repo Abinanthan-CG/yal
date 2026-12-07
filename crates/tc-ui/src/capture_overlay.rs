@@ -195,7 +195,8 @@ fn sample_snapshot_rgb(snapshot: &OverlaySnapshot, x: i32, y: i32) -> Option<[u8
         .checked_mul(snapshot.width as usize)?
         .checked_add(ux as usize)?
         .checked_mul(4)?;
-    let px = snapshot.bgra.get(offset..offset + 4)?;
+    let end = offset.checked_add(4)?;
+    let px = snapshot.bgra.get(offset..end)?;
     Some([px[2], px[1], px[0]])
 }
 
@@ -377,11 +378,20 @@ fn trim_trailing_zeros(text: &str) -> String {
 }
 
 fn clamp_range(value: f32, lo: f32, hi: f32) -> f32 {
-    if hi <= lo {
-        lo
-    } else {
-        value.clamp(lo, hi)
+    if !lo.is_finite() {
+        return if hi.is_finite() { hi } else { 0.0 };
     }
+    if !hi.is_finite() || hi <= lo {
+        return lo;
+    }
+    if !value.is_finite() {
+        return if value.is_infinite() && value.is_sign_positive() {
+            hi
+        } else {
+            lo
+        };
+    }
+    value.clamp(lo, hi)
 }
 
 fn normalize_selection_rect(
@@ -448,6 +458,14 @@ fn step_zoom_cells(current: i32, wheel_delta: i16) -> i32 {
     }
 }
 
+fn sanitize_extent(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(1.0, 1e7)
+    } else {
+        1.0
+    }
+}
+
 fn place_loupe_and_pill(
     cursor: (i32, i32),
     monitor: MonitorBounds,
@@ -455,8 +473,8 @@ fn place_loupe_and_pill(
 ) -> LoupePlacement {
     let r = LOUPE_RADIUS;
     let diam = r * 2.0;
-    let pill_w = pill_size.0.max(1.0);
-    let pill_h = pill_size.1.max(1.0);
+    let pill_w = sanitize_extent(pill_size.0);
+    let pill_h = sanitize_extent(pill_size.1);
     let total_h = diam + LOUPE_PILL_GAP + pill_h;
 
     let ml = monitor.left as f32;
@@ -508,8 +526,8 @@ fn place_selection_badge(
     monitor: MonitorBounds,
     badge_size: (f32, f32),
 ) -> RectF {
-    let bw = badge_size.0.max(1.0);
-    let bh = badge_size.1.max(1.0);
+    let bw = sanitize_extent(badge_size.0);
+    let bh = sanitize_extent(badge_size.1);
     let gap = 8.0_f32;
     let margin = 8.0_f32;
 
@@ -2442,5 +2460,251 @@ mod tests {
             bgra: vec![0; 12],
         };
         assert!(validate_snapshot(&bad_len).is_err());
+
+        let overflow_end = OverlaySnapshot {
+            origin_x: 0,
+            origin_y: 0,
+            width: u32::MAX,
+            height: 0x4000_0001,
+            bgra: Vec::new(),
+        };
+        assert_eq!(
+            sample_snapshot_rgb(&overflow_end, 0x3FFF_FFFF, 0x4000_0000),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_extreme_i32() -> impl Strategy<Value = i32> {
+        prop_oneof![
+            4 => -4_000i32..=4_000i32,
+            1 => Just(0i32),
+            1 => Just(i32::MIN),
+            1 => Just(i32::MAX),
+            2 => any::<i32>(),
+        ]
+    }
+
+    fn arb_extreme_u32() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            4 => 0u32..=4_000u32,
+            1 => Just(0u32),
+            1 => Just(MIN_SELECTION_PX.saturating_sub(1)),
+            1 => Just(MIN_SELECTION_PX),
+            1 => Just(i32::MAX as u32),
+            1 => Just(u32::MAX),
+            2 => any::<u32>(),
+        ]
+    }
+
+    fn arb_wild_f32() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            4 => -1_000.0f32..=1_000.0f32,
+            2 => any::<f32>(),
+            1 => Just(0.0f32),
+            1 => Just(-0.0f32),
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(f32::NEG_INFINITY),
+            1 => Just(f32::MAX),
+            1 => Just(f32::MIN),
+            1 => Just(f32::MIN_POSITIVE),
+        ]
+    }
+
+    fn arb_monitor_bounds() -> impl Strategy<Value = MonitorBounds> {
+        (
+            arb_extreme_i32(),
+            arb_extreme_i32(),
+            arb_extreme_i32(),
+            arb_extreme_i32(),
+        )
+            .prop_map(|(left, top, right, bottom)| MonitorBounds {
+                left,
+                top,
+                right,
+                bottom,
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn normalize_selection_rect_and_ocr_validity_hold_for_extreme_inputs(
+            sx in arb_extreme_i32(),
+            sy in arb_extreme_i32(),
+            ex in arb_extreme_i32(),
+            ey in arb_extreme_i32(),
+            max_w in arb_extreme_u32(),
+            max_h in arb_extreme_u32(),
+        ) {
+            let fwd = normalize_selection_rect((sx, sy), (ex, ey), max_w, max_h);
+            let rev = normalize_selection_rect((ex, ey), (sx, sy), max_w, max_h);
+            prop_assert_eq!(fwd, rev);
+            prop_assert!(fwd.x >= 0);
+            prop_assert!(fwd.y >= 0);
+            prop_assert!(u64::from(fwd.x as u32) + u64::from(fwd.width) <= u64::from(max_w));
+            prop_assert!(u64::from(fwd.y as u32) + u64::from(fwd.height) <= u64::from(max_h));
+            prop_assert_eq!(
+                is_valid_ocr_selection(fwd),
+                fwd.width >= MIN_SELECTION_PX && fwd.height >= MIN_SELECTION_PX
+            );
+            if max_w < MIN_SELECTION_PX || max_h < MIN_SELECTION_PX {
+                prop_assert!(!is_valid_ocr_selection(fwd));
+            }
+        }
+
+        #[test]
+        fn nudge_pixel_always_stays_in_bounds(
+            px in arb_extreme_i32(),
+            py in arb_extreme_i32(),
+            dx in arb_extreme_i32(),
+            dy in arb_extreme_i32(),
+            width in arb_extreme_u32(),
+            height in arb_extreme_u32(),
+        ) {
+            let (nx, ny) = nudge_pixel((px, py), dx, dy, width, height);
+            prop_assert!(nx >= 0);
+            prop_assert!(ny >= 0);
+            if width > 0 {
+                prop_assert!((nx as u32) < width);
+            } else {
+                prop_assert_eq!(nx, 0);
+            }
+            if height > 0 {
+                prop_assert!((ny as u32) < height);
+            } else {
+                prop_assert_eq!(ny, 0);
+            }
+        }
+
+        #[test]
+        fn place_loupe_and_pill_never_panics_and_produces_finite_geometry(
+            cx in arb_extreme_i32(),
+            cy in arb_extreme_i32(),
+            monitor in arb_monitor_bounds(),
+            pill_w in arb_wild_f32(),
+            pill_h in arb_wild_f32(),
+        ) {
+            let placed = place_loupe_and_pill((cx, cy), monitor, (pill_w, pill_h));
+            prop_assert!(placed.loupe_center.0.is_finite());
+            prop_assert!(placed.loupe_center.1.is_finite());
+            prop_assert!(placed.loupe_radius.is_finite() && placed.loupe_radius > 0.0);
+            prop_assert!(placed.pill_rect.left.is_finite());
+            prop_assert!(placed.pill_rect.top.is_finite());
+            prop_assert!(placed.pill_rect.right.is_finite());
+            prop_assert!(placed.pill_rect.bottom.is_finite());
+            prop_assert!(placed.pill_rect.left <= placed.pill_rect.right);
+            prop_assert!(placed.pill_rect.top <= placed.pill_rect.bottom);
+        }
+
+        #[test]
+        fn place_loupe_and_pill_stays_inside_fitting_monitor(
+            mon_l in -10_000i32..=10_000i32,
+            mon_t in -10_000i32..=10_000i32,
+            mon_w in 400i32..=4_000i32,
+            mon_h in 400i32..=4_000i32,
+            cur_x in -15_000i32..=15_000i32,
+            cur_y in -15_000i32..=15_000i32,
+            pill_w in 1.0f32..=360.0f32,
+            pill_h in 1.0f32..=180.0f32,
+        ) {
+            let monitor = MonitorBounds {
+                left: mon_l,
+                top: mon_t,
+                right: mon_l + mon_w,
+                bottom: mon_t + mon_h,
+            };
+            let diam = LOUPE_RADIUS * 2.0;
+            let m = MONITOR_EDGE_MARGIN;
+            let placed = place_loupe_and_pill((cur_x, cur_y), monitor, (pill_w, pill_h));
+            let (lx, ly) = placed.loupe_center;
+            let r = placed.loupe_radius;
+            let ml = monitor.left as f32 + m;
+            let mt = monitor.top as f32 + m;
+            let mr = monitor.right as f32 - m;
+            let mb = monitor.bottom as f32 - m;
+
+            if (mon_w as f32) >= diam.max(pill_w) + 2.0 * m
+                && (mon_h as f32) >= diam + LOUPE_PILL_GAP + pill_h + 2.0 * m
+            {
+                prop_assert!(lx - r >= ml - 0.01);
+                prop_assert!(lx + r <= mr + 0.01);
+                prop_assert!(ly - r >= mt - 0.01);
+                prop_assert!(ly + r <= mb + 0.01);
+                prop_assert!(placed.pill_rect.left >= ml - 0.01);
+                prop_assert!(placed.pill_rect.right <= mr + 0.01);
+                prop_assert!(placed.pill_rect.top >= mt - 0.01);
+                prop_assert!(placed.pill_rect.bottom <= mb + 0.01);
+            }
+        }
+
+        #[test]
+        fn place_selection_badge_is_finite_and_clamped_within_fitting_monitor(
+            sel_x in arb_extreme_i32(),
+            sel_y in arb_extreme_i32(),
+            sel_w in arb_extreme_u32(),
+            sel_h in arb_extreme_u32(),
+            monitor in arb_monitor_bounds(),
+            badge_w in arb_wild_f32(),
+            badge_h in arb_wild_f32(),
+        ) {
+            let sel = SelectionRect {
+                x: sel_x,
+                y: sel_y,
+                width: sel_w,
+                height: sel_h,
+            };
+            let rect = place_selection_badge(sel, monitor, (badge_w, badge_h));
+            prop_assert!(rect.left.is_finite());
+            prop_assert!(rect.top.is_finite());
+            prop_assert!(rect.right.is_finite());
+            prop_assert!(rect.bottom.is_finite());
+            prop_assert!(rect.left <= rect.right);
+            prop_assert!(rect.top <= rect.bottom);
+        }
+
+        #[test]
+        fn place_selection_badge_stays_inside_fitting_monitor(
+            mon_l in -10_000i32..=10_000i32,
+            mon_t in -10_000i32..=10_000i32,
+            mon_w in 250i32..=4_000i32,
+            mon_h in 100i32..=4_000i32,
+            sel_x in -15_000i32..=15_000i32,
+            sel_y in -15_000i32..=15_000i32,
+            sel_w in 0u32..=4_000u32,
+            sel_h in 0u32..=4_000u32,
+            badge_w in 1.0f32..=220.0f32,
+            badge_h in 1.0f32..=80.0f32,
+        ) {
+            let monitor = MonitorBounds {
+                left: mon_l,
+                top: mon_t,
+                right: mon_l + mon_w,
+                bottom: mon_t + mon_h,
+            };
+            let sel = SelectionRect {
+                x: sel_x,
+                y: sel_y,
+                width: sel_w,
+                height: sel_h,
+            };
+            let rect = place_selection_badge(sel, monitor, (badge_w, badge_h));
+            let margin = 8.0f32;
+            prop_assert!(rect.left >= monitor.left as f32 + margin - 0.01);
+            prop_assert!(rect.right <= monitor.right as f32 - margin + 0.01);
+            prop_assert!(rect.top >= monitor.top as f32 + margin - 0.01);
+            prop_assert!(rect.bottom <= monitor.bottom as f32 - margin + 0.01);
+        }
     }
 }

@@ -257,7 +257,7 @@ fn eval_mixed_sum_terms(
         }
     }
 
-    if !saw_distinct {
+    if !saw_distinct || !total.is_finite() {
         return None;
     }
     Some((total, anchor_curr?))

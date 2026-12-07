@@ -1883,4 +1883,54 @@ mod icon_validation_tests {
         };
         assert!(validate_icon_bitmap(&pitch_overflow).is_none());
     }
+
+    use proptest::prelude::*;
+
+    fn arb_icon_dim() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            2 => Just(0u32),
+            6 => 1u32..=64u32,
+            1 => Just(u32::MAX / 4),
+            1 => Just((u32::MAX / 4) + 1),
+            1 => Just(u32::MAX),
+            2 => any::<u32>(),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn validate_icon_bitmap_checks_dimensions_overflow_and_buffer_len(
+            width in arb_icon_dim(),
+            height in arb_icon_dim(),
+            buf_len in 0usize..=1024usize,
+        ) {
+            let image = IconBitmap {
+                width,
+                height,
+                premultiplied_rgba: vec![0u8; buf_len],
+            };
+            let result = validate_icon_bitmap(&image);
+            let expected_pitch = width.checked_mul(4);
+            let expected_needed =
+                expected_pitch.and_then(|p| (height as usize).checked_mul(p as usize));
+            let should_accept = width > 0
+                && height > 0
+                && expected_needed.is_some_and(|needed| needed <= buf_len);
+
+            if should_accept {
+                let (size, pitch) = result.expect("valid icon dimensions and buffer length");
+                prop_assert_eq!(size.width, width);
+                prop_assert_eq!(size.height, height);
+                prop_assert_eq!(pitch, expected_pitch.unwrap());
+            } else {
+                prop_assert!(result.is_none());
+            }
+        }
+    }
 }

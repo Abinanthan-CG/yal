@@ -48,14 +48,21 @@ pub fn zeroize_u16_slice(buf: &mut [u16]) {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-/// Securely zero the backing UTF-8 buffer of a [`String`] and clear its length.
+/// Securely zero the backing UTF-8 buffer (including spare capacity) of a [`String`]
+/// and clear its length.
 pub fn zeroize_string(s: &mut String) {
-    // SAFETY: Zeroing all bytes (`0x00`) produces valid UTF-8 NUL bytes, and we
-    // immediately clear the string afterwards.
+    // SAFETY: `as_mut_vec` exposes the underlying buffer; we volatile-zero all
+    // initialized bytes and all spare capacity slots (`MaybeUninit<u8>`) before
+    // resetting `len` to 0, leaving a valid empty UTF-8 string.
     unsafe {
-        zeroize_bytes(s.as_bytes_mut());
+        let vec = s.as_mut_vec();
+        zeroize_bytes(vec.as_mut_slice());
+        for slot in vec.spare_capacity_mut() {
+            std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        vec.clear();
     }
-    s.clear();
 }
 
 /// RAII guard that removes a temporary file on drop unless explicitly dismissed
@@ -353,13 +360,22 @@ mod tests {
     #[test]
     fn zeroize_helpers_and_temp_file_guard_wipe_secret_material_and_orphans() {
         let mut secret_str = "sk-live-super-secret-key".to_string();
-        let ptr = secret_str.as_ptr();
-        let len = secret_str.len();
+        let old_addr = secret_str.as_ptr() as usize;
+        let old_cap = secret_str.capacity();
         zeroize_string(&mut secret_str);
         assert!(secret_str.is_empty());
-        // Verify the underlying capacity bytes were zeroed in place.
-        let raw_slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-        assert!(raw_slice.iter().all(|&b| b == 0));
+        assert_eq!(secret_str.capacity(), old_cap);
+        assert_eq!(secret_str.as_ptr() as usize, old_addr);
+        // Verify the underlying capacity bytes were zeroed in place using a fresh borrow
+        // obtained after `zeroize_string` returns.
+        let all_zero = unsafe {
+            secret_str
+                .as_mut_vec()
+                .spare_capacity_mut()
+                .iter()
+                .all(|slot| slot.assume_init_read() == 0)
+        };
+        assert!(all_zero);
 
         let mut wide_buf: Vec<u16> = "secret-utf16".encode_utf16().collect();
         zeroize_u16_slice(&mut wide_buf);
@@ -383,5 +399,68 @@ mod tests {
         }
         assert!(kept_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 256,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_zeroize_wipes_bytes_u16s_and_strings(
+                mut bytes in proptest::collection::vec(any::<u8>(), 0..=256),
+                mut words in proptest::collection::vec(any::<u16>(), 0..=256),
+                text in proptest::collection::vec(any::<char>(), 0..=128)
+                    .prop_map(|cs| cs.into_iter().collect::<String>()),
+                extra_cap in 0usize..=64,
+                truncate_chars in 0usize..=64,
+            ) {
+                let bytes_len = bytes.len();
+                zeroize_bytes(&mut bytes);
+                prop_assert_eq!(bytes.len(), bytes_len);
+                prop_assert!(bytes.iter().all(|&b| b == 0));
+
+                let words_len = words.len();
+                zeroize_u16_slice(&mut words);
+                prop_assert_eq!(words.len(), words_len);
+                prop_assert!(words.iter().all(|&w| w == 0));
+
+                // Exercise both full strings and strings with residual non-zero tails
+                // in spare capacity (after reserving extra capacity and/or truncating).
+                let mut s = String::with_capacity(text.len() + extra_cap);
+                s.push_str(&text);
+                let byte_cut = s
+                    .char_indices()
+                    .nth(truncate_chars)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(s.len());
+                s.truncate(byte_cut);
+
+                let cap = s.capacity();
+                let old_addr = s.as_ptr() as usize;
+                zeroize_string(&mut s);
+                prop_assert!(s.is_empty());
+                prop_assert_eq!(s.capacity(), cap);
+                prop_assert_eq!(s.as_ptr() as usize, old_addr);
+
+                // SAFETY: `zeroize_string` volatile-wrote `0u8` across `0..cap`, and
+                // `clear()` preserves the allocation without freeing or moving it.
+                // Re-borrowing via `as_mut_vec().spare_capacity_mut()` after the mutable
+                // call preserves valid pointer provenance.
+                let all_zero = unsafe {
+                    s.as_mut_vec()
+                        .spare_capacity_mut()
+                        .iter()
+                        .all(|slot| slot.assume_init_read() == 0)
+                };
+                prop_assert!(all_zero);
+            }
+        }
     }
 }

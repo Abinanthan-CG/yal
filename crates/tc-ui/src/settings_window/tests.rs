@@ -178,3 +178,341 @@ fn inline_edit_slots_resolve_focus_hits_for_translate_providers() {
         }
     }
 }
+
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn assert_rect_in_bounds(rect: DipRect, vp: DipRect, content_height: f32, ctx: &str) {
+        assert!(
+            rect.left.is_finite()
+                && rect.top.is_finite()
+                && rect.right.is_finite()
+                && rect.bottom.is_finite(),
+            "{ctx}: non-finite rect {rect:?}"
+        );
+        assert!(
+            rect.left <= rect.right && rect.top <= rect.bottom,
+            "{ctx}: inverted rect {rect:?}"
+        );
+        assert!(
+            rect.left >= vp.left && rect.right <= vp.right,
+            "{ctx}: rect {rect:?} escaped viewport X ({}..={})",
+            vp.left,
+            vp.right
+        );
+        assert!(
+            rect.top >= 0.0 && rect.bottom <= content_height,
+            "{ctx}: rect {rect:?} escaped content Y (0.0..={content_height})"
+        );
+    }
+
+    fn assert_layout_rects_valid(layout: &ContentLayout) {
+        let vp = SettingsViewState::viewport_rect();
+        assert!(
+            layout.content_height.is_finite() && layout.content_height >= vp.height(),
+            "invalid content_height: {}",
+            layout.content_height
+        );
+        for (i, (rect, _)) in layout.hits.iter().enumerate() {
+            assert_rect_in_bounds(*rect, vp, layout.content_height, &format!("hits[{i}]"));
+        }
+        for (i, slot) in layout.edit_slots.iter().enumerate() {
+            assert_rect_in_bounds(
+                slot.rect,
+                vp,
+                layout.content_height,
+                &format!("edit_slots[{i}]"),
+            );
+        }
+        for (i, block) in layout.blocks.iter().enumerate() {
+            match block {
+                SettingsBlock::SectionHeader { rect, .. } => {
+                    assert_rect_in_bounds(
+                        *rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].header"),
+                    );
+                }
+                SettingsBlock::CardFrame { rect, rows } => {
+                    assert_rect_in_bounds(
+                        *rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].card"),
+                    );
+                    for (r_idx, row) in rows.iter().enumerate() {
+                        assert_rect_in_bounds(
+                            row.rect,
+                            vp,
+                            layout.content_height,
+                            &format!("block[{i}].row[{r_idx}]"),
+                        );
+                        for ctrl in &row.controls {
+                            match ctrl {
+                                ControlVisual::ToggleSwitch { rect, .. }
+                                | ControlVisual::PillButton { rect, .. }
+                                | ControlVisual::Badge { rect, .. } => {
+                                    assert_rect_in_bounds(
+                                        *rect,
+                                        vp,
+                                        layout.content_height,
+                                        &format!("block[{i}].ctrl"),
+                                    );
+                                }
+                                ControlVisual::Segmented { outer, options } => {
+                                    assert_rect_in_bounds(
+                                        *outer,
+                                        vp,
+                                        layout.content_height,
+                                        &format!("block[{i}].seg"),
+                                    );
+                                    for (_, sr, _, _) in options {
+                                        assert_rect_in_bounds(
+                                            *sr,
+                                            vp,
+                                            layout.content_height,
+                                            &format!("block[{i}].seg_opt"),
+                                        );
+                                    }
+                                }
+                                ControlVisual::HotkeyRecorder {
+                                    keycap_rect,
+                                    clear_rect,
+                                    ..
+                                } => {
+                                    assert_rect_in_bounds(
+                                        *keycap_rect,
+                                        vp,
+                                        layout.content_height,
+                                        &format!("block[{i}].keycap"),
+                                    );
+                                    if let Some(cr) = clear_rect {
+                                        assert_rect_in_bounds(
+                                            *cr,
+                                            vp,
+                                            layout.content_height,
+                                            &format!("block[{i}].clear"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SettingsBlock::ThemeSwatchGrid { card_rect, cards } => {
+                    assert_rect_in_bounds(
+                        *card_rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].theme_grid"),
+                    );
+                    for (_, cr, _) in cards {
+                        assert_rect_in_bounds(
+                            *cr,
+                            vp,
+                            layout.content_height,
+                            &format!("block[{i}].theme_card"),
+                        );
+                    }
+                }
+                SettingsBlock::WindowModeCards {
+                    card_rect,
+                    compact_rect,
+                    expanded_rect,
+                    ..
+                } => {
+                    assert_rect_in_bounds(
+                        *card_rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].mode_card"),
+                    );
+                    assert_rect_in_bounds(
+                        *compact_rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].compact"),
+                    );
+                    assert_rect_in_bounds(
+                        *expanded_rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].expanded"),
+                    );
+                }
+                SettingsBlock::InlineInputCard { card_rect, rows } => {
+                    assert_rect_in_bounds(
+                        *card_rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].inline_card"),
+                    );
+                    for row in rows {
+                        assert_rect_in_bounds(
+                            row.rect,
+                            vp,
+                            layout.content_height,
+                            &format!("block[{i}].inline_row"),
+                        );
+                        assert_rect_in_bounds(
+                            row.edit_slot.rect,
+                            vp,
+                            layout.content_height,
+                            &format!("block[{i}].inline_edit"),
+                        );
+                        for (_, br, _, _, _) in &row.buttons {
+                            assert_rect_in_bounds(
+                                *br,
+                                vp,
+                                layout.content_height,
+                                &format!("block[{i}].inline_btn"),
+                            );
+                        }
+                    }
+                }
+                SettingsBlock::AboutCard { card_rect, .. } => {
+                    assert_rect_in_bounds(
+                        *card_rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].about"),
+                    );
+                }
+                SettingsBlock::EmptySearch { rect, .. } => {
+                    assert_rect_in_bounds(
+                        *rect,
+                        vp,
+                        layout.content_height,
+                        &format!("block[{i}].empty_search"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn arb_f32_edge() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            4 => 0.0_f32..=960.0_f32,
+            2 => -1000.0_f32..=2000.0_f32,
+            1 => -1e12_f32..=1e12_f32,
+            1 => Just(0.0_f32),
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(f32::NEG_INFINITY),
+        ]
+    }
+
+    #[derive(Clone, Debug)]
+    enum SettingsOp {
+        SelectCategory(usize),
+        SetSearchQuery(String),
+        SetTranslateProvider(u8),
+        ResizeActionHotkeys(Vec<(String, String)>),
+        SetScrollOffset(f32),
+        ClampScroll,
+        HitTest(f32, f32),
+        ToggleRecording(u8),
+    }
+
+    fn arb_settings_op() -> impl Strategy<Value = SettingsOp> {
+        prop_oneof![
+            (0usize..SettingsCategory::ALL.len()).prop_map(SettingsOp::SelectCategory),
+            prop_oneof![
+                Just(String::new()),
+                Just("deepl".to_string()),
+                Just("openai".to_string()),
+                Just("theme".to_string()),
+                Just("hotkey".to_string()),
+                any::<String>(),
+            ]
+            .prop_map(SettingsOp::SetSearchQuery),
+            (0u8..3).prop_map(SettingsOp::SetTranslateProvider),
+            prop::collection::vec((".{0,20}", ".{0,16}"), 0..=20)
+                .prop_map(SettingsOp::ResizeActionHotkeys),
+            arb_f32_edge().prop_map(SettingsOp::SetScrollOffset),
+            Just(SettingsOp::ClampScroll),
+            (arb_f32_edge(), arb_f32_edge()).prop_map(|(x, y)| SettingsOp::HitTest(x, y)),
+            (0u8..3).prop_map(SettingsOp::ToggleRecording),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 256,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn stateful_settings_view_state_preserves_layout_and_scroll_invariants(
+            ops in prop::collection::vec(arb_settings_op(), 1..=32),
+        ) {
+            let mut st = SettingsViewState::new(SettingsSnapshot::default());
+            let mut layout = st.build_content_layout();
+            assert_layout_rects_valid(&layout);
+
+            for op in ops {
+                match op {
+                    SettingsOp::SelectCategory(idx) => {
+                        st.category = SettingsCategory::ALL[idx];
+                        layout = st.build_content_layout();
+                        assert_layout_rects_valid(&layout);
+                    }
+                    SettingsOp::SetSearchQuery(q) => {
+                        st.search_query = q;
+                        layout = st.build_content_layout();
+                        assert_layout_rects_valid(&layout);
+                    }
+                    SettingsOp::SetTranslateProvider(kind) => {
+                        st.snapshot.translate_provider = match kind {
+                            0 => "Google".to_string(),
+                            1 => "DeepL".to_string(),
+                            _ => "OpenAI-Compatible".to_string(),
+                        };
+                        layout = st.build_content_layout();
+                        assert_layout_rects_valid(&layout);
+                    }
+                    SettingsOp::ResizeActionHotkeys(entries) => {
+                        st.snapshot.action_hotkeys = entries
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (label, shortcut))| ActionHotkeyEntry {
+                                entry_id: format!("cmd:{i}"),
+                                label,
+                                shortcut,
+                            })
+                            .collect();
+                        layout = st.build_content_layout();
+                        assert_layout_rects_valid(&layout);
+                    }
+                    SettingsOp::SetScrollOffset(offset) => {
+                        st.scroll_offset = offset;
+                    }
+                    SettingsOp::ClampScroll => {
+                        st.clamp_scroll(&layout);
+                        let max_scroll = st.max_scroll(&layout);
+                        prop_assert!(st.scroll_offset.is_finite());
+                        prop_assert!(st.scroll_offset >= 0.0 && st.scroll_offset <= max_scroll);
+                    }
+                    SettingsOp::HitTest(x, y) => {
+                        let _ = st.hit_test(x, y, &layout);
+                    }
+                    SettingsOp::ToggleRecording(mode) => {
+                        st.recording = match mode {
+                            0 => None,
+                            1 => Some(SettingsRecordingTarget::Launcher),
+                            _ => Some(SettingsRecordingTarget::Command {
+                                entry_id: "cmd:0".to_string(),
+                                label: "Command 0".to_string(),
+                            }),
+                        };
+                        layout = st.build_content_layout();
+                        assert_layout_rects_valid(&layout);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -398,16 +398,40 @@ pub fn sample_block_colors(
     x1: f32,
     y1: f32,
 ) -> ([u8; 3], [u8; 3]) {
-    let w = snapshot.width as i32;
-    let h = snapshot.height as i32;
+    let (Ok(w), Ok(h)) = (
+        i32::try_from(snapshot.width),
+        i32::try_from(snapshot.height),
+    ) else {
+        return ([24, 24, 28], [248, 250, 252]);
+    };
     if w <= 0 || h <= 0 {
         return ([24, 24, 28], [248, 250, 252]);
     }
 
-    let left = (x0.floor() as i32 - 2).clamp(0, w - 1);
-    let top = (y0.floor() as i32 - 2).clamp(0, h - 1);
-    let right = (x1.ceil() as i32 + 2).clamp(left, w - 1);
-    let bottom = (y1.ceil() as i32 + 2).clamp(top, h - 1);
+    let floor_i32 = |v: f32| -> i32 {
+        if v.is_nan() {
+            0
+        } else {
+            v.floor() as i32
+        }
+    };
+    let ceil_i32 = |v: f32| -> i32 {
+        if v.is_nan() {
+            0
+        } else {
+            v.ceil() as i32
+        }
+    };
+
+    let x0_i = floor_i32(x0);
+    let y0_i = floor_i32(y0);
+    let x1_i = ceil_i32(x1);
+    let y1_i = ceil_i32(y1);
+
+    let left = x0_i.saturating_sub(2).clamp(0, w - 1);
+    let top = y0_i.saturating_sub(2).clamp(0, h - 1);
+    let right = x1_i.saturating_add(2).clamp(left, w - 1);
+    let bottom = y1_i.saturating_add(2).clamp(top, h - 1);
 
     let mut rs = Vec::new();
     let mut gs = Vec::new();
@@ -427,22 +451,28 @@ pub fn sample_block_colors(
     while x <= right {
         sample_push(x, top);
         sample_push(x, bottom);
-        x += step_x;
+        match x.checked_add(step_x) {
+            Some(next) => x = next,
+            None => break,
+        }
     }
-    let mut y = top + step_y;
+    let mut y = top.saturating_add(step_y);
     while y < bottom {
         sample_push(left, y);
         sample_push(right, y);
-        y += step_y;
+        match y.checked_add(step_y) {
+            Some(next) => y = next,
+            None => break,
+        }
     }
 
     let bg = [median_u8(&mut rs), median_u8(&mut gs), median_u8(&mut bs)];
 
     // Look for the strongest contrasting interior pixel (typical glyph color).
-    let in_l = (x0.floor() as i32).clamp(0, w - 1);
-    let in_t = (y0.floor() as i32).clamp(0, h - 1);
-    let in_r = (x1.ceil() as i32).clamp(in_l, w - 1);
-    let in_b = (y1.ceil() as i32).clamp(in_t, h - 1);
+    let in_l = x0_i.clamp(0, w - 1);
+    let in_t = y0_i.clamp(0, h - 1);
+    let in_r = x1_i.clamp(in_l, w - 1);
+    let in_b = y1_i.clamp(in_t, h - 1);
     let ix_step = ((in_r - in_l) / 24).max(1);
     let iy_step = ((in_b - in_t) / 14).max(1);
 
@@ -459,9 +489,15 @@ pub fn sample_block_colors(
                     best_fg = Some(rgb);
                 }
             }
-            ix += ix_step;
+            match ix.checked_add(ix_step) {
+                Some(next) => ix = next,
+                None => break,
+            }
         }
-        iy += iy_step;
+        match iy.checked_add(iy_step) {
+            Some(next) => iy = next,
+            None => break,
+        }
     }
 
     let fg = match best_fg {
@@ -2145,16 +2181,46 @@ fn fit_block_layout(
 }
 
 fn expand_pill_rect(orig: RectF, target_w: f32, target_h: f32, monitor: RectF) -> RectF {
-    let min_l = monitor.left + 4.0;
-    let max_r = (monitor.right - 4.0).max(min_l + 20.0);
-    let min_t = monitor.top + 4.0;
-    let max_b = (monitor.bottom - 4.0).max(min_t + 16.0);
+    let safe_coord = |v: f32, fallback: f32| -> f32 {
+        if v.is_finite() {
+            v.clamp(-1e7, 1e7)
+        } else {
+            fallback
+        }
+    };
+    let mon_l = safe_coord(monitor.left, 0.0);
+    let mon_t = safe_coord(monitor.top, 0.0);
+    let mon_r = safe_coord(monitor.right, mon_l + 28.0);
+    let mon_b = safe_coord(monitor.bottom, mon_t + 24.0);
 
-    let w = target_w.min(max_r - min_l);
-    let h = target_h.min(max_b - min_t);
+    let min_l = mon_l + 4.0;
+    let max_r = (mon_r - 4.0).max(min_l + 20.0);
+    let min_t = mon_t + 4.0;
+    let max_b = (mon_b - 4.0).max(min_t + 16.0);
 
-    let left = orig.left.clamp(min_l, (max_r - w).max(min_l));
-    let top = orig.top.clamp(min_t, (max_b - h).max(min_t));
+    let safe_w = if target_w.is_finite() {
+        target_w.max(0.0)
+    } else if target_w.is_infinite() && target_w.is_sign_positive() {
+        max_r - min_l
+    } else {
+        0.0
+    };
+    let safe_h = if target_h.is_finite() {
+        target_h.max(0.0)
+    } else if target_h.is_infinite() && target_h.is_sign_positive() {
+        max_b - min_t
+    } else {
+        0.0
+    };
+
+    let w = safe_w.min(max_r - min_l);
+    let h = safe_h.min(max_b - min_t);
+
+    let orig_l = if orig.left.is_nan() { min_l } else { orig.left };
+    let orig_t = if orig.top.is_nan() { min_t } else { orig.top };
+
+    let left = orig_l.clamp(min_l, (max_r - w).max(min_l));
+    let top = orig_t.clamp(min_t, (max_b - h).max(min_t));
     RectF {
         left,
         top,
@@ -2589,5 +2655,207 @@ mod tests {
         );
         assert!(normalize_initial_selection((10, 10, 4, 20), &snap).is_none());
         assert!(normalize_initial_selection((1000, 1000, 50, 50), &snap).is_none());
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_extreme_i32() -> impl Strategy<Value = i32> {
+        prop_oneof![
+            4 => -4_000i32..=4_000i32,
+            1 => Just(0i32),
+            1 => Just(i32::MIN),
+            1 => Just(i32::MAX),
+            2 => any::<i32>(),
+        ]
+    }
+
+    fn arb_extreme_u32() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            4 => 0u32..=2_000u32,
+            1 => Just(0u32),
+            1 => Just(MIN_SELECTION_PX.saturating_sub(1)),
+            1 => Just(MIN_SELECTION_PX),
+            1 => Just(i32::MAX as u32),
+            1 => Just(u32::MAX),
+            2 => any::<u32>(),
+        ]
+    }
+
+    fn arb_extreme_f32() -> impl Strategy<Value = f32> {
+        prop_oneof![
+            4 => -4_000.0f32..=4_000.0f32,
+            2 => any::<f32>(),
+            1 => Just(0.0f32),
+            1 => Just(-0.0f32),
+            1 => Just(f32::NAN),
+            1 => Just(f32::INFINITY),
+            1 => Just(f32::NEG_INFINITY),
+            1 => Just(f32::MAX),
+            1 => Just(f32::MIN),
+            1 => Just(f32::MIN_POSITIVE),
+        ]
+    }
+
+    fn arb_rect_f() -> impl Strategy<Value = RectF> {
+        (
+            arb_extreme_f32(),
+            arb_extreme_f32(),
+            arb_extreme_f32(),
+            arb_extreme_f32(),
+        )
+            .prop_map(|(left, top, right, bottom)| RectF {
+                left,
+                top,
+                right,
+                bottom,
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 512,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn normalize_selection_clamps_within_snapshot_bounds(
+            origin_x in arb_extreme_i32(),
+            origin_y in arb_extreme_i32(),
+            snap_w in arb_extreme_u32(),
+            snap_h in arb_extreme_u32(),
+            sx in arb_extreme_i32(),
+            sy in arb_extreme_i32(),
+            ex in arb_extreme_i32(),
+            ey in arb_extreme_i32(),
+        ) {
+            let snap = OverlaySnapshot {
+                origin_x,
+                origin_y,
+                width: snap_w,
+                height: snap_h,
+                bgra: Vec::new(),
+            };
+            let fwd = normalize_selection((sx, sy), (ex, ey), &snap);
+            let rev = normalize_selection((ex, ey), (sx, sy), &snap);
+            prop_assert_eq!(fwd, rev);
+            prop_assert!(fwd.x >= 0);
+            prop_assert!(fwd.y >= 0);
+            prop_assert!(u64::from(fwd.x as u32) + u64::from(fwd.width) <= u64::from(snap_w));
+            prop_assert!(u64::from(fwd.y as u32) + u64::from(fwd.height) <= u64::from(snap_h));
+        }
+
+        #[test]
+        fn normalize_initial_selection_respects_min_size_and_bounds(
+            origin_x in arb_extreme_i32(),
+            origin_y in arb_extreme_i32(),
+            snap_w in arb_extreme_u32(),
+            snap_h in arb_extreme_u32(),
+            sx in arb_extreme_i32(),
+            sy in arb_extreme_i32(),
+            sw in arb_extreme_u32(),
+            sh in arb_extreme_u32(),
+        ) {
+            let snap = OverlaySnapshot {
+                origin_x,
+                origin_y,
+                width: snap_w,
+                height: snap_h,
+                bgra: Vec::new(),
+            };
+            let res = normalize_initial_selection((sx, sy, sw, sh), &snap);
+            if snap_w < MIN_SELECTION_PX || snap_h < MIN_SELECTION_PX {
+                prop_assert!(res.is_none());
+            }
+            if let Some(rect) = res {
+                prop_assert!(rect.width >= MIN_SELECTION_PX);
+                prop_assert!(rect.height >= MIN_SELECTION_PX);
+                prop_assert!(rect.x >= 0);
+                prop_assert!(rect.y >= 0);
+                prop_assert!(u64::from(rect.x as u32) + u64::from(rect.width) <= u64::from(snap_w));
+                prop_assert!(u64::from(rect.y as u32) + u64::from(rect.height) <= u64::from(snap_h));
+            }
+        }
+
+        #[test]
+        fn expand_pill_rect_is_always_finite_and_ordered(
+            orig in arb_rect_f(),
+            target_w in arb_extreme_f32(),
+            target_h in arb_extreme_f32(),
+            monitor in arb_rect_f(),
+        ) {
+            let out = expand_pill_rect(orig, target_w, target_h, monitor);
+            prop_assert!(out.left.is_finite());
+            prop_assert!(out.top.is_finite());
+            prop_assert!(out.right.is_finite());
+            prop_assert!(out.bottom.is_finite());
+            prop_assert!(out.left <= out.right);
+            prop_assert!(out.top <= out.bottom);
+        }
+
+        #[test]
+        fn expand_pill_rect_stays_within_valid_monitor(
+            mon_l in -10_000.0f32..=10_000.0f32,
+            mon_t in -10_000.0f32..=10_000.0f32,
+            mon_w in 40.0f32..=4_000.0f32,
+            mon_h in 40.0f32..=4_000.0f32,
+            orig in arb_rect_f(),
+            target_w in arb_extreme_f32(),
+            target_h in arb_extreme_f32(),
+        ) {
+            let monitor = RectF {
+                left: mon_l,
+                top: mon_t,
+                right: mon_l + mon_w,
+                bottom: mon_t + mon_h,
+            };
+            let out = expand_pill_rect(orig, target_w, target_h, monitor);
+            prop_assert!(out.left >= monitor.left + 4.0 - 1e-2);
+            prop_assert!(out.right <= monitor.right - 4.0 + 1e-2);
+            prop_assert!(out.top >= monitor.top + 4.0 - 1e-2);
+            prop_assert!(out.bottom <= monitor.bottom - 4.0 + 1e-2);
+            prop_assert!(out.left <= out.right);
+            prop_assert!(out.top <= out.bottom);
+        }
+
+        #[test]
+        fn sample_block_colors_never_panics_on_extreme_coords_and_dims(
+            origin_x in arb_extreme_i32(),
+            origin_y in arb_extreme_i32(),
+            snap_w in prop_oneof![
+                5 => 0u32..=32u32,
+                1 => Just(i32::MAX as u32),
+                1 => Just(u32::MAX),
+            ],
+            snap_h in prop_oneof![
+                5 => 0u32..=32u32,
+                1 => Just(i32::MAX as u32),
+                1 => Just(u32::MAX),
+            ],
+            fill_byte in any::<u8>(),
+            x0 in arb_extreme_f32(),
+            y0 in arb_extreme_f32(),
+            x1 in arb_extreme_f32(),
+            y1 in arb_extreme_f32(),
+        ) {
+            let bgra = if snap_w <= 32 && snap_h <= 32 {
+                vec![fill_byte; (snap_w as usize) * (snap_h as usize) * 4]
+            } else {
+                Vec::new()
+            };
+            let snap = OverlaySnapshot {
+                origin_x,
+                origin_y,
+                width: snap_w,
+                height: snap_h,
+                bgra,
+            };
+            let (bg, fg) = sample_block_colors(&snap, x0, y0, x1, y1);
+            prop_assert!(wcag_contrast_ratio(bg, fg) >= 4.0);
+        }
     }
 }

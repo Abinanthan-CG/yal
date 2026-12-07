@@ -648,6 +648,9 @@ fn expression_conversion(
         return Ok(None);
     }
     let amount = unit.told_in(value.amount, &target);
+    if !amount.is_finite() {
+        return Ok(None);
+    }
     Ok(Some(CalcResult::with_badges(
         expression_text(source, catalog),
         "Expression",
@@ -847,7 +850,7 @@ fn try_eval_variables_or_ans(
                             .next()
                             .unwrap_or(copy_text.as_str())
                             .replace(',', "");
-                        if num_token.parse::<f64>().is_ok() {
+                        if num_token.parse::<f64>().is_ok_and(|v| v.is_finite()) {
                             env.retain(|(k, _)| !k.eq_ignore_ascii_case(var_name));
                             env.push((var_name.to_ascii_lowercase(), num_token));
                             if is_last {
