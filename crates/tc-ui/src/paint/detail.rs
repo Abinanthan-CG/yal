@@ -685,11 +685,18 @@ impl Renderer {
         }
 
         // Thin overlay vertical scrollbar when text overflows the viewport.
-        if detail_state.max_scroll() > 1.0 {
+        let max_scroll = detail_state.max_scroll();
+        if max_scroll > 1.0 {
             let track_top = clip_t + 4.0;
             let track_bottom = (clip_b - 4.0).max(track_top);
-            let track_h = track_bottom - track_top;
-            if track_h > 12.0 {
+            if let Some((thumb_top, thumb_h)) = compute_detail_scrollbar_thumb(
+                track_top,
+                track_bottom,
+                detail_state.viewport_height(),
+                detail_state.content_height,
+                detail_state.scroll_offset,
+                max_scroll,
+            ) {
                 let bar_left = (clip_r - 7.0).max(clip_l);
                 let bar_right = (clip_r - 3.5).max(bar_left + 1.0);
                 let track_rr = D2D1_ROUNDED_RECT {
@@ -707,12 +714,6 @@ impl Renderer {
                         self.target.FillRoundedRectangle(&track_rr, &track_brush);
                     }
                 }
-                let ratio = (detail_state.viewport_height() / detail_state.content_height.max(1.0))
-                    .clamp(0.12, 1.0);
-                let thumb_h = (track_h * ratio).clamp(18.0, track_h);
-                let progress =
-                    (detail_state.scroll_offset / detail_state.max_scroll()).clamp(0.0, 1.0);
-                let thumb_top = track_top + progress * (track_h - thumb_h);
                 let thumb_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: bar_left,
@@ -979,4 +980,81 @@ pub(super) fn looks_like_code_or_mono(text: &str) -> bool {
         }
     }
     total >= 12 && (punct as f32 / total as f32) >= 0.14
+}
+
+/// Computes `(thumb_top, thumb_h)` for the detail pane's vertical scrollbar track,
+/// or returns `None` when the track is shorter than `18.0` DIP or inputs are non-finite.
+pub(super) fn compute_detail_scrollbar_thumb(
+    track_top: f32,
+    track_bottom: f32,
+    viewport_height: f32,
+    content_height: f32,
+    scroll_offset: f32,
+    max_scroll: f32,
+) -> Option<(f32, f32)> {
+    let track_h = track_bottom - track_top;
+    if !track_h.is_finite() || track_h < 18.0 || !max_scroll.is_finite() || max_scroll <= 1.0 {
+        return None;
+    }
+    let safe_vp = if viewport_height.is_finite() {
+        viewport_height.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_content = if content_height.is_finite() {
+        content_height.max(1.0)
+    } else {
+        1.0
+    };
+    let ratio = (safe_vp / safe_content).clamp(0.12, 1.0);
+    let min_thumb = 18.0_f32.min(track_h);
+    let thumb_h = (track_h * ratio).clamp(min_thumb, track_h);
+    let raw_progress = if scroll_offset.is_finite() {
+        scroll_offset / max_scroll
+    } else {
+        0.0
+    };
+    let progress = raw_progress.clamp(0.0, 1.0);
+    let thumb_top = track_top + progress * (track_h - thumb_h);
+    Some((thumb_top, thumb_h))
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+
+    #[test]
+    fn compute_detail_scrollbar_thumb_never_panics_on_short_tracks_or_nan() {
+        // Tracks shorter than 18.0 DIP (including the old 12.0..18.0 panic zone) return None cleanly.
+        for h in [0.0_f32, 5.0, 12.5, 15.0, 17.99] {
+            assert_eq!(
+                compute_detail_scrollbar_thumb(10.0, 10.0 + h, 100.0, 400.0, 20.0, 300.0),
+                None
+            );
+        }
+
+        // Tracks >= 18.0 DIP compute bounded thumb geometry without panicking.
+        for h in [18.0_f32, 18.5, 22.0, 25.0, 180.0] {
+            let (top, thumb_h) =
+                compute_detail_scrollbar_thumb(10.0, 10.0 + h, 20.0, 500.0, 250.0, 480.0)
+                    .expect("valid track >= 18.0 DIP");
+            assert!(thumb_h >= 18.0 && thumb_h <= h);
+            assert!(top >= 10.0 && top + thumb_h <= 10.0 + h + 1e-4);
+        }
+
+        // Zero content height, negative scroll offset, and NaN inputs never panic.
+        let (top0, h0) =
+            compute_detail_scrollbar_thumb(0.0, 100.0, 50.0, 0.0, -10.0, 50.0).unwrap();
+        assert_eq!(top0, 0.0);
+        assert_eq!(h0, 100.0);
+
+        assert_eq!(
+            compute_detail_scrollbar_thumb(0.0, f32::NAN, 50.0, 200.0, 10.0, 150.0),
+            None
+        );
+        assert_eq!(
+            compute_detail_scrollbar_thumb(0.0, 100.0, 50.0, 200.0, 10.0, f32::NAN),
+            None
+        );
+    }
 }

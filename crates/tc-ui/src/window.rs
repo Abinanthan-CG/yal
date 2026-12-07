@@ -43,25 +43,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_OEM_COMMA, VK_P, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
-    ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT,
-    ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HHOOK, HTCAPTION, HTCLIENT,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
-    SPI_GETHIGHCONTRAST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE,
-    WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
-    WM_CHAR, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, CallWindowProcW, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RemovePropW, SendMessageW, SetCursor, SetForegroundWindow, SetPropW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW,
+    CS_DBLCLKS, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_WANTRETURN,
+    GWLP_USERDATA, GWLP_WNDPROC, HHOOK, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IDC_IBEAM, MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_REMOVE, SPI_GETHIGHCONTRAST,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WH_MOUSE_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
     WM_NCCREATE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT, WM_PAINT, WM_RBUTTONDOWN,
     WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTEXT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
+    WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -142,34 +143,36 @@ unsafe extern "system" fn outside_click_mouse_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 {
-        let msg = wparam.0 as u32;
-        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
-            let hwnd_raw = OUTSIDE_CLICK_HWND.with(Cell::get);
-            if hwnd_raw != 0 {
-                let hwnd = HWND(hwnd_raw as *mut c_void);
-                if IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() {
-                    let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-                    let mut rect = RECT::default();
-                    if GetWindowRect(hwnd, &mut rect).is_ok() {
-                        let pt = info.pt;
-                        let inside = pt.x >= rect.left
-                            && pt.x < rect.right
-                            && pt.y >= rect.top
-                            && pt.y < rect.bottom;
-                        if !inside {
-                            let _ = PostMessageW(
-                                Some(hwnd),
-                                WM_APP_OUTSIDE_CLICK,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                let hwnd_raw = OUTSIDE_CLICK_HWND.with(Cell::get);
+                if hwnd_raw != 0 {
+                    let hwnd = HWND(hwnd_raw as *mut c_void);
+                    if IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() {
+                        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                        let mut rect = RECT::default();
+                        if GetWindowRect(hwnd, &mut rect).is_ok() {
+                            let pt = info.pt;
+                            let inside = pt.x >= rect.left
+                                && pt.x < rect.right
+                                && pt.y >= rect.top
+                                && pt.y < rect.bottom;
+                            if !inside {
+                                let _ = PostMessageW(
+                                    Some(hwnd),
+                                    WM_APP_OUTSIDE_CLICK,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-    }
+    }));
     CallNextHookEx(None, code, wparam, lparam)
 }
 
@@ -605,6 +608,7 @@ impl Palette {
 impl Drop for Palette {
     fn drop(&mut self) {
         unsafe {
+            uninstall_outside_click_hook();
             if !self.state.is_null() {
                 let edit = (*self.state).edit;
                 let edit_proc = (*self.state).edit_proc;
@@ -620,6 +624,11 @@ impl Drop for Palette {
                     let _ = SetWindowLongPtrW(editor_edit, GWLP_WNDPROC, editor_edit_proc);
                 }
                 if !self.hwnd.0.is_null() && IsWindow(Some(self.hwnd)).as_bool() {
+                    if (*self.state).loader_timer_active {
+                        let _ = KillTimer(Some(self.hwnd), LOADER_TIMER_ID);
+                        (*self.state).loader_timer_active = false;
+                    }
+                    let _ = RemovePropW(self.hwnd, w!("YalExcludeFg"));
                     let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(self.hwnd);
                 }
@@ -633,6 +642,18 @@ impl Drop for Palette {
 }
 
 unsafe extern "system" fn window_procedure(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        window_procedure_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
+}
+
+unsafe fn window_procedure_inner(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
@@ -2022,6 +2043,18 @@ unsafe extern "system" fn edit_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        edit_procedure_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
+}
+
+unsafe fn edit_procedure_inner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let parent = GetParent(hwnd).unwrap_or_default();
     let pointer = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut State;
 
@@ -2202,9 +2235,11 @@ unsafe extern "system" fn edit_procedure(
     }
 
     if edit_proc != 0 {
-        let original: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
-            std::mem::transmute(edit_proc);
-        return original(hwnd, message, wparam, lparam);
+        let prev_proc: WNDPROC = Some(std::mem::transmute::<
+            isize,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        >(edit_proc));
+        return CallWindowProcW(prev_proc, hwnd, message, wparam, lparam);
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
 }
@@ -2212,6 +2247,18 @@ unsafe extern "system" fn edit_procedure(
 /// Subclassed multi-line `EDIT` control for the native text editor surface:
 /// handles `Ctrl+Enter` / `Ctrl+S` (plus `Shift` for Save As New), `Ctrl+A`, and `Esc`.
 unsafe extern "system" fn editor_edit_procedure(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        editor_edit_procedure_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
+}
+
+unsafe fn editor_edit_procedure_inner(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
@@ -2258,9 +2305,11 @@ unsafe extern "system" fn editor_edit_procedure(
     }
 
     if editor_proc != 0 {
-        let original: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
-            std::mem::transmute(editor_proc);
-        return original(hwnd, message, wparam, lparam);
+        let prev_proc: WNDPROC = Some(std::mem::transmute::<
+            isize,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        >(editor_proc));
+        return CallWindowProcW(prev_proc, hwnd, message, wparam, lparam);
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
 }

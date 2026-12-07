@@ -237,13 +237,42 @@ pub fn configured_openai_model(settings: &impl Settings) -> String {
 }
 
 /// Snapshot of translation configuration passed to the background Lens worker.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TranslateConfig {
     pub provider: TranslateProvider,
     pub deepl_api_key: Option<String>,
     pub openai_base_url: String,
     pub openai_model: String,
     pub openai_api_key: Option<String>,
+}
+
+impl std::fmt::Debug for TranslateConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslateConfig")
+            .field("provider", &self.provider)
+            .field(
+                "deepl_api_key",
+                &self.deepl_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("openai_base_url", &self.openai_base_url)
+            .field("openai_model", &self.openai_model)
+            .field(
+                "openai_api_key",
+                &self.openai_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for TranslateConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.deepl_api_key {
+            tc_platform_win::secrets::zeroize_string(key);
+        }
+        if let Some(ref mut key) = self.openai_api_key {
+            tc_platform_win::secrets::zeroize_string(key);
+        }
+    }
 }
 
 impl TranslateConfig {
@@ -693,5 +722,22 @@ mod tests {
         assert_eq!(next.code, "es");
         assert_eq!(configured_target_language(&settings).code, "es");
         assert_eq!(set_target_language(&settings, "ta").label, "Tamil");
+    }
+
+    #[test]
+    fn translate_config_debug_redacts_api_keys() {
+        let deepl_secret = "deepl-super-secret-key-9999:fx";
+        let openai_secret = "sk-proj-openai-super-secret-8888";
+        let cfg = TranslateConfig {
+            provider: TranslateProvider::DeepL,
+            deepl_api_key: Some(deepl_secret.to_string()),
+            openai_base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
+            openai_model: DEFAULT_OPENAI_MODEL.to_string(),
+            openai_api_key: Some(openai_secret.to_string()),
+        };
+        let formatted = format!("{cfg:?}");
+        assert!(!formatted.contains(deepl_secret));
+        assert!(!formatted.contains(openai_secret));
+        assert!(formatted.contains("[REDACTED]"));
     }
 }

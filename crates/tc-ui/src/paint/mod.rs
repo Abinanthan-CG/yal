@@ -524,6 +524,7 @@ impl Renderer {
         if let Some(existing) = self.bitmaps.get(key) {
             return Some(existing.clone());
         }
+        let (size, pitch) = validate_icon_bitmap(image)?;
         if self.bitmaps.len() >= MAX_CACHED_BITMAPS {
             self.bitmaps.clear();
         }
@@ -535,11 +536,6 @@ impl Renderer {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        let size = D2D_SIZE_U {
-            width: image.width,
-            height: image.height,
-        };
-        let pitch = image.width.saturating_mul(4);
         let bitmap = unsafe {
             self.target
                 .CreateBitmap(
@@ -1821,4 +1817,70 @@ pub(crate) fn build_launch_ring_geometry_scaled(
     };
 
     (ring, arrow)
+}
+
+/// Validates an [`IconBitmap`]'s dimensions and premultiplied RGBA buffer length
+/// before passing its raw pointer to Direct2D `CreateBitmap`, returning `(D2D_SIZE_U, pitch)`.
+pub(crate) fn validate_icon_bitmap(image: &IconBitmap) -> Option<(D2D_SIZE_U, u32)> {
+    if image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let pitch = image.width.checked_mul(4)?;
+    let needed = (image.height as usize).checked_mul(pitch as usize)?;
+    if image.premultiplied_rgba.len() < needed {
+        return None;
+    }
+    Some((
+        D2D_SIZE_U {
+            width: image.width,
+            height: image.height,
+        },
+        pitch,
+    ))
+}
+
+#[cfg(test)]
+mod icon_validation_tests {
+    use super::*;
+
+    #[test]
+    fn validate_icon_bitmap_rejects_zero_dims_overflow_and_truncated_buffers() {
+        let valid = IconBitmap {
+            width: 16,
+            height: 16,
+            premultiplied_rgba: vec![0u8; 16 * 16 * 4],
+        };
+        let (size, pitch) = validate_icon_bitmap(&valid).expect("valid 16x16 icon");
+        assert_eq!(size.width, 16);
+        assert_eq!(size.height, 16);
+        assert_eq!(pitch, 64);
+
+        let zero_w = IconBitmap {
+            width: 0,
+            height: 16,
+            premultiplied_rgba: vec![0u8; 64],
+        };
+        assert!(validate_icon_bitmap(&zero_w).is_none());
+
+        let zero_h = IconBitmap {
+            width: 16,
+            height: 0,
+            premultiplied_rgba: vec![0u8; 64],
+        };
+        assert!(validate_icon_bitmap(&zero_h).is_none());
+
+        let truncated = IconBitmap {
+            width: 16,
+            height: 16,
+            premultiplied_rgba: vec![0u8; 16 * 16 * 4 - 1],
+        };
+        assert!(validate_icon_bitmap(&truncated).is_none());
+
+        let pitch_overflow = IconBitmap {
+            width: (u32::MAX / 4) + 1,
+            height: 1,
+            premultiplied_rgba: vec![0u8; 64],
+        };
+        assert!(validate_icon_bitmap(&pitch_overflow).is_none());
+    }
 }

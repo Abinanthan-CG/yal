@@ -110,6 +110,8 @@ pub enum CaptureResult {
 }
 
 const MIN_SELECTION_PX: u32 = 6;
+const D2DERR_RECREATE_TARGET_HRESULT: windows::core::HRESULT =
+    windows::core::HRESULT(0x8899_000C_u32 as i32);
 const LOUPE_RADIUS: f32 = 74.0;
 const LOUPE_OFFSET: f32 = 24.0;
 const LOUPE_PILL_GAP: f32 = 10.0;
@@ -874,7 +876,7 @@ pub fn run_capture_overlay(
             // SAFETY: Single-threaded ownership of `state_ptr` on the overlay UI thread.
             unsafe {
                 (*state_ptr).graphics = Some(graphics);
-                paint_overlay(&*state_ptr);
+                paint_overlay(&mut *state_ptr);
             }
         }
         Err(err) => {
@@ -1097,6 +1099,18 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        overlay_wnd_proc_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
+}
+
+unsafe fn overlay_wnd_proc_inner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if message == WM_NCCREATE {
         let create = &*(lparam.0 as *const CREATESTRUCTW);
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -1251,7 +1265,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            paint_overlay(&*state_ptr);
+            paint_overlay(&mut *state_ptr);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -1370,12 +1384,12 @@ fn measure_text_width(layout: &IDWriteTextLayout) -> f32 {
     }
 }
 
-fn paint_overlay(state: &OverlayState) {
+fn paint_overlay(state: &mut OverlayState) {
     let Some(gfx) = state.graphics.as_ref() else {
         return;
     };
     // SAFETY: `state.snapshot` remains live for the full synchronous overlay duration.
-    let snap = unsafe { state.snapshot() };
+    let snap = unsafe { &*state.snapshot };
     let full_rect = D2D_RECT_F {
         left: 0.0,
         top: 0.0,
@@ -1420,8 +1434,21 @@ fn paint_overlay(state: &OverlayState) {
     }
 
     // SAFETY: Matches `BeginDraw` above.
-    unsafe {
-        let _ = gfx.target.EndDraw(None, None);
+    let recreate = unsafe {
+        matches!(
+            gfx.target.EndDraw(None, None),
+            Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT
+        )
+    };
+    if recreate {
+        state.graphics = None;
+        if let Ok(fresh) = OverlayGraphics::new(state.hwnd, snap) {
+            state.graphics = Some(fresh);
+            // SAFETY: Invalidating the live overlay HWND schedules an immediate recovery paint.
+            unsafe {
+                let _ = InvalidateRect(Some(state.hwnd), None, false);
+            }
+        }
     }
 }
 

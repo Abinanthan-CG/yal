@@ -400,3 +400,54 @@ fn a_disabled_snippet_cannot_be_reached() {
     );
     assert_eq!(result.text, "[{snippet:Child}]");
 }
+
+#[test]
+fn extreme_date_offsets_do_not_panic_and_leave_date_unshifted() {
+    for token in [
+        "{date offset=\"+3000000000000000h\"}",
+        "{date offset=\"+200000000000000d\"}",
+        "{date offset=\"+200000000000000000m\"}",
+        "{date offset=\"+9223372036854775807M\"}",
+        "{date offset=\"+9223372036854775807y\"}",
+    ] {
+        assert_eq!(expand(token).text, "Jul 24, 2026");
+    }
+}
+
+#[test]
+fn grapheme_merging_across_nested_snippet_boundary_never_underflows_cursor_offset() {
+    let accent = StoredSnippet::for_content(
+        "/tmp/accent.md",
+        Snippet::new("Accent", "\u{0301}{cursor}"),
+        "\u{0301}{cursor}",
+    );
+    let parent_accent = StoredSnippet::for_content(
+        "/tmp/parent_accent.md",
+        Snippet::new("ParentAccent", "e{snippet:Accent}"),
+        "e{snippet:Accent}",
+    );
+    let res_accent = SnippetTemplateEngine::expand(
+        &parent_accent,
+        &[accent, parent_accent.clone()],
+        &context(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(res_accent.text, "e\u{0301}");
+    assert_eq!(res_accent.cursor_offset_from_end, Some(0));
+
+    let lf =
+        StoredSnippet::for_content("/tmp/lf.md", Snippet::new("LF", "\n{cursor}"), "\n{cursor}");
+    let parent_crlf = StoredSnippet::for_content(
+        "/tmp/parent_crlf.md",
+        Snippet::new("ParentCRLF", "\r{snippet:LF}"),
+        "\r{snippet:LF}",
+    );
+    let res_crlf = SnippetTemplateEngine::expand(
+        &parent_crlf,
+        &[lf, parent_crlf.clone()],
+        &context(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(res_crlf.text, "\r\n");
+    assert_eq!(res_crlf.cursor_offset_from_end, Some(0));
+}

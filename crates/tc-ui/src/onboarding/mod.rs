@@ -47,12 +47,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, CREATESTRUCTW, GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
-    WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, RemovePropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, CREATESTRUCTW, GWLP_USERDATA, HTCAPTION, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::theme::Theme;
@@ -631,6 +631,18 @@ unsafe extern "system" fn wizard_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wizard_wnd_proc_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
+}
+
+unsafe fn wizard_wnd_proc_inner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if message == WM_NCCREATE {
         let create = &*(lparam.0 as *const CREATESTRUCTW);
         let state_ptr = create.lpCreateParams as *mut WizardState;
@@ -1043,6 +1055,7 @@ unsafe extern "system" fn wizard_wnd_proc(
                 let _ = emit_event(hwnd, OnboardingEvent::Finished(OnboardingOutcome::Skipped));
             }
 
+            let _ = RemovePropW(hwnd, w!("YalExcludeFg"));
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut WizardState;
             if !raw.is_null() {
                 (*raw).freed_by_destroy.set(true);

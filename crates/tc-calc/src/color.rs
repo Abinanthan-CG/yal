@@ -29,11 +29,18 @@ impl Rgba {
     }
 
     fn clamped(self) -> Self {
+        let clamp01 = |v: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         Self {
-            r: self.r.clamp(0.0, 1.0),
-            g: self.g.clamp(0.0, 1.0),
-            b: self.b.clamp(0.0, 1.0),
-            a: self.a.clamp(0.0, 1.0),
+            r: clamp01(self.r),
+            g: clamp01(self.g),
+            b: clamp01(self.b),
+            a: clamp01(self.a),
         }
     }
 
@@ -635,7 +642,15 @@ fn parse_angle_deg(s: &str) -> Option<f64> {
     } else {
         parse_number(&t)?
     };
-    Some(deg.rem_euclid(360.0))
+    if !deg.is_finite() {
+        return None;
+    }
+    let wrapped = deg.rem_euclid(360.0);
+    if wrapped.is_finite() {
+        Some(wrapped)
+    } else {
+        None
+    }
 }
 
 fn fmt_f(v: f64, decimals: usize) -> String {
@@ -1325,5 +1340,23 @@ mod tests {
         assert!(evaluate("#zzzzzz").is_none());
         assert!(evaluate("rgb(300, 0, 0)").is_none());
         assert!(evaluate("notacolor(1, 2, 3)").is_none());
+        assert!(evaluate("oklch(0.5, 0.2, 1e308turn) as oklab").is_none());
+        assert!(evaluate("oklch(0.5, 0.2, 1e308rad) as oklab").is_none());
+        let clamped_nan = Rgba {
+            r: f64::NAN,
+            g: f64::INFINITY,
+            b: f64::NEG_INFINITY,
+            a: 0.5,
+        }
+        .clamped();
+        assert_eq!(
+            clamped_nan,
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5
+            }
+        );
     }
 }

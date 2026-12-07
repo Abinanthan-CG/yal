@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW, LoadImageW, PostMessageW,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, IsWindow, LoadIconW, LoadImageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA,
     HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
@@ -237,8 +237,13 @@ fn run_tray_thread(
             DispatchMessageW(&msg);
         }
 
-        // Window is already destroyed (NIM_DELETE ran in WM_DESTROY and
-        // GWLP_USERDATA was cleared in WM_NCDESTROY). Free state and icon.
+        if IsWindow(Some(hwnd)).as_bool() {
+            remove_notify_icon(hwnd);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+
+        // Window is now guaranteed destroyed and GWLP_USERDATA is cleared. Free state and icon.
         let boxed = Box::from_raw(state_ptr);
         if boxed.owns_icon && !boxed.icon.is_invalid() {
             let _ = DestroyIcon(boxed.icon);
@@ -344,6 +349,13 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tray_wnd_proc_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
+}
+
+unsafe fn tray_wnd_proc_inner(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if message == WM_NCCREATE {
         let create = &*(lparam.0 as *const CREATESTRUCTW);
         let state = create.lpCreateParams as *mut TrayState;
@@ -373,8 +385,14 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 WM_RBUTTONUP => {
                     if let Some(action) = show_context_menu(hwnd) {
-                        let _ = AllowSetForegroundWindow(ASFW_ANY);
-                        ((*ptr).on_action)(action);
+                        if IsWindow(Some(hwnd)).as_bool() {
+                            let fresh_ptr =
+                                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
+                            if !fresh_ptr.is_null() {
+                                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                                ((*fresh_ptr).on_action)(action);
+                            }
+                        }
                     }
                 }
                 _ => {}

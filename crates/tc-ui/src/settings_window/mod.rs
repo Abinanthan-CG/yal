@@ -388,6 +388,13 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        settings_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn settings_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
@@ -1083,6 +1090,18 @@ unsafe extern "system" fn settings_edit_subclass(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        settings_edit_subclass_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn settings_edit_subclass_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let parent = GetParent(hwnd).unwrap_or_default();
     let (orig, role) = {
         let ptr = get_state_ptr(parent);
@@ -1316,17 +1335,29 @@ unsafe fn sync_inline_edits(hwnd: HWND, reseed_values: bool) {
     place_or_hide(model_edit, model_slot, Some(&model_seed), false);
 }
 
+pub(crate) fn zeroize_u16_slice(buf: &mut [u16]) {
+    for word in buf {
+        // SAFETY: `word` is a valid mutable reference inside `buf`; volatile write
+        // prevents the compiler from eliding the wipe before heap deallocation.
+        unsafe {
+            std::ptr::write_volatile(word, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 unsafe fn set_edit_text(edit: HWND, text: &str) {
     if edit.0.is_null() {
         return;
     }
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let _ = SendMessageW(
         edit,
         WM_SETTEXT,
         Some(WPARAM(0)),
         Some(LPARAM(wide.as_ptr() as isize)),
     );
+    zeroize_u16_slice(&mut wide);
 }
 
 unsafe fn read_edit_text(edit: HWND) -> String {
@@ -1338,8 +1369,10 @@ unsafe fn read_edit_text(edit: HWND) -> String {
         return String::new();
     }
     let mut buf = vec![0u16; len + 1];
-    let n = GetWindowTextW(edit, &mut buf).max(0) as usize;
-    String::from_utf16_lossy(&buf[..n])
+    let n = (GetWindowTextW(edit, &mut buf).max(0) as usize).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..n]);
+    zeroize_u16_slice(&mut buf);
+    text
 }
 
 fn create_settings_edit_font(dpi: u32) -> HFONT {
@@ -1410,4 +1443,17 @@ fn pack_colorref(c: crate::theme::Color) -> COLORREF {
     let g = (c.green.clamp(0.0, 1.0) * 255.0).round() as u32;
     let b = (c.blue.clamp(0.0, 1.0) * 255.0).round() as u32;
     COLORREF(r | (g << 8) | (b << 16))
+}
+
+#[cfg(test)]
+mod secret_hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn zeroize_u16_slice_wipes_utf16_secret_buffer_in_place() {
+        let mut buf: Vec<u16> = "sk-proj-secret-api-key-12345".encode_utf16().collect();
+        assert!(buf.iter().any(|&w| w != 0));
+        zeroize_u16_slice(&mut buf);
+        assert!(buf.iter().all(|&w| w == 0));
+    }
 }

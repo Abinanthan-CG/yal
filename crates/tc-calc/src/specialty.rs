@@ -666,10 +666,13 @@ fn eval_transfer_time(raw: &str) -> Option<CalcResult> {
 
     let bits = parse_data_bits(size_part.trim())?;
     let bps = parse_bitrate_bps(speed_part.trim())?;
-    if bps <= 0.0 {
+    if !bits.is_finite() || !bps.is_finite() || bits < 0.0 || bps <= 0.0 {
         return None;
     }
     let seconds = bits / bps;
+    if !seconds.is_finite() {
+        return None;
+    }
     let display = format_timespan_seconds(seconds);
     let mut card = CalcResult::with_badges(
         raw.to_string(),
@@ -804,13 +807,13 @@ fn parse_pace_expr(s: &str) -> Option<(f64, bool)> {
         return None;
     }
     let (m_str, s_str) = parts[0].split_once(':')?;
-    let mins = m_str.parse::<f64>().ok()?;
-    let secs = s_str.parse::<f64>().ok()?;
+    let mins = parse_finite_f64(m_str)?;
+    let secs = parse_finite_f64(s_str)?;
     if mins < 0.0 || !(0.0..60.0).contains(&secs) {
         return None;
     }
     let total = mins + secs / 60.0;
-    if total <= 0.0 {
+    if !total.is_finite() || total <= 0.0 {
         return None;
     }
     let is_mile = match parts[1] {
@@ -853,10 +856,13 @@ fn eval_pitch(raw: &str) -> Option<CalcResult> {
 
     if matches!(rhs, "note" | "pitch") {
         let (freq, unit) = parse_qty_unit(lhs)?;
-        if !matches!(unit, "hz" | "hertz") || freq <= 0.0 {
+        if !matches!(unit, "hz" | "hertz") || !freq.is_finite() || freq <= 0.0 {
             return None;
         }
         let midi_f = 69.0 + 12.0 * (freq / 440.0).log2();
+        if !midi_f.is_finite() {
+            return None;
+        }
         let midi = midi_f.round() as i32;
         if !(0..=127).contains(&midi) {
             return None;
@@ -947,9 +953,12 @@ fn eval_physical_constants(raw: &str) -> Option<CalcResult> {
         let mult = if mult_str.trim().is_empty() {
             1.0
         } else {
-            mult_str.trim().parse::<f64>().ok()?
+            parse_finite_f64(mult_str.trim())?
         };
         let seconds = (mult * AU_M) / C_MPS;
+        if !seconds.is_finite() {
+            return None;
+        }
         let (val, sym) = match target {
             "s" | "sec" | "secs" | "second" | "seconds" => (seconds, "s"),
             "min" | "mins" | "minute" | "minutes" => (seconds / 60.0, "min"),
@@ -1183,16 +1192,19 @@ fn eval_prime_height(raw: &str) -> Option<CalcResult> {
     let lhs = lhs.trim();
 
     let prime_idx = lhs.find(['\'', '′'])?;
-    let feet = lhs[..prime_idx].trim().parse::<f64>().ok()?;
+    let feet = parse_finite_f64(lhs[..prime_idx].trim())?;
     let after = lhs[prime_idx + lhs[prime_idx..].chars().next()?.len_utf8()..].trim();
     let inches_str = after.trim_end_matches(['"', '″']).trim();
     let inches = if inches_str.is_empty() {
         0.0
     } else {
-        inches_str.parse::<f64>().ok()?
+        parse_finite_f64(inches_str)?
     };
 
     let meters = feet * 0.3048 + inches * 0.0254;
+    if !meters.is_finite() {
+        return None;
+    }
     let (val, sym, badge) = match target {
         "m" | "meter" | "meters" | "metre" | "metres" => (meters, "m", "Meters"),
         "cm" | "centimeter" | "centimeters" => (meters * 100.0, "cm", "Centimeters"),
@@ -1230,7 +1242,7 @@ fn eval_cooking(raw: &str) -> Option<CalcResult> {
     if parts.len() < 2 {
         return None;
     }
-    let (qty, src_unit, ing_start) = if let Ok(v) = parts[0].parse::<f64>() {
+    let (qty, src_unit, ing_start) = if let Some(v) = parse_finite_f64(parts[0]) {
         if parts.len() < 3 {
             return None;
         }
@@ -1414,7 +1426,7 @@ fn parse_major_currency_amount(s: &str) -> Option<f64> {
     let t = s.trim();
     for sym in ['$', '£', '€', '₹'] {
         if let Some(rest) = t.strip_prefix(sym) {
-            return rest.trim().replace(',', "").parse::<f64>().ok();
+            return parse_finite_f64(&rest.trim().replace(',', ""));
         }
     }
     let (v, u) = parse_qty_unit(t)?;
@@ -1489,14 +1501,15 @@ fn eval_fraction_forms(raw: &str) -> Option<CalcResult> {
 
 fn parse_simple_number_or_ratio(s: &str) -> Option<f64> {
     if let Some((a, b)) = s.split_once('/') {
-        let n = a.trim().parse::<f64>().ok()?;
-        let d = b.trim().parse::<f64>().ok()?;
+        let n = parse_finite_f64(a)?;
+        let d = parse_finite_f64(b)?;
         if d == 0.0 {
             return None;
         }
-        return Some(n / d);
+        let q = n / d;
+        return if q.is_finite() { Some(q) } else { None };
     }
-    s.trim().parse::<f64>().ok()
+    parse_finite_f64(s)
 }
 
 fn approximate_fraction(x: f64, max_den: u64) -> Option<(u64, u64)> {
@@ -1779,11 +1792,20 @@ fn split_connector(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn parse_finite_f64(s: &str) -> Option<f64> {
+    let v = s.trim().parse::<f64>().ok()?;
+    if v.is_finite() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 fn parse_qty_unit(s: &str) -> Option<(f64, &str)> {
     let t = s.trim();
     let parts: Vec<&str> = t.split_whitespace().collect();
     match parts.as_slice() {
-        [num, unit] => Some((num.replace(',', "").parse::<f64>().ok()?, *unit)),
+        [num, unit] => Some((parse_finite_f64(&num.replace(',', ""))?, *unit)),
         [attached] => split_attached(attached),
         _ => None,
     }
@@ -1794,7 +1816,7 @@ fn split_attached(s: &str) -> Option<(f64, &str)> {
     if idx == 0 {
         return None;
     }
-    let val = s[..idx].replace(',', "").parse::<f64>().ok()?;
+    let val = parse_finite_f64(&s[..idx].replace(',', ""))?;
     let unit = s[idx..].trim();
     if unit.is_empty() {
         None
@@ -1896,5 +1918,25 @@ mod tests {
         assert_eq!(disp("1 nibble in bits").as_deref(), Some("4 bit"));
         assert_eq!(disp("55h in workdays").as_deref(), Some("6.875 workdays"));
         assert!(disp("1 L/s in gpm").unwrap().starts_with("15.8503"));
+    }
+
+    #[test]
+    fn rejects_nan_and_infinite_inputs_in_specialty_evaluators() {
+        for query in [
+            "nan hz to note",
+            "inf hz to note",
+            "nan:00 min/km in km/h",
+            "5:nan min/km in km/h",
+            "nan km/h in min/km",
+            "transfer nan TB at 100 Mbps",
+            "transfer 1 TB at nan Mbps",
+            "nan inches in px at 72 ppi",
+            "2 inches in px at nan ppi",
+        ] {
+            assert!(
+                disp(query).is_none(),
+                "expected None for non-finite query `{query}`"
+            );
+        }
     }
 }

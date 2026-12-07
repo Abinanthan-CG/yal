@@ -762,9 +762,8 @@ impl ClipboardStore {
             Err(_) => return Vec::new(),
         };
         rows.into_iter()
-            .filter(|item| item.matches(query))
+            .filter(|item| !item.is_pinned() && item.matches(query))
             .take(SEARCH_LIMIT)
-            .filter(|item| !item.is_pinned())
             .collect()
     }
 
@@ -815,11 +814,13 @@ impl ClipboardStore {
     ///
     /// Upstream `ClipboardStore.trimWindow()`.
     fn trim_window(&mut self) {
-        if self.items.len() <= MEMORY_WINDOW {
-            return;
-        }
-        if let Some(index) = self.items.iter().rposition(|item| !item.is_pinned()) {
+        let mut unpinned = self.items.iter().filter(|item| !item.is_pinned()).count();
+        while unpinned > MEMORY_WINDOW {
+            let Some(index) = self.items.iter().rposition(|item| !item.is_pinned()) else {
+                break;
+            };
             self.items.remove(index);
+            unpinned -= 1;
         }
     }
 
@@ -869,10 +870,34 @@ impl ClipboardStore {
 
     /// Whether a path is inside the store's images directory.
     fn owns(&self, path: &str) -> bool {
-        match Path::new(path).strip_prefix(&self.images_dir) {
-            Ok(rest) => !rest.as_os_str().is_empty(),
-            Err(_) => false,
+        let candidate = Path::new(path);
+        let Ok(rest) = candidate.strip_prefix(&self.images_dir) else {
+            return false;
+        };
+        let mut has_normal = false;
+        for component in rest.components() {
+            match component {
+                std::path::Component::Normal(_) => has_normal = true,
+                _ => return false,
+            }
         }
+        if !has_normal {
+            return false;
+        }
+        let Ok(canon_dir) = std::fs::canonicalize(&self.images_dir) else {
+            return false;
+        };
+        if std::fs::symlink_metadata(candidate).is_ok() {
+            return std::fs::canonicalize(candidate)
+                .is_ok_and(|canon| canon != canon_dir && canon.starts_with(&canon_dir));
+        }
+        let Some(ancestor) = candidate
+            .ancestors()
+            .find(|a| std::fs::symlink_metadata(a).is_ok())
+        else {
+            return false;
+        };
+        std::fs::canonicalize(ancestor).is_ok_and(|canon_anc| canon_anc.starts_with(&canon_dir))
     }
 
     /// Delete an entry's blob, if this store owns it.

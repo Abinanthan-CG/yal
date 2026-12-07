@@ -176,8 +176,13 @@ impl Formatter {
             .unwrap_or((exponential.as_str(), "0"));
         let exponent: i32 = exponent.parse().unwrap_or(0);
         if (-4..=16).contains(&exponent) {
+            let sign = if value.is_sign_negative() && value != 0.0 {
+                "-"
+            } else {
+                ""
+            };
             let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-            positional(&digits, exponent)
+            format!("{sign}{}", positional(&digits, exponent))
         } else {
             let sign = if exponent < 0 { '-' } else { '+' };
             format!("{mantissa}e{sign}{:02}", exponent.abs())
@@ -235,5 +240,20 @@ fn positional(digits: &str, exponent: i32) -> String {
         }
     } else {
         format!("0.{}{}", "0".repeat((-exponent - 1) as usize), digits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_text_preserves_negative_sign_and_normalizes_negative_zero() {
+        assert_eq!(Formatter::number_text(-1.5), "-1.5");
+        assert_eq!(Formatter::number_text(1.5), "1.5");
+        assert_eq!(Formatter::number_text(-0.0005), "-0.0005");
+        assert_eq!(Formatter::number_text(-42.0), "-42.0");
+        assert_eq!(Formatter::number_text(-0.0), "0.0");
+        assert_eq!(Formatter::copy_text(-0.0), "0");
     }
 }

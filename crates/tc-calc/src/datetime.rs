@@ -2,7 +2,7 @@
 //! clock spans, human timespans, Unix timestamps, and ISO 8601 evaluator.
 
 use jiff::civil::{Date, ISOWeekDate, Time, Weekday};
-use jiff::{Timestamp, ToSpan, Zoned};
+use jiff::{Span, Timestamp, Zoned};
 
 use crate::context::CalcContext;
 use crate::formatter::Formatter;
@@ -98,6 +98,30 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn span_days(n: i64) -> Option<Span> {
+    Span::new().try_days(n).ok()
+}
+
+fn span_months(n: i64) -> Option<Span> {
+    Span::new().try_months(n).ok()
+}
+
+fn span_years(n: i64) -> Option<Span> {
+    Span::new().try_years(n).ok()
+}
+
+fn span_hours(n: i64) -> Option<Span> {
+    Span::new().try_hours(n).ok()
+}
+
+fn span_minutes(n: i64) -> Option<Span> {
+    Span::new().try_minutes(n).ok()
+}
+
+fn span_seconds(n: i64) -> Option<Span> {
+    Span::new().try_seconds(n).ok()
+}
+
 fn eval_named_moment(
     lower: &str,
     raw: &str,
@@ -127,7 +151,7 @@ fn eval_named_moment(
             Some(date_card(raw, "End of Year", last))
         }
         "start of next month" | "next month" => {
-            let next = local.date().checked_add(1.months()).ok()?;
+            let next = local.date().checked_add(span_months(1)?).ok()?;
             let first = Date::new(next.year(), next.month(), 1).ok()?;
             Some(date_card(raw, "Next Month", first))
         }
@@ -267,9 +291,16 @@ fn eval_clock_math(lower: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResu
     let (lhs, sign, rhs) = split_plus_minus(lower)?;
     let base = parse_clock_time(lhs.trim())?;
     let (amount, unit_secs) = parse_clock_offset(rhs.trim())?;
+    if !amount.is_finite() {
+        return None;
+    }
+    let delta_f = (amount * unit_secs).round();
+    if !delta_f.is_finite() || delta_f.abs() > 9_007_199_254_740_992.0 {
+        return None;
+    }
     let base_secs = base.hour() as i64 * 3600 + base.minute() as i64 * 60 + base.second() as i64;
-    let delta = (amount * unit_secs).round() as i64 * sign;
-    let wrapped = (base_secs + delta).rem_euclid(24 * 3600);
+    let delta = (delta_f as i64).checked_mul(sign)?;
+    let wrapped = base_secs.checked_add(delta)?.rem_euclid(24 * 3600);
     let h = (wrapped / 3600) as i8;
     let m = ((wrapped % 3600) / 60) as i8;
     let s = (wrapped % 60) as i8;
@@ -432,7 +463,7 @@ fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResu
                 "year" => Date::new(today.year(), 12, 31).ok()?,
                 "week" => {
                     let offset = 7 - today.weekday().to_monday_one_offset() as i64;
-                    today.checked_add(offset.days()).ok()?
+                    today.checked_add(span_days(offset)?).ok()?
                 }
                 "quarter" => {
                     let q_end_month = ((today.month() - 1) / 3 + 1) * 3;
@@ -936,7 +967,7 @@ fn eval_weekday_query(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResul
                 "this" => (tgt - cur).rem_euclid(7),
                 _ => return None,
             };
-            let date = today.checked_add(delta.days()).ok()?;
+            let date = today.checked_add(span_days(delta)?).ok()?;
             return Some(date_card(raw, "Date", date));
         }
     }
@@ -961,14 +992,13 @@ fn eval_weekday_query(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResul
                         d
                     }
                 };
-                // If target weekday is already ahead in the upcoming 7 days, n weeks = next_occ + (n - 1)*7 when cur is Sunday?
-                // Let's check: Sun Nov 22 + 22 days = Mon Dec 14! Next Monday is Nov 23 (+1 day); + 3 weeks (21d) = Dec 14!
+                let weeks_days = n.checked_mul(7)?;
                 let delta = if tgt_offset <= cur_offset {
-                    next_occ + n * 7
+                    next_occ.checked_add(weeks_days)?
                 } else {
-                    (tgt_offset - cur_offset) + n * 7
+                    (tgt_offset - cur_offset).checked_add(weeks_days)?
                 };
-                let date = today.checked_add(delta.days()).ok()?;
+                let date = today.checked_add(span_days(delta)?).ok()?;
                 let text = format!(
                     "{}, {}",
                     weekday_name(date.weekday()),
@@ -1004,7 +1034,7 @@ fn eval_relative_date(
     // `<n> <unit> ago`
     if let Some(rest) = lower.strip_suffix(" ago") {
         let (n, unit) = parse_span_qty(rest.trim())?;
-        return apply_relative(raw, local, -n, unit, ctx);
+        return apply_relative(raw, local, n.checked_neg()?, unit, ctx);
     }
 
     // `<n> <unit> from <anchor>`
@@ -1032,9 +1062,9 @@ fn apply_relative(
     match unit {
         RelUnit::Seconds | RelUnit::Minutes | RelUnit::Hours => {
             let shifted = match unit {
-                RelUnit::Seconds => local.checked_add(n.seconds()).ok()?,
-                RelUnit::Minutes => local.checked_add(n.minutes()).ok()?,
-                RelUnit::Hours => local.checked_add(n.hours()).ok()?,
+                RelUnit::Seconds => local.checked_add(span_seconds(n)?).ok()?,
+                RelUnit::Minutes => local.checked_add(span_minutes(n)?).ok()?,
+                RelUnit::Hours => local.checked_add(span_hours(n)?).ok()?,
                 _ => return None,
             };
             let text = if shifted.date() == local.date() {
@@ -1156,7 +1186,7 @@ fn eval_date_arithmetic(
         let (sign, term) = tokens[1];
         if let Some((n, unit)) = parse_span_qty(term.trim()) {
             if matches!(unit, RelUnit::Seconds | RelUnit::Minutes | RelUnit::Hours) {
-                return apply_relative(raw, local, sign * n, unit, ctx);
+                return apply_relative(raw, local, sign.checked_mul(n)?, unit, ctx);
             }
         }
     }
@@ -1172,7 +1202,7 @@ fn eval_date_arithmetic(
         } else {
             parse_span_qty(trimmed)?
         };
-        current = add_date_unit(current, sign * n, unit)?;
+        current = add_date_unit(current, sign.checked_mul(n)?, unit)?;
     }
 
     Some(date_card(raw, &start_pill, current))
@@ -1199,7 +1229,7 @@ fn parse_span_qty(s: &str) -> Option<(i64, RelUnit)> {
         }
         [attached] => {
             let (v, u) = split_attached_number_unit(attached)?;
-            if v.fract() != 0.0 {
+            if !v.is_finite() || v.fract() != 0.0 || v.abs() > 9_007_199_254_740_992.0 {
                 return None;
             }
             Some((v as i64, parse_rel_unit(u)?))
@@ -1224,29 +1254,42 @@ fn parse_rel_unit(u: &str) -> Option<RelUnit> {
 
 fn add_date_unit(base: Date, n: i64, unit: RelUnit) -> Option<Date> {
     match unit {
-        RelUnit::Days => base.checked_add(n.days()).ok(),
-        RelUnit::Weeks => base.checked_add((n * 7).days()).ok(),
-        RelUnit::Months => base.checked_add(n.months()).ok(),
-        RelUnit::Years => base.checked_add(n.years()).ok(),
-        RelUnit::Workdays => Some(add_workdays(base, n)),
+        RelUnit::Days => base.checked_add(span_days(n)?).ok(),
+        RelUnit::Weeks => {
+            let days = n.checked_mul(7)?;
+            base.checked_add(span_days(days)?).ok()
+        }
+        RelUnit::Months => base.checked_add(span_months(n)?).ok(),
+        RelUnit::Years => base.checked_add(span_years(n)?).ok(),
+        RelUnit::Workdays => add_workdays(base, n),
         _ => None,
     }
 }
 
-fn add_workdays(mut date: Date, n: i64) -> Date {
-    let step = if n >= 0 { 1 } else { -1 };
-    let mut remaining = n.abs();
+fn add_workdays(mut date: Date, n: i64) -> Option<Date> {
+    if n == 0 {
+        return Some(date);
+    }
+    let sign = if n > 0 { 1i64 } else { -1i64 };
+    let rem_raw = n % 5;
+    let (weeks, rem_steps) = if rem_raw == 0 {
+        ((n / 5).checked_sub(sign)?, 5 * sign)
+    } else {
+        (n / 5, rem_raw)
+    };
+    let mut remaining = rem_steps.abs();
     while remaining > 0 {
-        date = if step > 0 {
-            date.tomorrow().unwrap_or(date)
+        date = if sign > 0 {
+            date.tomorrow().ok()?
         } else {
-            date.yesterday().unwrap_or(date)
+            date.yesterday().ok()?
         };
         if is_workday(date) {
             remaining -= 1;
         }
     }
-    date
+    let week_days = weeks.checked_mul(7)?;
+    date.checked_add(span_days(week_days)?).ok()
 }
 
 fn is_workday(date: Date) -> bool {
@@ -1261,7 +1304,9 @@ fn count_workdays_inclusive(start: Date, end: Date) -> i64 {
     let full_weeks = total_days / 7;
     let rem = total_days % 7;
     let mut count = full_weeks * 5;
-    let mut cur = start.checked_add((full_weeks * 7).days()).unwrap_or(end);
+    let mut cur = span_days(full_weeks * 7)
+        .and_then(|s| start.checked_add(s).ok())
+        .unwrap_or(end);
     for _ in 0..rem {
         if is_workday(cur) {
             count += 1;
@@ -1334,7 +1379,7 @@ fn parse_date_expr(input: &str, today: Date, bias: Bias) -> Option<Date> {
                 -(if d == 0 { 7 } else { d })
             }
         };
-        return today.checked_add(delta.days()).ok();
+        return today.checked_add(span_days(delta)?).ok();
     }
 
     // Bare month name (only used in `days until december` / `days since march`).
@@ -1961,5 +2006,39 @@ mod tests {
             Payload::Value { display, .. } => assert_eq!(display, "8 hours"),
             Payload::Error { message } => panic!("unexpected error: {message}"),
         }
+    }
+
+    #[test]
+    fn rejects_extreme_spans_overflows_and_computes_workdays_in_o1() {
+        let ctx = pinned_ctx();
+        for query in [
+            "in 20000 years",
+            "in 8000000 days",
+            "in 200000000 hours",
+            "in -9223372036854775808 business days",
+            "-9223372036854775808 days ago",
+            "today - -9223372036854775808 days",
+            "in 2000000000000000000 weeks",
+            "monday in 2000000000000000000 weeks",
+            "3:45pm + 1e20 hours",
+            "in 9000000000000000000 business days",
+        ] {
+            assert!(
+                evaluate(query, &ctx).is_none(),
+                "expected None for out-of-range query `{query}`"
+            );
+        }
+
+        // Verify O(1) add_workdays matches regular workday arithmetic across week boundaries.
+        // Sun 2026-11-22 + 5 business days = Fri 2026-11-27
+        assert_eq!(
+            disp("5 business days from today").as_deref(),
+            Some("November 27, 2026")
+        );
+        // Sun 2026-11-22 + 6 business days = Mon 2026-11-30
+        assert_eq!(
+            disp("6 business days from today").as_deref(),
+            Some("November 30, 2026")
+        );
     }
 }

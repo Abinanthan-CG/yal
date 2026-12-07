@@ -51,10 +51,12 @@ impl WindowSystem for WindowsWindows {
 
 /// The callback `EnumWindows` uses.
 unsafe extern "system" fn collect_window(handle: HWND, parameter: LPARAM) -> BOOL {
-    let list = &mut *(parameter.0 as *mut Vec<WindowInfo>);
-    if let Some(info) = window_info(handle) {
-        list.push(info);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let list = &mut *(parameter.0 as *mut Vec<WindowInfo>);
+        if let Some(info) = window_info(handle) {
+            list.push(info);
+        }
+    }));
     BOOL(1)
 }
 
@@ -159,6 +161,16 @@ pub fn foreground_process_exe() -> Option<String> {
     }
 }
 
+fn integrity_level_from_rid(authority: u32) -> IntegrityLevel {
+    match authority {
+        0x0000 => IntegrityLevel::Untrusted,
+        0x1000 => IntegrityLevel::Low,
+        0x2000 => IntegrityLevel::Medium,
+        0x3000 => IntegrityLevel::High,
+        _ => IntegrityLevel::System,
+    }
+}
+
 /// The integrity level carried by a process token.
 unsafe fn token_integrity_level(process: HANDLE) -> IntegrityLevel {
     let mut token = HANDLE::default();
@@ -175,38 +187,50 @@ unsafe fn token_integrity_level(process: HANDLE) -> IntegrityLevel {
             &mut needed,
         )
     };
-    if needed == 0 {
+    let min_bytes = std::mem::size_of::<TOKEN_MANDATORY_LABEL>();
+    if (needed as usize) < min_bytes {
         let _ = windows::Win32::Foundation::CloseHandle(token);
         return IntegrityLevel::Medium;
     }
-    let mut buffer = vec![0u8; needed as usize];
+    let word_size = std::mem::size_of::<usize>();
+    let word_count = (needed as usize).div_ceil(word_size);
+    let mut aligned_buf: Vec<usize> = vec![0usize; word_count];
+    let byte_cap = aligned_buf.len().saturating_mul(word_size);
+    let mut returned = 0u32;
     let read = unsafe {
         GetTokenInformation(
             token,
             TokenIntegrityLevel,
-            Some(buffer.as_mut_ptr() as *mut std::ffi::c_void),
-            needed,
-            &mut needed,
+            Some(aligned_buf.as_mut_ptr() as *mut std::ffi::c_void),
+            u32::try_from(byte_cap).unwrap_or(needed),
+            &mut returned,
         )
     };
     let _ = windows::Win32::Foundation::CloseHandle(token);
-    if read.is_err() {
+    if read.is_err() || (returned as usize) < min_bytes || byte_cap < (returned as usize) {
         return IntegrityLevel::Medium;
     }
-    let label = &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+    // SAFETY: `aligned_buf` is `usize`-aligned and initialized for at least `min_bytes`.
+    let label =
+        unsafe { std::ptr::read_unaligned(aligned_buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
     let sid = label.Label.Sid;
-    let count = *GetSidSubAuthorityCount(sid);
-    if count < 1 {
+    if sid.0.is_null() {
         return IntegrityLevel::Medium;
     }
-    let authority = *GetSidSubAuthority(sid, (count - 1) as u32);
-    match authority {
-        0x0000 => IntegrityLevel::Untrusted,
-        0x1000 => IntegrityLevel::Low,
-        0x2000 => IntegrityLevel::Medium,
-        0x3000 => IntegrityLevel::High,
-        _ => IntegrityLevel::System,
+    let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    if count_ptr.is_null() {
+        return IntegrityLevel::Medium;
     }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return IntegrityLevel::Medium;
+    }
+    let authority_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)) };
+    if authority_ptr.is_null() {
+        return IntegrityLevel::Medium;
+    }
+    let authority = unsafe { *authority_ptr };
+    integrity_level_from_rid(authority)
 }
 
 /// The extended frame bounds of a window, which is what the user sees.
@@ -228,5 +252,25 @@ pub fn extended_frame_bounds(handle: HWND) -> Option<WindowRect> {
             right: rect.right,
             bottom: rect.bottom,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrity_level_rid_mapping_and_own_process_token_query_succeed() {
+        assert_eq!(integrity_level_from_rid(0x0000), IntegrityLevel::Untrusted);
+        assert_eq!(integrity_level_from_rid(0x1000), IntegrityLevel::Low);
+        assert_eq!(integrity_level_from_rid(0x2000), IntegrityLevel::Medium);
+        assert_eq!(integrity_level_from_rid(0x3000), IntegrityLevel::High);
+        assert_eq!(integrity_level_from_rid(0x4000), IntegrityLevel::System);
+
+        let own = own_integrity_level();
+        assert!(matches!(
+            own,
+            IntegrityLevel::Medium | IntegrityLevel::High | IntegrityLevel::System
+        ));
     }
 }

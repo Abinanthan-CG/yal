@@ -1111,4 +1111,40 @@ mod tests {
         assert_eq!(palette.screen(), Screen::Clipboard);
         assert_eq!(palette.stack().depth(), 3);
     }
+
+    #[test]
+    fn returning_to_launcher_after_open_global_from_hidden_restores_root() {
+        // back_to_root
+        let mut p = palette();
+        p.open_global(Screen::Clipboard, false);
+        p.back_to_root();
+        assert_eq!(p.screen(), Screen::Launcher);
+        assert_eq!(p.stack().depth(), 1);
+
+        // tab (both return value and current screen must be Launcher)
+        let mut p = palette();
+        p.set_features(Features {
+            ai: false,
+            clipboard: true,
+            ..Features::default()
+        });
+        p.open_global(Screen::Clipboard, false);
+        assert_eq!(p.tab(), Screen::Launcher);
+        assert_eq!(p.screen(), Screen::Launcher);
+        assert_eq!(p.stack().depth(), 1);
+
+        // reset
+        let mut p = palette();
+        p.open_global(Screen::Clipboard, false);
+        p.reset();
+        assert_eq!(p.screen(), Screen::Launcher);
+        assert_eq!(p.stack().depth(), 1);
+
+        // open_screen(Screen::Launcher)
+        let mut p = palette();
+        p.open_global(Screen::Clipboard, false);
+        p.open_screen(Screen::Launcher);
+        assert_eq!(p.screen(), Screen::Launcher);
+        assert_eq!(p.stack().depth(), 1);
+    }
 }

@@ -434,6 +434,18 @@ fn run_hud_window(text: &str, dark: bool) -> Result<(), String> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = KillTimer(Some(hwnd), HUD_TIMER_ANIM);
+            let _ = RemovePropW(hwnd, w!("YalExcludeFg"));
+            let _ = ACTIVE_HUD_HWND.compare_exchange(
+                hwnd.0 as isize,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
         drop(Box::from_raw(state_ptr));
     }
     Ok(())
@@ -690,6 +702,13 @@ unsafe extern "system" fn hud_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        hud_wnd_proc_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
+}
+
+unsafe fn hud_wnd_proc_inner(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if message == WM_NCCREATE {
         let create = &*(lparam.0 as *const CREATESTRUCTW);
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);

@@ -69,13 +69,18 @@ pub fn matches_words(name: &str, words: &[String]) -> bool {
 fn relative_path_for_search<'a>(path: &'a str, home: &Path) -> &'a str {
     let home_str = home.to_string_lossy();
     let home_trimmed = home_str.trim_end_matches(['\\', '/']);
-    if !home_trimmed.is_empty() && path.len() > home_trimmed.len() {
-        let prefix = &path[..home_trimmed.len()];
-        if prefix.eq_ignore_ascii_case(home_trimmed) {
-            let rest = &path[home_trimmed.len()..];
-            if let Some(stripped) = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/')) {
-                return stripped;
-            }
+    let home_len = home_trimmed.len();
+    if home_len > 0
+        && path.len() > home_len
+        && path.is_char_boundary(home_len)
+        && path
+            .as_bytes()
+            .get(..home_len)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(home_trimmed.as_bytes()))
+    {
+        let rest = &path[home_len..];
+        if let Some(stripped) = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/')) {
+            return stripped;
         }
     }
     path
@@ -440,5 +445,31 @@ mod tests {
         // Searching the username or "users" must NOT spuriously match files under C:\Users\dabin.
         assert!(search(&entries, "dabin", &home, RESULT_LIMIT).is_empty());
         assert!(search(&entries, "users", &home, RESULT_LIMIT).is_empty());
+    }
+
+    #[test]
+    fn relative_path_for_search_handles_multibyte_utf8_boundaries() {
+        let home = Path::new("C:\\Users\\dabin");
+        let multibyte_path = "D:\\Project\\caé\\notes.txt";
+        assert!(!multibyte_path.is_char_boundary(home.to_string_lossy().len()));
+        assert_eq!(
+            relative_path_for_search(multibyte_path, home),
+            multibyte_path
+        );
+
+        let entries = vec![entry(multibyte_path, "notes.txt", 100, false)];
+        let hits = search(&entries, "project", home, RESULT_LIMIT);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, multibyte_path);
+
+        let accent_home = Path::new("C:\\Users\\café");
+        assert_eq!(
+            relative_path_for_search("C:\\Users\\café\\Documents\\notes.txt", accent_home),
+            "Documents\\notes.txt"
+        );
+        assert_eq!(
+            relative_path_for_search("c:\\users\\café\\Documents\\notes.txt", accent_home),
+            "Documents\\notes.txt"
+        );
     }
 }

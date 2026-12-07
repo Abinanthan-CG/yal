@@ -713,7 +713,15 @@ fn the_resident_window_is_capped() {
         store
             .add_files(&paths, None)
             .expect("the files are recorded");
-        assert_eq!(store.items().len(), MEMORY_WINDOW);
+        assert_eq!(store.items().len(), MEMORY_WINDOW + 1);
+        assert_eq!(
+            store
+                .items()
+                .iter()
+                .filter(|entry| !entry.is_pinned())
+                .count(),
+            MEMORY_WINDOW
+        );
         // The entire new batch stays in recency order.
         let batch_paths: Vec<&str> = store
             .items()
@@ -729,8 +737,8 @@ fn the_resident_window_is_capped() {
             .iter()
             .any(|entry| entry.id == pinned.id && entry.is_pinned()));
     }
-    // Trimming removes the oldest unpinned rows: ninety-six of them went, so
-    // "entry 1" through "entry 96" are gone from the window.
+    // Trimming removes the oldest unpinned rows: ninety-five of them went, so
+    // "entry 1" through "entry 95" are gone from the window.
     assert_eq!(
         store
             .items()
@@ -738,7 +746,7 @@ fn the_resident_window_is_capped() {
             .rev()
             .find(|entry| !entry.is_pinned())
             .and_then(|entry| entry.text.clone()),
-        Some("entry 97".to_string())
+        Some("entry 96".to_string())
     );
     // Trimmed rows remain searchable on disk.
     assert!(store
@@ -1672,4 +1680,159 @@ fn a_huge_file_selection_is_not_recorded() {
     let policy = CapturePolicy::default();
     assert!(policy.allows_file_count(32));
     assert!(!policy.allows_file_count(33));
+}
+
+// MARK: - Regressions
+
+#[test]
+fn classify_handles_multibyte_utf8_and_ascii_case_without_panicking() {
+    assert_eq!(classify("日本語"), TextForm::Plain);
+    assert_eq!(classify("日本"), TextForm::Plain);
+    assert_eq!(classify("日本語://example.com"), TextForm::Plain);
+    assert_eq!(classify("mailto:hi@apple.com"), TextForm::Email);
+    assert_eq!(classify("MAILTO:hi@apple.com"), TextForm::Email);
+    assert_eq!(classify("WWW.APPLE.COM"), TextForm::Link);
+    for text in [
+        "🚀",
+        "🚀🎉🔥",
+        "🚀://example.com",
+        "café",
+        "éééé",
+        "résumé.com",
+        "über://example.com",
+    ] {
+        assert_eq!(classify(text), TextForm::Plain, "{text} is plain text");
+    }
+}
+
+#[test]
+fn owns_image_rejects_traversal_images_dir_and_symlink_escapes() {
+    let (dir, mut store) = store();
+    let settings = dir.path().join("settings.json");
+    std::fs::write(&settings, b"{\"theme\":\"dark\"}").expect("write settings.json");
+
+    let traversal_parent = store.images_dir().join("..").join("settings.json");
+    let traversal_nested = store
+        .images_dir()
+        .join("sub")
+        .join("..")
+        .join("..")
+        .join("settings.json");
+    let images_root = store.images_dir().to_path_buf();
+
+    for evil_path in [traversal_parent, traversal_nested, images_root] {
+        let evil = store
+            .add_image(&evil_path.to_string_lossy(), None)
+            .expect("record image entry");
+        assert!(
+            !store.owns_image(&evil),
+            "path must not be owned: {}",
+            evil_path.display()
+        );
+        store.remove(&evil).expect("remove entry");
+        assert!(
+            settings.exists(),
+            "settings.json must survive removing {}",
+            evil_path.display()
+        );
+    }
+
+    let link_path = store.images_dir().join("escape.png");
+    #[cfg(windows)]
+    let symlink_result = std::os::windows::fs::symlink_file(&settings, &link_path);
+    #[cfg(unix)]
+    let symlink_result = std::os::unix::fs::symlink(&settings, &link_path);
+
+    if symlink_result.is_ok() {
+        let symlink_item = store
+            .add_image(&link_path.to_string_lossy(), None)
+            .expect("record symlink image entry");
+        assert!(!store.owns_image(&symlink_item));
+        store.remove(&symlink_item).expect("remove symlink entry");
+        assert!(
+            settings.exists(),
+            "settings.json must survive symlink removal"
+        );
+        let _ = std::fs::remove_file(&link_path);
+    }
+}
+
+#[test]
+fn matching_pins_do_not_starve_unpinned_search_results() {
+    let (_dir, mut store) = store();
+    let now = crate::store::now_millis();
+    let mut seed = Vec::with_capacity(221);
+    let mut unpinned = ClipboardItem::text("foo target", None);
+    unpinned.created_at = now - 300_000;
+    seed.push(unpinned);
+    for i in 0..220 {
+        let mut pin = ClipboardItem::text(format!("foo pin {i}"), None);
+        pin.created_at = now - (220 - i) as i64 * 1000;
+        pin.pinned_at = Some(pin.created_at);
+        seed.push(pin);
+    }
+    store.import_entries(&seed).expect("import entries");
+
+    let results = store.search("foo", ClipboardFilter::All);
+    let pinned_count = results.iter().filter(|entry| entry.is_pinned()).count();
+    assert_eq!(pinned_count, 220);
+    assert!(
+        results
+            .iter()
+            .any(|entry| !entry.is_pinned() && entry.text.as_deref() == Some("foo target")),
+        "unpinned match must not be starved by >SEARCH_LIMIT matching pins"
+    );
+}
+
+#[test]
+fn trim_window_caps_unpinned_entries_without_evicting_new_items_over_pins() {
+    let (_dir, mut store) = store();
+    let now = crate::store::now_millis();
+    let pins: Vec<ClipboardItem> = (0..MEMORY_WINDOW)
+        .map(|i| {
+            let mut pin = ClipboardItem::text(format!("pinned {i}"), None);
+            pin.created_at = now - (MEMORY_WINDOW - i) as i64 * 1000;
+            pin.pinned_at = Some(pin.created_at);
+            pin
+        })
+        .collect();
+    store.import_entries(&pins).expect("import 1000 pins");
+    assert_eq!(store.items().len(), MEMORY_WINDOW);
+
+    store
+        .add_text("brand new", None)
+        .expect("add new unpinned text");
+    assert_eq!(store.items().len(), MEMORY_WINDOW + 1);
+    assert!(store
+        .items()
+        .iter()
+        .any(|entry| entry.text.as_deref() == Some("brand new")));
+    assert!(store
+        .search("brand new", ClipboardFilter::All)
+        .iter()
+        .any(|entry| entry.text.as_deref() == Some("brand new")));
+
+    // Add 1,000 more unpinned entries (1,001 total unpinned over 1,000 pins).
+    for i in 0..MEMORY_WINDOW {
+        store
+            .add_text(&format!("unpinned {i}"), None)
+            .expect("add unpinned entry");
+    }
+    let pinned_count = store
+        .items()
+        .iter()
+        .filter(|entry| entry.is_pinned())
+        .count();
+    let unpinned_count = store
+        .items()
+        .iter()
+        .filter(|entry| !entry.is_pinned())
+        .count();
+    assert_eq!(pinned_count, MEMORY_WINDOW);
+    assert_eq!(unpinned_count, MEMORY_WINDOW);
+    assert_eq!(store.items().len(), MEMORY_WINDOW * 2);
+    assert!(!store
+        .items()
+        .iter()
+        .any(|entry| entry.text.as_deref() == Some("brand new")));
 }

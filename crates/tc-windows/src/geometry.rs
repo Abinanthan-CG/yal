@@ -512,14 +512,8 @@ pub fn ordered_screens(screens: &[Screen]) -> Vec<Screen> {
     ordered.sort_by(|a, b| {
         a.frame
             .min_x()
-            .partial_cmp(&b.frame.min_x())
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(
-                a.frame
-                    .min_y()
-                    .partial_cmp(&b.frame.min_y())
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
+            .total_cmp(&b.frame.min_x())
+            .then(a.frame.min_y().total_cmp(&b.frame.min_y()))
     });
     ordered
 }
@@ -582,7 +576,14 @@ fn moved(input: &PlacementInput, from: Screen, to: Screen) -> Rect {
         }
     }
     if source.width() <= 0.0 || source.height() <= 0.0 {
-        return frame;
+        let size = (
+            frame.width().min(to.visible_frame.width()),
+            frame.height().min(to.visible_frame.height()),
+        );
+        return rounded(clamped(
+            Anchor::centered().place(size, to.visible_frame),
+            to.visible_frame,
+        ));
     }
     let relative_x = (frame.min_x() - source.min_x()) / source.width();
     let relative_y = (frame.min_y() - source.min_y()) / source.height();
@@ -961,12 +962,19 @@ pub fn tile(visible: Rect, x0: f64, x1: f64, y0: f64, y1: f64, gap: f64) -> Rect
     let right = visible.min_x() + x1 * visible.width() - if x1 == 1.0 { gap } else { gap / 2.0 };
     let top = visible.min_y() + y0 * visible.height() + if y0 == 0.0 { gap } else { gap / 2.0 };
     let bottom = visible.min_y() + y1 * visible.height() - if y1 == 1.0 { gap } else { gap / 2.0 };
-    rounded(Rect::new(
+    let r = rounded(Rect::new(
         left,
         top,
         (right - left).max(1.0),
         (bottom - top).max(1.0),
-    ))
+    ));
+    let sized = Rect::new(
+        r.x,
+        r.y,
+        r.width.min(visible.width().max(0.0)),
+        r.height.min(visible.height().max(0.0)),
+    );
+    clamped(sized, visible)
 }
 
 /// The box the free-floating commands work in: the full gap on every side,
@@ -1615,5 +1623,46 @@ mod tests {
         let host =
             screen_containing(Rect::new(900.0, 100.0, 400.0, 300.0), &screens).expect("a display");
         assert_eq!(host.id, 2, "300 points on the second, 100 on the first");
+    }
+
+    #[test]
+    fn narrow_screen_tile_stays_clamped_and_degenerate_display_move_centers_on_target() {
+        // 1. Tile on 1px-wide visible frame must not escape past visible.max_x()
+        let visible = Rect::new(0.0, 0.0, 1.0, 100.0);
+        let t = tile(visible, 0.5, 1.0, 0.0, 1.0, 0.0);
+        assert_eq!(t, Rect::new(0.0, 0.0, 1.0, 100.0));
+        assert!(t.min_x() >= visible.min_x() && t.max_x() <= visible.max_x());
+
+        // 2. moved() when source canvas is degenerate places centered inside destination visible_frame
+        let from = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 1000.0, 800.0),
+            visible_frame: Rect::new(0.0, 0.0, 0.0, 800.0),
+        };
+        let to = screen(2, 1000.0, 0.0, 1000.0, 800.0);
+        let req = PlacementInput::new(
+            WindowCommandId::NextDisplay,
+            Rect::new(100.0, 100.0, 400.0, 300.0),
+            vec![from, to],
+            0.0,
+        );
+        let moved_rect = moved(&req, from, to);
+        assert_eq!(moved_rect, Rect::new(1300.0, 250.0, 400.0, 300.0));
+        assert!(
+            moved_rect.min_x() >= to.visible_frame.min_x()
+                && moved_rect.max_x() <= to.visible_frame.max_x()
+        );
+
+        // 3. ordered_screens uses total_cmp so NaN coordinates do not violate sort invariants
+        let nan_screens = vec![
+            screen(1, f64::NAN, 0.0, 100.0, 100.0),
+            screen(2, 500.0, 0.0, 100.0, 100.0),
+            screen(3, 0.0, 0.0, 100.0, 100.0),
+        ];
+        let ordered = ordered_screens(&nan_screens);
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(ordered[0].id, 3);
+        assert_eq!(ordered[1].id, 2);
+        assert_eq!(ordered[2].id, 1);
     }
 }

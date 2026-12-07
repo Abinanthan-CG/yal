@@ -290,7 +290,11 @@ pub fn classify(text: &str) -> TextForm {
 /// `mailto:` is an address; any other `scheme://` is a link, so `vscode://`
 /// needs no allowlist. Upstream `ClipboardItem.schemeForm(of:)`.
 fn scheme_form(token: &str) -> Option<TextForm> {
-    if token.len() >= 7 && token[..7].eq_ignore_ascii_case("mailto:") {
+    if token
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"mailto:"))
+    {
         return Some(TextForm::Email);
     }
     let separator = token.find("://")?;
@@ -329,7 +333,11 @@ fn is_address(token: &str) -> bool {
 /// wrong type. Upstream `ClipboardItem.isBareDomain(_:)`.
 fn is_bare_domain(token: &str) -> bool {
     let host: &str = token.split(|c| "/?#:".contains(c)).next().unwrap_or("");
-    if host.len() >= 4 && host[..4].eq_ignore_ascii_case("www.") {
+    if host
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"www."))
+    {
         return true;
     }
     // Hosts are canonically lower case, which is what keeps `Safari.app` out

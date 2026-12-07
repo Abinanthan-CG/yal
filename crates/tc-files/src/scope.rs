@@ -217,6 +217,80 @@ fn path_text(path: &Path, home: &Path) -> String {
     text
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlobToken {
+    Star,
+    AnyChar,
+    Literal(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+fn compile_glob(shape: &[char]) -> Vec<GlobToken> {
+    let mut tokens = Vec::with_capacity(shape.len());
+    let mut i = 0usize;
+    while i < shape.len() {
+        match shape[i] {
+            '*' => {
+                if !matches!(tokens.last(), Some(GlobToken::Star)) {
+                    tokens.push(GlobToken::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                tokens.push(GlobToken::AnyChar);
+                i += 1;
+            }
+            '[' => {
+                if let Some(offset) = shape[i..].iter().position(|c| *c == ']') {
+                    if offset > 1 {
+                        let close = i + offset;
+                        let class = &shape[i + 1..close];
+                        let negated = class.first() == Some(&'!');
+                        let class = if negated { &class[1..] } else { class };
+                        let mut ranges = Vec::new();
+                        let mut idx = 0usize;
+                        while idx < class.len() {
+                            if idx + 2 < class.len() && class[idx + 1] == '-' {
+                                ranges.push((class[idx], class[idx + 2]));
+                                idx += 3;
+                            } else {
+                                ranges.push((class[idx], class[idx]));
+                                idx += 1;
+                            }
+                        }
+                        tokens.push(GlobToken::Class { negated, ranges });
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                // A `[` with no class after it is a plain character.
+                tokens.push(GlobToken::Literal('['));
+                i += 1;
+            }
+            wanted => {
+                tokens.push(GlobToken::Literal(wanted));
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
+fn token_matches(token: &GlobToken, ch: char) -> bool {
+    match token {
+        GlobToken::AnyChar => true,
+        GlobToken::Literal(wanted) => ch == *wanted,
+        GlobToken::Class { negated, ranges } => {
+            let hit = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+            hit != *negated
+        }
+        GlobToken::Star => false,
+    }
+}
+
 /// Whether a name matches a shape.
 ///
 /// `*` stands for any run of characters, `/` included; `?` for exactly one
@@ -224,68 +298,35 @@ fn path_text(path: &Path, home: &Path) -> String {
 pub fn glob_matches(shape: &str, name: &str) -> bool {
     let shape: Vec<char> = shape.chars().collect();
     let name: Vec<char> = name.chars().collect();
-    glob_here(&shape, 0, &name, 0)
-}
+    let tokens = compile_glob(&shape);
 
-/// The matcher itself: the shape and the name, from the front.
-fn glob_here(shape: &[char], shape_at: usize, name: &[char], name_at: usize) -> bool {
-    if shape_at == shape.len() {
-        return name_at == name.len();
-    }
-    match shape[shape_at] {
-        '*' => {
-            // `*` matches any run of characters, `/` included.
-            for skip in name_at..=name.len() {
-                if glob_here(shape, shape_at + 1, name, skip) {
-                    return true;
-                }
-            }
-            false
-        }
-        '?' => name_at < name.len() && glob_here(shape, shape_at + 1, name, name_at + 1),
-        '[' => {
-            let close = match shape[shape_at..].iter().position(|c| *c == ']') {
-                Some(offset) if offset > 1 => shape_at + offset,
-                _ => {
-                    // A `[` with no class after it is a plain character.
-                    return name_at < name.len()
-                        && name[name_at] == '['
-                        && glob_here(shape, shape_at + 1, name, name_at + 1);
-                }
-            };
-            let class = &shape[shape_at + 1..close];
-            if name_at >= name.len() {
-                return false;
-            }
-            let found = name[name_at];
-            let negated = class.first() == Some(&'!');
-            let class = if negated { &class[1..] } else { class };
-            let mut hit = false;
-            let mut index = 0usize;
-            while index < class.len() {
-                if index + 2 < class.len() && class[index + 1] == '-' {
-                    if found >= class[index] && found <= class[index + 2] {
-                        hit = true;
-                    }
-                    index += 3;
-                } else {
-                    if found == class[index] {
-                        hit = true;
-                    }
-                    index += 1;
-                }
-            }
-            if hit == negated {
-                return false;
-            }
-            glob_here(shape, close + 1, name, name_at + 1)
-        }
-        wanted => {
-            name_at < name.len()
-                && name[name_at] == wanted
-                && glob_here(shape, shape_at + 1, name, name_at + 1)
+    let mut ti = 0usize;
+    let mut ni = 0usize;
+    let mut star_ti: Option<usize> = None;
+    let mut star_ni = 0usize;
+
+    while ni < name.len() {
+        if ti < tokens.len() && matches!(tokens[ti], GlobToken::Star) {
+            star_ti = Some(ti);
+            star_ni = ni;
+            ti += 1;
+        } else if ti < tokens.len() && token_matches(&tokens[ti], name[ni]) {
+            ti += 1;
+            ni += 1;
+        } else if let Some(saved_ti) = star_ti {
+            star_ni += 1;
+            ni = star_ni;
+            ti = saved_ti + 1;
+        } else {
+            return false;
         }
     }
+
+    while ti < tokens.len() && matches!(tokens[ti], GlobToken::Star) {
+        ti += 1;
+    }
+
+    ti == tokens.len()
 }
 
 /// The rules that keep things out of the index.
@@ -658,5 +699,47 @@ mod tests {
                 "expected `{name}` at `{path}` not to be ignored by defaults"
             );
         }
+    }
+
+    #[test]
+    fn glob_matches_avoids_exponential_backtracking_and_preserves_class_edge_cases() {
+        let non_matching_path = format!("/a/a/b/b/c/c/d/d/{}", "x".repeat(43));
+        assert_eq!(non_matching_path.len(), 60);
+
+        let started = std::time::Instant::now();
+        assert!(!glob_matches("**/a/**/b/**/c/**/d/**z", &non_matching_path));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(5),
+            "pathological multi-star glob took {:?}",
+            started.elapsed()
+        );
+
+        let repeated_a = "a".repeat(60);
+        let started = std::time::Instant::now();
+        assert!(!glob_matches("********z", &repeated_a));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(5),
+            "collapsed star glob took {:?}",
+            started.elapsed()
+        );
+
+        assert!(glob_matches(
+            "**/a/**/b/**/c/**/d/**z",
+            &format!("{non_matching_path}z")
+        ));
+        assert!(glob_matches("********z", &format!("{repeated_a}z")));
+
+        // Character classes and literal bracket edge cases.
+        assert!(glob_matches("file[a-z].txt", "filem.txt"));
+        assert!(!glob_matches("file[a-z].txt", "file5.txt"));
+        assert!(glob_matches("file[!0-9].txt", "filex.txt"));
+        assert!(!glob_matches("file[!0-9].txt", "file7.txt"));
+        assert!(glob_matches("a[a-]b", "aab"));
+        assert!(glob_matches("a[a-]b", "a-b"));
+        assert!(!glob_matches("a[a-]b", "acb"));
+        assert!(glob_matches("a[]b", "a[]b"));
+        assert!(!glob_matches("a[]b", "axb"));
+        assert!(glob_matches("a[b", "a[b"));
+        assert!(!glob_matches("a[b", "ab"));
     }
 }

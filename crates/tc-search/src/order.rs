@@ -171,7 +171,8 @@ impl LauncherOrder {
             .iter()
             .enumerate()
             .filter_map(|(position, item)| {
-                let signals = item.signals().clone();
+                let mut signals = item.signals().clone();
+                signals.usage.frecency = sanitize_frecency(signals.usage.frecency);
                 let facts = Facts::new(item.profile(), &signals, query, sensitivity)?;
                 Some((
                     position,
@@ -183,6 +184,23 @@ impl LauncherOrder {
                 ))
             })
             .collect();
+
+        let max_unboosted_frecency = scored
+            .iter()
+            .filter(|(_, _, s)| !s.facts.as_ref().is_some_and(|f| f.is_boosted))
+            .map(|(_, _, s)| s.signals.usage.frecency)
+            .fold(1.0_f64, f64::max);
+
+        for (_, _, s) in &mut scored {
+            if let Some(facts) = &mut s.facts {
+                if facts.is_boosted
+                    && max_unboosted_frecency > 1.0
+                    && max_unboosted_frecency > s.signals.usage.frecency
+                {
+                    facts.is_boosted = false;
+                }
+            }
+        }
 
         let length = query.latin.units().len();
         scored.sort_by(|a, b| {
@@ -207,12 +225,14 @@ impl LauncherOrder {
             .iter()
             .enumerate()
             .map(|(position, item)| {
+                let mut signals = item.signals().clone();
+                signals.usage.frecency = sanitize_frecency(signals.usage.frecency);
                 (
                     position,
                     item,
                     Scored {
                         facts: None,
-                        signals: item.signals().clone(),
+                        signals,
                     },
                 )
             })
@@ -452,11 +472,7 @@ fn compare(a: &Scored, b: &Scored, length: usize) -> i32 {
     }
 
     if x.is_boosted != y.is_boosted {
-        let (boosted, other) = if x.is_boosted { (a, b) } else { (b, a) };
-        let used = other.signals.usage.frecency;
-        if !(used > 1.0 && used > boosted.signals.usage.frecency) {
-            return if x.is_boosted { -1 } else { 1 };
-        }
+        return if x.is_boosted { -1 } else { 1 };
     }
 
     if length > 3 && (x.title_exact || y.title_exact) {
@@ -546,8 +562,23 @@ fn term_strength(x: TermHit, y: TermHit) -> i32 {
     0
 }
 
+fn sanitize_frecency(f: f64) -> f64 {
+    if f.is_finite() {
+        if f == 0.0 {
+            0.0
+        } else {
+            f
+        }
+    } else {
+        1.0
+    }
+}
+
 fn frecency(a: &Scored, b: &Scored) -> i32 {
-    descending_f64(a.signals.usage.frecency, b.signals.usage.frecency)
+    descending_f64(
+        sanitize_frecency(a.signals.usage.frecency),
+        sanitize_frecency(b.signals.usage.frecency),
+    )
 }
 
 /// Numeric and case-blind: `Item 2` before `Item 10`.
@@ -577,12 +608,19 @@ fn descending<Value: PartialOrd + Copy>(left: Value, right: Value) -> i32 {
 
 /// The higher value first, for a score that may be equal but not ordered.
 fn descending_f64(left: f64, right: f64) -> i32 {
-    if left == right {
-        0
-    } else if left > right {
-        -1
-    } else {
-        1
+    let norm = |v: f64| {
+        if v == 0.0 {
+            0.0
+        } else if v.is_nan() {
+            f64::NAN
+        } else {
+            v
+        }
+    };
+    match norm(right).total_cmp(&norm(left)) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
     }
 }
 
@@ -599,8 +637,8 @@ fn natural_compare(left: &str, right: &str) -> Ordering {
             (Some(a), Some(b)) => {
                 let order = match (a, b) {
                     (Chunk::Digits(x), Chunk::Digits(y)) => compare_digits(x, y),
-                    (Chunk::Digits(x), Chunk::Text(y)) => compare_digits(x, y),
-                    (Chunk::Text(x), Chunk::Digits(y)) => compare_digits(y, x).reverse(),
+                    (Chunk::Digits(_), Chunk::Text(_)) => Ordering::Less,
+                    (Chunk::Text(_), Chunk::Digits(_)) => Ordering::Greater,
                     (Chunk::Text(x), Chunk::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
                 };
                 if order != Ordering::Equal {
@@ -644,11 +682,15 @@ impl<'a> Iterator for Chunks<'a> {
             self.rest = "";
             return None;
         }
-        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
         let (chunk, tail) = if digits > 0 {
             rest.split_at(digits)
         } else {
-            let letters = rest.chars().take_while(|c| !c.is_ascii_digit()).count();
+            let letters = rest
+                .find(|c: char| c.is_ascii_digit())
+                .unwrap_or(rest.len());
             rest.split_at(letters)
         };
         self.rest = tail;
@@ -1135,6 +1177,104 @@ mod tests {
         assert_eq!(
             CategoryQuery::new(" \nＳＹＳＴＥＭ\tSettings ").name,
             "system settings"
+        );
+    }
+
+    #[test]
+    fn natural_compare_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(natural_compare("Café", "Café"), Ordering::Equal);
+        assert_eq!(natural_compare("Café 2", "Café 10"), Ordering::Less);
+        assert_eq!(natural_compare("Café 10", "Café 2"), Ordering::Greater);
+        let items = [Item::new("Café 10"), Item::new("Café 2")];
+        assert_eq!(
+            rank("cafe", &items),
+            vec!["Café 2".to_string(), "Café 10".to_string()]
+        );
+    }
+
+    #[test]
+    fn ranking_comparator_is_strictly_transitive_and_antisymmetric_on_boost_and_nan() {
+        // Antisymmetry & irreflexivity on NaN in descending_f64
+        let ab = descending_f64(f64::NAN, 5.0);
+        let ba = descending_f64(5.0, f64::NAN);
+        assert_eq!(ab, -ba);
+        assert_ne!(ab, 0);
+        assert_eq!(descending_f64(f64::NAN, f64::NAN), 0);
+        assert_eq!(descending_f64(-0.0, 0.0), 0);
+
+        // Counterexample: 4-char query "test" with
+        // A (boosted=true, frec=10, exact=false),
+        // B (boosted=false, frec=20, exact=false),
+        // C (boosted=false, frec=1, exact=true).
+        let a = Item::new("Test App").frecency(10.0).boosted(&["test"]);
+        let b = Item::new("Testing").frecency(20.0);
+        let c = Item::new("test").frecency(1.0);
+
+        let query = Query::new("test");
+        let make_scored = |item: &Item| {
+            let mut signals = item.signals();
+            signals.usage.frecency = sanitize_frecency(signals.usage.frecency);
+            let facts = Facts::new(&item.profile(), &signals, &query, SearchSensitivity::High)
+                .expect("matches query");
+            Scored {
+                facts: Some(facts),
+                signals,
+            }
+        };
+
+        let sa = make_scored(&a);
+        let sb = make_scored(&b);
+        let sc = make_scored(&c);
+        let candidates = [&sa, &sb, &sc];
+
+        for x in &candidates {
+            assert_eq!(compare(x, x, 4), 0, "irreflexive");
+            for y in &candidates {
+                let xy = compare(x, y, 4);
+                let yx = compare(y, x, 4);
+                assert_eq!(xy, -yx, "antisymmetric");
+                for z in &candidates {
+                    let yz = compare(y, z, 4);
+                    let xz = compare(x, z, 4);
+                    if xy < 0 && yz < 0 {
+                        assert!(xz < 0, "transitive: x < y && y < z => x < z");
+                    }
+                }
+            }
+        }
+
+        // All 6 permutations of [A, B, C] must produce the exact same ranked order.
+        let expected = vec![
+            "test".to_string(),
+            "Testing".to_string(),
+            "Test App".to_string(),
+        ];
+        let perms = [
+            [&a, &b, &c],
+            [&a, &c, &b],
+            [&b, &a, &c],
+            [&b, &c, &a],
+            [&c, &a, &b],
+            [&c, &b, &a],
+        ];
+        for perm in perms {
+            let entries: Vec<Harness> = perm.into_iter().map(Harness::of).collect();
+            let got: Vec<String> =
+                LauncherOrder::ranked(&entries, &query, SearchSensitivity::High, 200)
+                    .into_iter()
+                    .map(|e| e.signals.title.clone())
+                    .collect();
+            assert_eq!(got, expected);
+        }
+
+        // Non-finite frecency is sanitized cleanly without breaking ordering.
+        let nan_items = [
+            Item::new("Alpha").frecency(f64::NAN),
+            Item::new("Alpine").frecency(50.0),
+        ];
+        assert_eq!(
+            rank("alp", &nan_items),
+            vec!["Alpine".to_string(), "Alpha".to_string()]
         );
     }
 }

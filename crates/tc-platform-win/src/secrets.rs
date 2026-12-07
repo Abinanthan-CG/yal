@@ -25,6 +25,64 @@ use windows::Win32::Storage::FileSystem::{
 static SECRETS_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Securely zero a mutable byte slice using volatile writes and a compiler fence
+/// so the optimizer cannot elide the wipe before deallocation.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: `b` is a valid mutable reference inside `buf`.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Securely zero a mutable UTF-16 slice using volatile writes and a compiler fence.
+pub fn zeroize_u16_slice(buf: &mut [u16]) {
+    for word in buf {
+        // SAFETY: `word` is a valid mutable reference inside `buf`.
+        unsafe {
+            std::ptr::write_volatile(word, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Securely zero the backing UTF-8 buffer of a [`String`] and clear its length.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: Zeroing all bytes (`0x00`) produces valid UTF-8 NUL bytes, and we
+    // immediately clear the string afterwards.
+    unsafe {
+        zeroize_bytes(s.as_bytes_mut());
+    }
+    s.clear();
+}
+
+/// RAII guard that removes a temporary file on drop unless explicitly dismissed
+/// after an atomic `MoveFileExW` replacement succeeds.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn dismiss(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// RAII guard that securely zeros and frees buffers allocated by `CryptProtectData` /
 /// `CryptUnprotectData`.
 struct OwnedLocalBlob {
@@ -43,6 +101,7 @@ impl Drop for OwnedLocalBlob {
                         std::ptr::write_volatile(self.blob.pbData.add(i), 0);
                     }
                 }
+                std::sync::atomic::compiler_fence(Ordering::SeqCst);
             }
             // SAFETY: `pbData` was allocated by `CryptProtectData` or `CryptUnprotectData`.
             unsafe {
@@ -75,12 +134,7 @@ pub fn protect_string(plaintext: &str) -> Result<Vec<u8>, String> {
         )
     };
     // Zero our temporary plaintext copy regardless of success.
-    for b in &mut input_bytes {
-        // SAFETY: `b` is a valid mutable reference inside `input_bytes`.
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
+    zeroize_bytes(&mut input_bytes);
     res.map_err(|e| format!("CryptProtectData failed: {e}"))?;
 
     let guard = OwnedLocalBlob {
@@ -131,7 +185,15 @@ pub fn unprotect_string(ciphertext: &[u8]) -> Result<String, String> {
     }
     // SAFETY: `guard.blob.pbData` is non-null and valid for `len` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(guard.blob.pbData, len) }.to_vec();
-    String::from_utf8(bytes).map_err(|e| format!("decrypted secret was not valid UTF-8: {e}"))
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(err) => {
+            let err_msg = format!("decrypted secret was not valid UTF-8: {}", err.utf8_error());
+            let mut raw = err.into_bytes();
+            zeroize_bytes(&mut raw);
+            Err(err_msg)
+        }
+    }
 }
 
 /// Default per-machine/per-user local secrets file (`%LOCALAPPDATA%\yal\secrets.dpapi`).
@@ -167,6 +229,7 @@ fn write_secret_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), S
         serde_json::to_string_pretty(map).map_err(|e| format!("serialize secrets failed: {e}"))?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("dpapi.{}.{seq}.tmp", std::process::id()));
+    let mut tmp_guard = TempFileGuard::new(tmp.clone());
     {
         let mut file =
             std::fs::File::create(&tmp).map_err(|e| format!("create temp secrets failed: {e}"))?;
@@ -198,9 +261,9 @@ fn write_secret_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), S
         )
     };
     if let Err(err) = res {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!("replace secrets failed: {err}"));
     }
+    tmp_guard.dismiss();
     Ok(())
 }
 
@@ -284,6 +347,41 @@ mod tests {
         assert!(!has_secret_at(&path, "translate.deepl.apiKey"));
         assert!(get_secret_at(&path, "translate.deepl.apiKey").is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zeroize_helpers_and_temp_file_guard_wipe_secret_material_and_orphans() {
+        let mut secret_str = "sk-live-super-secret-key".to_string();
+        let ptr = secret_str.as_ptr();
+        let len = secret_str.len();
+        zeroize_string(&mut secret_str);
+        assert!(secret_str.is_empty());
+        // Verify the underlying capacity bytes were zeroed in place.
+        let raw_slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(raw_slice.iter().all(|&b| b == 0));
+
+        let mut wide_buf: Vec<u16> = "secret-utf16".encode_utf16().collect();
+        zeroize_u16_slice(&mut wide_buf);
+        assert!(wide_buf.iter().all(|&w| w == 0));
+
+        // Armed TempFileGuard removes orphaned temp file on drop; dismissed guard keeps it.
+        let dir = std::env::temp_dir().join(format!("yal-tmp-guard-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let orphan_path = dir.join("orphan.tmp");
+        std::fs::write(&orphan_path, b"temp").unwrap();
+        {
+            let _guard = TempFileGuard::new(orphan_path.clone());
+        }
+        assert!(!orphan_path.exists());
+
+        let kept_path = dir.join("kept.tmp");
+        std::fs::write(&kept_path, b"temp").unwrap();
+        {
+            let mut guard = TempFileGuard::new(kept_path.clone());
+            guard.dismiss();
+        }
+        assert!(kept_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

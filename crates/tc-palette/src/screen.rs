@@ -122,7 +122,8 @@ impl ScreenStack {
 
     /// Go back to the root, whatever is stacked.
     pub fn pop_to_root(&mut self) {
-        self.screens.truncate(1);
+        self.screens.clear();
+        self.screens.push(Screen::Launcher);
     }
 
     /// Open a screen the way its own global shortcut does.
@@ -221,5 +222,24 @@ mod tests {
         assert!(!Screen::FileSearch.is_in_tab_cycle());
         assert!(!Screen::Emoji.is_in_tab_cycle());
         assert!(!Screen::Settings.is_in_tab_cycle());
+    }
+
+    #[test]
+    fn pop_to_root_restores_launcher_after_open_global_from_hidden() {
+        let mut stack = ScreenStack::new();
+        stack.open_global(Screen::Clipboard, false);
+        assert_eq!(stack.current(), Screen::Clipboard);
+        assert!(!stack.contains(Screen::Launcher));
+
+        stack.pop_to_root();
+        assert_eq!(stack.current(), Screen::Launcher);
+        assert_eq!(stack.depth(), 1);
+        assert!(stack.contains(Screen::Launcher));
+
+        stack.open_global(Screen::Clipboard, false);
+        stack.push(Screen::Launcher);
+        assert_eq!(stack.current(), Screen::Launcher);
+        assert_eq!(stack.depth(), 1);
+        assert!(stack.contains(Screen::Launcher));
     }
 }

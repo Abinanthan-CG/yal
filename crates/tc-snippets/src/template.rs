@@ -233,7 +233,7 @@ impl SnippetTemplateEngine {
 /// The work-in-progress of an expansion.
 struct Expansion {
     text: String,
-    cursor_character_offset: Option<usize>,
+    cursor_byte_offset: Option<usize>,
     missing_arguments: Vec<MissingArgument>,
     missing_argument_names: HashSet<String>,
     reads_selection: bool,
@@ -247,10 +247,10 @@ impl Expansion {
 
     /// Append another expansion, carrying its cursor and its missing arguments.
     fn append_nested(&mut self, nested: Expansion) {
-        let insertion_offset = grapheme_count(&self.text);
-        if self.cursor_character_offset.is_none() {
-            if let Some(nested_cursor) = nested.cursor_character_offset {
-                self.cursor_character_offset = Some(insertion_offset + nested_cursor);
+        let insertion_offset = self.text.len();
+        if self.cursor_byte_offset.is_none() {
+            if let Some(nested_cursor) = nested.cursor_byte_offset {
+                self.cursor_byte_offset = Some(insertion_offset + nested_cursor);
             }
         }
         self.text.push_str(&nested.text);
@@ -262,8 +262,8 @@ impl Expansion {
 
     /// Remember where the cursor goes, if it is not already known.
     fn mark_cursor(&mut self) {
-        if self.cursor_character_offset.is_none() {
-            self.cursor_character_offset = Some(grapheme_count(&self.text));
+        if self.cursor_byte_offset.is_none() {
+            self.cursor_byte_offset = Some(self.text.len());
         }
     }
 
@@ -277,10 +277,13 @@ impl Expansion {
 
 /// Turn an expansion into the result a caller sees.
 fn result_of(expansion: Expansion) -> ExpansionResult {
+    let cursor_offset_from_end = expansion.cursor_byte_offset.map(|byte_offset| {
+        let total = grapheme_count(&expansion.text);
+        let before = grapheme_count(&expansion.text[..byte_offset]);
+        total.saturating_sub(before)
+    });
     ExpansionResult {
-        cursor_offset_from_end: expansion
-            .cursor_character_offset
-            .map(|offset| grapheme_count(&expansion.text) - offset),
+        cursor_offset_from_end,
         text: expansion.text,
         missing_arguments: expansion.missing_arguments,
         reads_selection: expansion.reads_selection,
@@ -392,7 +395,7 @@ fn expand_text(
 ) -> Expansion {
     let mut expansion = Expansion {
         text: String::new(),
-        cursor_character_offset: None,
+        cursor_byte_offset: None,
         missing_arguments: Vec::new(),
         missing_argument_names: HashSet::new(),
         reads_selection: false,
@@ -589,14 +592,23 @@ fn format_token(token: &DateTimeToken, context: &ExpansionContext) -> String {
 fn apply_offsets(mut date: CivilDateTime, offsets: &[Offset]) -> CivilDateTime {
     for offset in offsets {
         date = match offset.component {
-            OffsetComponent::Minute => date
-                .checked_add(SignedDuration::from_mins(offset.value))
+            OffsetComponent::Minute => offset
+                .value
+                .checked_mul(60)
+                .map(SignedDuration::from_secs)
+                .and_then(|d| date.checked_add(d).ok())
                 .unwrap_or(date),
-            OffsetComponent::Hour => date
-                .checked_add(SignedDuration::from_hours(offset.value))
+            OffsetComponent::Hour => offset
+                .value
+                .checked_mul(3_600)
+                .map(SignedDuration::from_secs)
+                .and_then(|d| date.checked_add(d).ok())
                 .unwrap_or(date),
-            OffsetComponent::Day => date
-                .checked_add(SignedDuration::from_hours(offset.value.saturating_mul(24)))
+            OffsetComponent::Day => offset
+                .value
+                .checked_mul(86_400)
+                .map(SignedDuration::from_secs)
+                .and_then(|d| date.checked_add(d).ok())
                 .unwrap_or(date),
             OffsetComponent::Month | OffsetComponent::Year => shift_months(date.date(), offset)
                 .map(|day| day.to_datetime(date.time()))
@@ -614,10 +626,10 @@ fn shift_months(date: CivilDate, offset: &Offset) -> Option<CivilDate> {
         _ => return Some(date),
     };
 
-    let total_months = i64::from(date.year()) * 12 + i64::from(date.month() - 1) + months;
-    let year = total_months.div_euclid(12);
+    let base_months = i64::from(date.year()) * 12 + i64::from(date.month() - 1);
+    let total_months = base_months.checked_add(months)?;
+    let year = total_months.div_euclid(12).checked_add(years)?;
     let month = total_months.rem_euclid(12) as u32 + 1;
-    let year = year + years;
     if !(1..=9999).contains(&year) {
         return None;
     }

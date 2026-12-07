@@ -1602,6 +1602,13 @@ enum HookAction {
 }
 
 unsafe extern "system" fn service_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        service_hook_proc_inner(code, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| CallNextHookEx(None, code, wparam, lparam))
+}
+
+unsafe fn service_hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
         let is_down = match msg {

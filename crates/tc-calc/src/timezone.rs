@@ -6,7 +6,7 @@
 //! fixed UTC offsets (`UTC+5:30`), and direct IANA names.
 
 use jiff::tz::{Offset, TimeZone};
-use jiff::{ToSpan, Zoned};
+use jiff::{Span, Zoned};
 
 use crate::context::CalcContext;
 use crate::datetime::{format_time, parse_clock_time};
@@ -149,7 +149,10 @@ fn eval_time_in_delay(folded: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
     if !is_duration {
         return None;
     }
-    let shifted_ts = ctx.now_utc.checked_add(secs.seconds()).ok()?;
+    let shifted_ts = ctx
+        .now_utc
+        .checked_add(Span::new().try_seconds(secs).ok()?)
+        .ok()?;
     let (tz, badge) = match place_opt {
         Some(p) => {
             let place = resolve_place(p)?;
@@ -188,7 +191,7 @@ fn eval_time_at_place(folded: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
         (p.trim(), s)
     } else if let Some((p, r)) = body.split_once(" - ") {
         let (s, _) = parse_delay_seconds_default_hours(r.trim())?;
-        (p.trim(), -s)
+        (p.trim(), s.checked_neg()?)
     } else {
         (body, 0)
     };
@@ -196,7 +199,9 @@ fn eval_time_at_place(folded: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
     let place = resolve_place(place_str)?;
     let zoned = ctx.now_utc.to_zoned(place.tz);
     let shifted = if offset_secs != 0 {
-        zoned.checked_add(offset_secs.seconds()).ok()?
+        zoned
+            .checked_add(Span::new().try_seconds(offset_secs).ok()?)
+            .ok()?
     } else {
         zoned
     };
@@ -279,6 +284,9 @@ fn parse_delay_seconds(s: &str) -> Option<(i64, bool)> {
         return None;
     }
     let val = parts[0].parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
     let mult = match parts[1] {
         "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
         "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
@@ -286,7 +294,11 @@ fn parse_delay_seconds(s: &str) -> Option<(i64, bool)> {
         "d" | "day" | "days" => 86_400.0,
         _ => return None,
     };
-    Some(((val * mult).round() as i64, true))
+    let total = (val * mult).round();
+    if !total.is_finite() || total.abs() > 9_007_199_254_740_992.0 {
+        return None;
+    }
+    Some((total as i64, true))
 }
 
 fn parse_delay_seconds_default_hours(s: &str) -> Option<(i64, bool)> {
@@ -294,7 +306,14 @@ fn parse_delay_seconds_default_hours(s: &str) -> Option<(i64, bool)> {
         return Some(res);
     }
     let hours = s.parse::<f64>().ok()?;
-    Some(((hours * 3600.0).round() as i64, true))
+    if !hours.is_finite() {
+        return None;
+    }
+    let total = (hours * 3600.0).round();
+    if !total.is_finite() || total.abs() > 9_007_199_254_740_992.0 {
+        return None;
+    }
+    Some((total as i64, true))
 }
 
 fn format_offset(offset: Offset) -> String {
@@ -641,5 +660,7 @@ mod tests {
         assert!(disp("10ft in m", &ctx).is_none());
         assert!(disp("100 usd in inr", &ctx).is_none());
         assert!(disp("notepad", &ctx).is_none());
+        assert!(disp("time in 1000000000000 seconds", &ctx).is_none());
+        assert!(disp("time in brisbane + 1000000000000 seconds", &ctx).is_none());
     }
 }

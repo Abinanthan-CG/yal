@@ -138,15 +138,22 @@ impl ActionMenuModel {
 
     pub fn select_next(&mut self) {
         let len = self.filtered_indices().len();
-        if self.selected + 1 < len {
-            self.selected += 1;
+        if len == 0 {
+            self.selected = 0;
+            return;
         }
+        let sel = self.selected.min(len - 1);
+        self.selected = if sel + 1 < len { sel + 1 } else { sel };
     }
 
     pub fn select_previous(&mut self) {
-        if self.selected > 0 {
-            self.selected -= 1;
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.selected = 0;
+            return;
         }
+        let sel = self.selected.min(len - 1);
+        self.selected = sel.saturating_sub(1);
     }
 
     /// Total desired height of the floating Action Panel in DIPs for its current filtered rows.
@@ -180,10 +187,11 @@ impl ActionMenuModel {
     /// First filtered row index visible when `max_slots` rows fit in the menu card.
     pub fn scroll_start_for_slots(&self, total: usize, max_slots: usize) -> usize {
         let slots = max_slots.max(1);
-        if total <= slots || self.selected < slots {
+        let sel = self.selected.min(total.saturating_sub(1));
+        if total <= slots || sel < slots {
             0
         } else {
-            (self.selected + 1 - slots).min(total - slots)
+            (sel + 1 - slots).min(total - slots)
         }
     }
 
@@ -277,33 +285,53 @@ impl GridModel {
     }
 
     pub fn select_left(&mut self) {
-        if self.selected > 0 {
-            self.selected -= 1;
+        let len = self.cells.len();
+        if len == 0 {
+            self.selected = 0;
+            return;
         }
+        let sel = self.selected.min(len - 1);
+        self.selected = sel.saturating_sub(1);
     }
 
     pub fn select_right(&mut self) {
-        if self.selected + 1 < self.cells.len() {
-            self.selected += 1;
+        let len = self.cells.len();
+        if len == 0 {
+            self.selected = 0;
+            return;
         }
+        let sel = self.selected.min(len - 1);
+        self.selected = if sel + 1 < len { sel + 1 } else { sel };
     }
 
     pub fn select_up(&mut self) {
-        let cols = self.cols();
-        if self.selected >= cols {
-            self.selected -= cols;
+        let len = self.cells.len();
+        if len == 0 {
+            self.selected = 0;
+            return;
         }
+        let sel = self.selected.min(len - 1);
+        let cols = self.cols();
+        self.selected = if sel >= cols { sel - cols } else { sel };
     }
 
     pub fn select_down(&mut self) {
+        let len = self.cells.len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let sel = self.selected.min(len - 1);
         let cols = self.cols();
-        if self.selected + cols < self.cells.len() {
-            self.selected += cols;
-        } else if !self.cells.is_empty() {
-            let cur_row = self.selected / cols;
-            let last_row = (self.cells.len() - 1) / cols;
+        if sel.saturating_add(cols) < len {
+            self.selected = sel + cols;
+        } else {
+            let cur_row = sel / cols;
+            let last_row = (len - 1) / cols;
             if cur_row < last_row {
-                self.selected = self.cells.len() - 1;
+                self.selected = len - 1;
+            } else {
+                self.selected = sel;
             }
         }
     }
@@ -611,22 +639,33 @@ impl Model {
 
     /// Moves the selection down, stopping at the last row.
     pub fn select_next(&mut self) {
-        if self.selected + 1 < self.rows.len() {
-            self.selected += 1;
+        if self.rows.is_empty() {
+            self.selected = 0;
+            return;
         }
+        let sel = self.selected.min(self.rows.len() - 1);
+        self.selected = if sel + 1 < self.rows.len() {
+            sel + 1
+        } else {
+            sel
+        };
     }
 
     /// Moves the selection up, stopping at the first row.
     pub fn select_previous(&mut self) {
-        if self.selected > 0 {
-            self.selected -= 1;
+        if self.rows.is_empty() {
+            self.selected = 0;
+            return;
         }
+        let sel = self.selected.min(self.rows.len() - 1);
+        self.selected = sel.saturating_sub(1);
     }
 
     /// Jump selection forward to the first row of the next section (`Ctrl+Down`),
     /// or to the final row if already in the last section.
     pub fn select_next_section(&mut self) {
         if self.rows.is_empty() {
+            self.selected = 0;
             return;
         }
         let sel = self.selected.min(self.rows.len() - 1);
@@ -643,6 +682,7 @@ impl Model {
     /// Jump selection backward to the start of the current or previous section (`Ctrl+Up`).
     pub fn select_previous_section(&mut self) {
         if self.rows.is_empty() {
+            self.selected = 0;
             return;
         }
         let sel = self.selected.min(self.rows.len() - 1);
@@ -1204,5 +1244,151 @@ mod tests {
             model.hit_test_dip(100.0, layout.list_top + 20.0, metrics),
             None
         );
+    }
+
+    #[test]
+    fn model_navigation_clamps_out_of_bounds_selection_and_resets_when_empty() {
+        let mut model = Model {
+            rows: vec![Row::named("one"), Row::named("two")],
+            selected: 9,
+            ..Model::default()
+        };
+        model.select_next();
+        assert_eq!(model.selected, 1);
+
+        model.selected = 9;
+        model.select_previous();
+        assert_eq!(model.selected, 0);
+
+        model.rows.clear();
+        model.selected = 9;
+        model.select_next();
+        assert_eq!(model.selected, 0);
+
+        model.selected = 9;
+        model.select_previous();
+        assert_eq!(model.selected, 0);
+
+        model.selected = 9;
+        model.select_next_section();
+        assert_eq!(model.selected, 0);
+
+        model.selected = 9;
+        model.select_previous_section();
+        assert_eq!(model.selected, 0);
+    }
+
+    #[test]
+    fn action_menu_navigation_clamps_out_of_bounds_selection_and_handles_empty() {
+        // Directly 2 items
+        let mut menu = sample_action_menu(2);
+        menu.selected = 9;
+        menu.select_next();
+        assert_eq!(menu.selected, 1);
+
+        menu.selected = 9;
+        menu.select_previous();
+        assert_eq!(menu.selected, 0);
+
+        // Query filtering down to 2 matching items
+        let mut filtered = ActionMenuModel {
+            title: "Actions".to_string(),
+            items: vec![
+                ActionMenuItem::new("a1", "Copy Path", "File"),
+                ActionMenuItem::new("a2", "Open", "General"),
+                ActionMenuItem::new("a3", "Copy Name", "File"),
+                ActionMenuItem::new("a4", "Delete", "Danger"),
+            ],
+            query: "copy".to_string(),
+            selected: 9,
+            hovered: None,
+        };
+        assert_eq!(filtered.filtered_indices().len(), 2);
+        filtered.select_next();
+        assert_eq!(filtered.selected, 1);
+
+        filtered.selected = 9;
+        filtered.select_previous();
+        assert_eq!(filtered.selected, 0);
+
+        // 0 filtered items resets selected to 0
+        filtered.query = "no-match".to_string();
+        filtered.selected = 9;
+        filtered.select_next();
+        assert_eq!(filtered.selected, 0);
+
+        filtered.selected = 9;
+        filtered.select_previous();
+        assert_eq!(filtered.selected, 0);
+
+        // scroll_start_for_slots guards against overflow on out-of-bounds selected
+        let mut wide = sample_action_menu(10);
+        wide.selected = usize::MAX;
+        assert_eq!(wide.scroll_start_for_slots(10, 4), 6);
+        assert_eq!(wide.scroll_start_for_slots(0, 4), 0);
+    }
+
+    #[test]
+    fn grid_navigation_clamps_out_of_bounds_selection_and_resets_when_empty() {
+        let make_cells = |n: usize| -> Vec<GridCell> {
+            (0..n)
+                .map(|i| GridCell {
+                    glyph: format!("{i}"),
+                    name: format!("Cell {i}"),
+                    pinned: false,
+                })
+                .collect()
+        };
+
+        // selected = 9 with 2 cells (4 columns): all 4 directions clamp cleanly into 0..2
+        let mut grid = GridModel {
+            columns: 4,
+            cells: make_cells(2),
+            selected: 9,
+            hovered: None,
+        };
+        grid.select_left();
+        assert_eq!(grid.selected, 0);
+
+        grid.selected = 9;
+        grid.select_right();
+        assert_eq!(grid.selected, 1);
+
+        grid.selected = 9;
+        grid.select_up();
+        assert_eq!(grid.selected, 1);
+
+        grid.selected = 9;
+        grid.select_down();
+        assert_eq!(grid.selected, 1);
+
+        // selected = 15 with 8 cells (4 cols): select_up clamps to 7 then moves to 3
+        let mut grid8 = GridModel {
+            columns: 4,
+            cells: make_cells(8),
+            selected: 15,
+            hovered: None,
+        };
+        grid8.select_up();
+        assert_eq!(grid8.selected, 3);
+
+        // Empty grid resets selected to 0 for all directions
+        let mut empty = GridModel {
+            columns: 4,
+            cells: Vec::new(),
+            selected: 9,
+            hovered: None,
+        };
+        empty.select_left();
+        assert_eq!(empty.selected, 0);
+        empty.selected = 9;
+        empty.select_right();
+        assert_eq!(empty.selected, 0);
+        empty.selected = 9;
+        empty.select_up();
+        assert_eq!(empty.selected, 0);
+        empty.selected = 9;
+        empty.select_down();
+        assert_eq!(empty.selected, 0);
     }
 }

@@ -885,12 +885,13 @@ fn is_valid_var_name(s: &str) -> bool {
 
 fn contains_word_ci(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
-    let n = needle.len();
+    let needle_bytes = needle.as_bytes();
+    let n = needle_bytes.len();
     if bytes.len() < n {
         return false;
     }
     for i in 0..=bytes.len() - n {
-        if haystack[i..i + n].eq_ignore_ascii_case(needle) {
+        if bytes[i..i + n].eq_ignore_ascii_case(needle_bytes) {
             let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let right_ok = i + n == bytes.len()
                 || !(bytes[i + n].is_ascii_alphanumeric() || bytes[i + n] == b'_');
@@ -1044,6 +1045,19 @@ mod swiss_army_tests {
         assert_eq!(
             swap_units_query("5 km in miles").as_deref(),
             Some("5 miles in km")
+        );
+    }
+
+    #[test]
+    fn contains_word_ci_does_not_panic_on_multibyte_utf8_with_last_answer() {
+        let ctx_ans = CalcContext::live().with_last_answer(Some(10.0));
+        assert_eq!(
+            evaluate_with_context("2 × 3", &FullCatalog, &ctx_ans).display(),
+            Some("6")
+        );
+        assert_eq!(
+            evaluate_with_context("ans × 3", &FullCatalog, &ctx_ans).display(),
+            Some("30")
         );
     }
 

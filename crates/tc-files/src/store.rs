@@ -12,7 +12,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 use crate::index::{walk_once, Backing, Entry, WalkReport};
 use crate::scope::IgnoreRules;
@@ -42,16 +43,19 @@ pub struct IndexStore {
 }
 
 const UPSERT_ENTRY_SQL: &str = "INSERT INTO file_index_entries
-        (path, name, parent, size, modified_ns, is_dir)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        (path, name, parent, size, modified_ns, is_dir, name_folded, path_folded)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
      ON CONFLICT(path) DO UPDATE SET
         name = excluded.name,
         parent = excluded.parent,
         size = excluded.size,
         modified_ns = excluded.modified_ns,
-        is_dir = excluded.is_dir";
+        is_dir = excluded.is_dir,
+        name_folded = excluded.name_folded,
+        path_folded = excluded.path_folded";
 
 const WALK_BATCH_DIRS: usize = 250;
+const MAX_SQL_LIKE_WORDS: usize = 32;
 
 impl IndexStore {
     /// Open the index at a place, creating the tables if they are not there.
@@ -60,7 +64,7 @@ impl IndexStore {
             path: path.to_string_lossy().to_string(),
             source: std::io::Error::other(source),
         })?;
-        let store = IndexStore { connection };
+        let mut store = IndexStore { connection };
         store.configure_pragmas(true)?;
         store.migrate()?;
         Ok(store)
@@ -70,7 +74,7 @@ impl IndexStore {
     /// session that must not write anything to the disk.
     pub fn open_in_memory() -> Result<IndexStore, StoreError> {
         let connection = Connection::open_in_memory()?;
-        let store = IndexStore { connection };
+        let mut store = IndexStore { connection };
         store.configure_pragmas(false)?;
         store.migrate()?;
         Ok(store)
@@ -96,7 +100,7 @@ impl IndexStore {
     }
 
     /// Create the tables, indexes, and FTS5 trigram virtual table if they are not there yet.
-    fn migrate(&self) -> Result<(), StoreError> {
+    fn migrate(&mut self) -> Result<(), StoreError> {
         self.connection.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS file_index_dirs (
@@ -110,7 +114,9 @@ impl IndexStore {
                 parent      TEXT NOT NULL,
                 size        INTEGER NOT NULL,
                 modified_ns INTEGER NOT NULL,
-                is_dir      INTEGER NOT NULL
+                is_dir      INTEGER NOT NULL,
+                name_folded TEXT NOT NULL DEFAULT '',
+                path_folded TEXT NOT NULL DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS file_index_entries_parent
@@ -126,38 +132,48 @@ impl IndexStore {
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS file_index_fts USING fts5(
-                name,
-                path,
-                content='file_index_entries',
-                content_rowid='rowid',
-                tokenize='trigram remove_diacritics 1'
-            );
-
-            CREATE TRIGGER IF NOT EXISTS file_index_entries_ai
-            AFTER INSERT ON file_index_entries BEGIN
-                INSERT INTO file_index_fts(rowid, name, path)
-                VALUES (new.rowid, new.name, new.path);
-            END;
-
-            CREATE TRIGGER IF NOT EXISTS file_index_entries_ad
-            AFTER DELETE ON file_index_entries BEGIN
-                INSERT INTO file_index_fts(file_index_fts, rowid, name, path)
-                VALUES ('delete', old.rowid, old.name, old.path);
-            END;
-
-            CREATE TRIGGER IF NOT EXISTS file_index_entries_au
-            AFTER UPDATE ON file_index_entries BEGIN
-                INSERT INTO file_index_fts(file_index_fts, rowid, name, path)
-                VALUES ('delete', old.rowid, old.name, old.path);
-                INSERT INTO file_index_fts(rowid, name, path)
-                VALUES (new.rowid, new.name, new.path);
-            END;
             "#,
         )?;
 
-        // One-time backfill when upgrading an existing pre-FTS5 database on disk.
+        // Inspect existing schema before creating the name_folded index so legacy
+        // 6-column databases can be upgraded in place.
+        let mut columns = HashSet::new();
+        {
+            let mut stmt = self
+                .connection
+                .prepare("PRAGMA table_info(file_index_entries)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for row in rows {
+                columns.insert(row?);
+            }
+        }
+        if !columns.contains("name_folded") {
+            self.connection.execute(
+                "ALTER TABLE file_index_entries ADD COLUMN name_folded TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !columns.contains("path_folded") {
+            self.connection.execute(
+                "ALTER TABLE file_index_entries ADD COLUMN path_folded TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS file_index_entries_name_folded
+             ON file_index_entries (name_folded COLLATE NOCASE)",
+            [],
+        )?;
+
+        let fold_version: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM file_index_meta WHERE key = 'fold_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
         let fts_version: Option<String> = self
             .connection
             .query_row(
@@ -166,23 +182,95 @@ impl IndexStore {
                 |row| row.get(0),
             )
             .optional()?;
-        if fts_version.as_deref() != Some("1") {
-            let entry_count: i64 = self.connection.query_row(
-                "SELECT COUNT(*) FROM file_index_entries",
-                [],
-                |row| row.get(0),
+
+        if fold_version.as_deref() != Some("1") || fts_version.as_deref() != Some("2") {
+            let tx = self.connection.transaction()?;
+            tx.execute_batch(
+                r#"
+                DROP TRIGGER IF EXISTS file_index_entries_ai;
+                DROP TRIGGER IF EXISTS file_index_entries_ad;
+                DROP TRIGGER IF EXISTS file_index_entries_au;
+                DROP TABLE IF EXISTS file_index_fts;
+                "#,
             )?;
+
+            if fold_version.as_deref() != Some("1") {
+                let mut to_backfill: Vec<(i64, String, String)> = Vec::new();
+                {
+                    let mut stmt =
+                        tx.prepare("SELECT rowid, name, path FROM file_index_entries")?;
+                    let rows =
+                        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                    for row in rows {
+                        to_backfill.push(row?);
+                    }
+                }
+                if !to_backfill.is_empty() {
+                    let mut update = tx.prepare(
+                        "UPDATE file_index_entries
+                         SET name_folded = ?1, path_folded = ?2
+                         WHERE rowid = ?3",
+                    )?;
+                    for (rowid, name, path) in to_backfill {
+                        update.execute(params![fold(&name), fold(&path), rowid])?;
+                    }
+                }
+            }
+
+            tx.execute_batch(
+                r#"
+                CREATE VIRTUAL TABLE file_index_fts USING fts5(
+                    name_folded,
+                    path_folded,
+                    content='file_index_entries',
+                    content_rowid='rowid',
+                    tokenize='trigram remove_diacritics 1'
+                );
+
+                CREATE TRIGGER file_index_entries_ai
+                AFTER INSERT ON file_index_entries BEGIN
+                    INSERT INTO file_index_fts(rowid, name_folded, path_folded)
+                    VALUES (new.rowid, new.name_folded, new.path_folded);
+                END;
+
+                CREATE TRIGGER file_index_entries_ad
+                AFTER DELETE ON file_index_entries BEGIN
+                    INSERT INTO file_index_fts(file_index_fts, rowid, name_folded, path_folded)
+                    VALUES ('delete', old.rowid, old.name_folded, old.path_folded);
+                END;
+
+                CREATE TRIGGER file_index_entries_au
+                AFTER UPDATE OF name, path, name_folded, path_folded ON file_index_entries BEGIN
+                    INSERT INTO file_index_fts(file_index_fts, rowid, name_folded, path_folded)
+                    VALUES ('delete', old.rowid, old.name_folded, old.path_folded);
+                    INSERT INTO file_index_fts(rowid, name_folded, path_folded)
+                    VALUES (new.rowid, new.name_folded, new.path_folded);
+                END;
+                "#,
+            )?;
+
+            let entry_count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM file_index_entries", [], |row| {
+                    row.get(0)
+                })?;
             if entry_count > 0 {
-                self.connection.execute(
+                tx.execute(
                     "INSERT INTO file_index_fts(file_index_fts) VALUES('rebuild')",
                     [],
                 )?;
             }
-            self.connection.execute(
-                "INSERT INTO file_index_meta (key, value) VALUES ('fts_version', '1')
+
+            tx.execute(
+                "INSERT INTO file_index_meta (key, value) VALUES ('fold_version', '1')
                  ON CONFLICT(key) DO UPDATE SET value = '1'",
                 [],
             )?;
+            tx.execute(
+                "INSERT INTO file_index_meta (key, value) VALUES ('fts_version', '2')
+                 ON CONFLICT(key) DO UPDATE SET value = '2'",
+                [],
+            )?;
+            tx.commit()?;
         }
 
         Ok(())
@@ -279,106 +367,227 @@ impl IndexStore {
 
     /// Fast indexed candidate lookup for `query` without loading all rows into RAM.
     ///
-    /// - Queries whose words are all `>= 3` characters use the SQLite FTS5
-    ///   trigram index (`name` matches first, then `path` matches up to `limit`),
-    ///   running in ~1–4 ms on 200k+ indexed files.
-    /// - Shorter 1–2 character queries use indexed prefix + bounded `LIKE` on `name`.
+    /// - Queries with at least one `>= 3` character word use the SQLite FTS5
+    ///   trigram index on folded columns (`name_folded` first, then `path_folded`),
+    ///   AND-filtering every query word (including `< 3` char words) via `LIKE`.
+    /// - Shorter queries (all words `< 3` chars) use indexed prefix + `LIKE` on
+    ///   `name_folded`, plus `path_folded` when `query.trim()` has `>= 3` chars.
     pub fn search_candidates(&self, query: &str, limit: usize) -> Result<Vec<Entry>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let words: Vec<String> = query
-            .split_whitespace()
-            .map(fold)
-            .filter(|w| !w.is_empty())
-            .collect();
+        let mut words: Vec<String> = Vec::new();
+        for raw in query.split_whitespace() {
+            let folded = fold(raw);
+            if !folded.is_empty() && !words.contains(&folded) {
+                words.push(folded);
+            }
+        }
         if words.is_empty() {
             return Ok(Vec::new());
         }
 
+        let allow_path_match = query.trim().chars().count() >= 3;
+        let sql_word_count = words.len().min(MAX_SQL_LIKE_WORDS);
+        let sql_words = &words[..sql_word_count];
+        let extra_words = &words[sql_word_count..];
+
         let mut results = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        let fts_words: Vec<String> = words
+        let fts_words: Vec<String> = sql_words
             .iter()
             .filter(|w| w.chars().count() >= 3)
             .cloned()
             .collect();
         if !fts_words.is_empty() {
-            let name_match = build_fts_query("name", &fts_words);
-            self.append_fts_matches(&name_match, limit, &mut seen, &mut results)?;
+            let name_match = build_fts_query("name_folded", &fts_words);
+            self.append_fts_matches(
+                &name_match,
+                "e.name_folded",
+                sql_words,
+                extra_words,
+                false,
+                limit,
+                &mut seen,
+                &mut results,
+            )?;
 
-            if results.len() < limit {
-                let remaining = limit - results.len();
-                let path_match = build_fts_query("path", &fts_words);
-                self.append_fts_matches(&path_match, remaining, &mut seen, &mut results)?;
+            if results.len() < limit && allow_path_match {
+                let path_match = build_fts_query("path_folded", &fts_words);
+                self.append_fts_matches(
+                    &path_match,
+                    "e.path_folded",
+                    sql_words,
+                    extra_words,
+                    true,
+                    limit,
+                    &mut seen,
+                    &mut results,
+                )?;
             }
             return Ok(results);
         }
 
-        // Short 1–2 character query: fast indexed prefix lookup first, then bounded LIKE.
-        let first_prefix = format!("{}%", escape_like(&words[0]));
-        {
-            let mut stmt = self.connection.prepare_cached(
-                "SELECT path, name, parent, size, modified_ns, is_dir
-                 FROM file_index_entries
-                 WHERE name LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![first_prefix, (limit * 2) as i64], row_to_entry)?;
-            for row in rows {
-                let entry = row?;
-                if seen.insert(entry.path.clone()) {
-                    results.push(entry);
-                    if results.len() >= limit {
-                        return Ok(results);
-                    }
-                }
-            }
-        }
+        // Short query (all words < 3 chars): indexed prefix pass first, then contains.
+        self.append_like_matches(
+            "name_folded",
+            true,
+            sql_words,
+            extra_words,
+            false,
+            limit,
+            &mut seen,
+            &mut results,
+        )?;
 
         if results.len() < limit {
-            let contains = format!("%{}%", escape_like(&words[0]));
-            let mut stmt = self.connection.prepare_cached(
-                "SELECT path, name, parent, size, modified_ns, is_dir
-                 FROM file_index_entries
-                 WHERE name LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                 LIMIT ?2",
+            self.append_like_matches(
+                "name_folded",
+                false,
+                sql_words,
+                extra_words,
+                false,
+                limit,
+                &mut seen,
+                &mut results,
             )?;
-            let rows = stmt.query_map(params![contains, (limit * 2) as i64], row_to_entry)?;
-            for row in rows {
-                let entry = row?;
-                if seen.insert(entry.path.clone()) {
-                    results.push(entry);
-                    if results.len() >= limit {
-                        break;
-                    }
-                }
-            }
+        }
+
+        if results.len() < limit && allow_path_match {
+            self.append_like_matches(
+                "path_folded",
+                false,
+                sql_words,
+                extra_words,
+                true,
+                limit,
+                &mut seen,
+                &mut results,
+            )?;
         }
 
         Ok(results)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_fts_matches(
         &self,
         fts_expr: &str,
+        column: &str,
+        sql_words: &[String],
+        extra_words: &[String],
+        check_path: bool,
         limit: usize,
         seen: &mut HashSet<String>,
         out: &mut Vec<Entry>,
     ) -> Result<(), StoreError> {
-        let mut stmt = self.connection.prepare_cached(
+        let mut sql = String::from(
             "SELECT e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
              FROM file_index_fts
              JOIN file_index_entries AS e ON e.rowid = file_index_fts.rowid
-             WHERE file_index_fts MATCH ?1
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![fts_expr, limit as i64], row_to_entry)?;
+             WHERE file_index_fts MATCH ?1",
+        );
+        let mut bind_values: Vec<Value> = Vec::with_capacity(sql_words.len() + 2);
+        bind_values.push(Value::Text(fts_expr.to_string()));
+
+        for word in sql_words {
+            let idx = bind_values.len() + 1;
+            sql.push_str(&format!(" AND {column} LIKE ?{idx} ESCAPE '\\'"));
+            bind_values.push(Value::Text(format!("%{}%", escape_like(word))));
+        }
+        if extra_words.is_empty() {
+            let idx = bind_values.len() + 1;
+            sql.push_str(&format!(" LIMIT ?{idx}"));
+            bind_values.push(Value::Integer(limit as i64));
+        }
+
+        let mut stmt = self.connection.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind_values), row_to_entry)?;
         for row in rows {
             let entry = row?;
+            if !extra_words.is_empty() {
+                let haystack = if check_path {
+                    fold(&entry.path)
+                } else {
+                    fold(&entry.name)
+                };
+                if !extra_words.iter().all(|w| haystack.contains(w)) {
+                    continue;
+                }
+            }
             if seen.insert(entry.path.clone()) {
                 out.push(entry);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_like_matches(
+        &self,
+        column: &str,
+        first_is_prefix: bool,
+        sql_words: &[String],
+        extra_words: &[String],
+        check_path: bool,
+        limit: usize,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), StoreError> {
+        let mut sql = String::from(
+            "SELECT path, name, parent, size, modified_ns, is_dir
+             FROM file_index_entries
+             WHERE ",
+        );
+        let mut bind_values: Vec<Value> = Vec::with_capacity(sql_words.len() + 1);
+
+        for (i, word) in sql_words.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(" AND ");
+            }
+            let idx = bind_values.len() + 1;
+            if i == 0 && first_is_prefix {
+                if has_like_special(word) {
+                    sql.push_str(&format!("{column} LIKE ?{idx} ESCAPE '\\'"));
+                    bind_values.push(Value::Text(format!("{}%", escape_like(word))));
+                } else {
+                    sql.push_str(&format!("{column} LIKE ?{idx}"));
+                    bind_values.push(Value::Text(format!("{word}%")));
+                }
+            } else {
+                sql.push_str(&format!("{column} LIKE ?{idx} ESCAPE '\\'"));
+                bind_values.push(Value::Text(format!("%{}%", escape_like(word))));
+            }
+        }
+        if extra_words.is_empty() {
+            let idx = bind_values.len() + 1;
+            sql.push_str(&format!(" LIMIT ?{idx}"));
+            bind_values.push(Value::Integer(limit as i64));
+        }
+
+        let mut stmt = self.connection.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind_values), row_to_entry)?;
+        for row in rows {
+            let entry = row?;
+            if !extra_words.is_empty() {
+                let haystack = if check_path {
+                    fold(&entry.path)
+                } else {
+                    fold(&entry.name)
+                };
+                if !extra_words.iter().all(|w| haystack.contains(w)) {
+                    continue;
+                }
+            }
+            if seen.insert(entry.path.clone()) {
+                out.push(entry);
+                if out.len() >= limit {
+                    break;
+                }
             }
         }
         Ok(())
@@ -463,7 +672,9 @@ impl Backing for IndexStore {
                     entry.parent,
                     entry.size as i64,
                     entry.modified_ns,
-                    i64::from(entry.is_dir)
+                    i64::from(entry.is_dir),
+                    fold(&entry.name),
+                    fold(&entry.path)
                 ],
             );
         }
@@ -510,6 +721,10 @@ fn build_fts_query(column: &str, words: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" AND ")
+}
+
+fn has_like_special(term: &str) -> bool {
+    term.chars().any(|ch| matches!(ch, '%' | '_' | '\\'))
 }
 
 fn escape_like(term: &str) -> String {
@@ -625,7 +840,9 @@ impl Backing for ChunkedBacking<'_> {
                     entry.parent,
                     entry.size as i64,
                     entry.modified_ns,
-                    i64::from(entry.is_dir)
+                    i64::from(entry.is_dir),
+                    fold(&entry.name),
+                    fold(&entry.path)
                 ]);
             }
         }
@@ -679,7 +896,9 @@ pub fn rebuild(
     let building = building_path(path);
     let old = old_path(path);
     std::fs::remove_file(&building).ok();
+    remove_sidecars(&building);
     std::fs::remove_file(&old).ok();
+    remove_sidecars(&old);
 
     let mut store = IndexStore::open(&building)?;
     let report = store.walk_batched(roots, rules, home);
@@ -688,29 +907,110 @@ pub fn rebuild(
         .map(|since| i64::try_from(since.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0);
     store.set_built_at(when)?;
+    // Flush WAL into the main DB file and switch to DELETE mode before closing
+    // so no WAL/SHM sidecars are needed when renaming into place.
+    store
+        .connection
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
     // The connection has to let go of the file before it can be renamed.
     store
         .connection
         .close()
         .map_err(|(_, error)| StoreError::Sqlite(error))?;
+    remove_sidecars(&building);
 
-    // The old index steps aside, the new one takes its place, and the old one
-    // is thrown away.
-    let had_old = path.exists();
-    if had_old {
-        std::fs::rename(path, &old).map_err(|source| StoreError::Open {
-            path: old.to_string_lossy().to_string(),
-            source,
-        })?;
-    }
-    std::fs::rename(&building, path).map_err(|source| StoreError::Open {
-        path: path.to_string_lossy().to_string(),
-        source,
-    })?;
-    std::fs::remove_file(&old).ok();
+    swap_rebuilt_files(&building, path, &old)?;
 
     let store = IndexStore::open(path)?;
     Ok((store, report))
+}
+
+fn sidecar_paths(db_path: &Path) -> (PathBuf, PathBuf) {
+    let mut wal_name = db_path.file_name().unwrap_or_default().to_os_string();
+    wal_name.push("-wal");
+    let mut shm_name = db_path.file_name().unwrap_or_default().to_os_string();
+    shm_name.push("-shm");
+    (
+        db_path.with_file_name(wal_name),
+        db_path.with_file_name(shm_name),
+    )
+}
+
+fn remove_sidecars(db_path: &Path) {
+    let (wal, shm) = sidecar_paths(db_path);
+    std::fs::remove_file(&wal).ok();
+    std::fs::remove_file(&shm).ok();
+}
+
+fn swap_rebuilt_files(building: &Path, path: &Path, old: &Path) -> Result<(), StoreError> {
+    let (path_wal, path_shm) = sidecar_paths(path);
+    let (old_wal, old_shm) = sidecar_paths(old);
+
+    let had_old = path.exists();
+    let mut moved_wal = false;
+    let mut moved_shm = false;
+
+    if had_old {
+        std::fs::rename(path, old).map_err(|source| StoreError::Open {
+            path: old.to_string_lossy().to_string(),
+            source,
+        })?;
+        if path_wal.exists() {
+            std::fs::remove_file(&old_wal).ok();
+            if std::fs::rename(&path_wal, &old_wal).is_ok() {
+                moved_wal = true;
+            } else {
+                std::fs::remove_file(&path_wal).ok();
+            }
+        }
+        if path_shm.exists() {
+            std::fs::remove_file(&old_shm).ok();
+            if std::fs::rename(&path_shm, &old_shm).is_ok() {
+                moved_shm = true;
+            } else {
+                std::fs::remove_file(&path_shm).ok();
+            }
+        }
+    }
+    // Ensure no stale WAL/SHM sidecars sit beside the target path before swapping in.
+    remove_sidecars(path);
+    if path_wal.exists() || path_shm.exists() {
+        if had_old {
+            let _ = std::fs::rename(old, path);
+            if moved_wal {
+                let _ = std::fs::rename(&old_wal, &path_wal);
+            }
+            if moved_shm {
+                let _ = std::fs::rename(&old_shm, &path_shm);
+            }
+        }
+        return Err(StoreError::Open {
+            path: path.to_string_lossy().to_string(),
+            source: std::io::Error::other(
+                "stale SQLite WAL/SHM sidecar could not be removed before swap",
+            ),
+        });
+    }
+
+    if let Err(source) = std::fs::rename(building, path) {
+        if had_old {
+            let _ = std::fs::rename(old, path);
+            if moved_wal {
+                let _ = std::fs::rename(&old_wal, &path_wal);
+            }
+            if moved_shm {
+                let _ = std::fs::rename(&old_shm, &path_shm);
+            }
+        }
+        return Err(StoreError::Open {
+            path: path.to_string_lossy().to_string(),
+            source,
+        });
+    }
+
+    std::fs::remove_file(old).ok();
+    remove_sidecars(old);
+    Ok(())
 }
 
 /// The file the new index is built in, beside the old one.
@@ -972,5 +1272,315 @@ mod tests {
         let recent = store.recent_candidates(10).expect("recent");
         assert_eq!(recent.len(), 2);
         assert!(recent.iter().all(|e| !e.is_dir));
+    }
+
+    #[test]
+    fn rebuild_recovers_from_stale_wal_and_shm_sidecars() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("scoped");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("first.txt"), b"1").unwrap();
+        let index = dir.path().join("index.sqlite3");
+
+        let (store, _) = rebuild(
+            &index,
+            std::slice::from_ref(&root),
+            &IgnoreRules::empty(),
+            dir.path(),
+        )
+        .expect("initial rebuild");
+        store.close().expect("close initial store");
+
+        // Plant corrupt/stale WAL and SHM sidecars beside target, building, and old.
+        let (wal, shm) = sidecar_paths(&index);
+        let (b_wal, b_shm) = sidecar_paths(&building_path(&index));
+        let (o_wal, o_shm) = sidecar_paths(&old_path(&index));
+        for sidecar in [&wal, &shm, &b_wal, &b_shm, &o_wal, &o_shm] {
+            std::fs::write(sidecar, b"corrupt-stale-sidecar-bytes").unwrap();
+        }
+
+        std::fs::remove_file(root.join("first.txt")).unwrap();
+        std::fs::write(root.join("second.txt"), b"22").unwrap();
+
+        let (store, _report) = rebuild(
+            &index,
+            std::slice::from_ref(&root),
+            &IgnoreRules::empty(),
+            dir.path(),
+        )
+        .expect("rebuild over stale sidecars");
+
+        let integrity: String = store
+            .connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity_check");
+        assert_eq!(integrity, "ok");
+
+        let names: Vec<String> = store
+            .entries()
+            .expect("entries")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec!["second.txt".to_string()]);
+
+        assert!(!building_path(&index).exists());
+        assert!(!old_path(&index).exists());
+        assert!(!b_wal.exists());
+        assert!(!b_shm.exists());
+        assert!(!o_wal.exists());
+        assert!(!o_shm.exists());
+
+        store.close().expect("close rebuilt store");
+        assert!(!wal.exists(), "no stale -wal sidecar after close");
+        assert!(!shm.exists(), "no stale -shm sidecar after close");
+    }
+
+    #[test]
+    fn swap_rebuilt_files_rolls_back_when_building_rename_fails() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = dir.path().join("index.sqlite3");
+        let building = building_path(&index);
+        let old = old_path(&index);
+        let (wal, shm) = sidecar_paths(&index);
+        let (old_wal, old_shm) = sidecar_paths(&old);
+
+        std::fs::write(&index, b"original-index-bytes").unwrap();
+        std::fs::write(&wal, b"original-wal-bytes").unwrap();
+        std::fs::write(&shm, b"original-shm-bytes").unwrap();
+
+        // `building` does not exist, so renaming `building -> index` must fail
+        // after `index -> old` succeeded, triggering rollback.
+        let err = swap_rebuilt_files(&building, &index, &old);
+        assert!(err.is_err());
+
+        assert!(index.exists());
+        assert_eq!(std::fs::read(&index).unwrap(), b"original-index-bytes");
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(&wal).unwrap(), b"original-wal-bytes");
+        assert_eq!(std::fs::read(&shm).unwrap(), b"original-shm-bytes");
+        assert!(!old_wal.exists());
+        assert!(!old_shm.exists());
+    }
+
+    #[test]
+    fn search_candidates_finds_accented_single_char_query() {
+        let mut store = IndexStore::open_in_memory().expect("store");
+        store.rewrite_entries(
+            "C:\\Users\\dabin\\Documents",
+            &[entry(
+                "C:\\Users\\dabin\\Documents\\café.txt",
+                "C:\\Users\\dabin\\Documents",
+                "café.txt",
+                false,
+            )],
+        );
+
+        let hits = store.search_candidates("é", 20).expect("accent search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "café.txt");
+    }
+
+    #[test]
+    fn search_candidates_enforces_all_short_words() {
+        let mut store = IndexStore::open_in_memory().expect("store");
+        let mut rows: Vec<Entry> = (0..30)
+            .map(|i| {
+                let name = format!("a_only_{i}.txt");
+                entry(&format!("C:\\dir\\{name}"), "C:\\dir", &name, false)
+            })
+            .collect();
+        rows.push(entry(
+            "C:\\dir\\a_and_z.txt",
+            "C:\\dir",
+            "a_and_z.txt",
+            false,
+        ));
+        store.rewrite_entries("C:\\dir", &rows);
+
+        let hits = store.search_candidates("a z", 5).expect("short multi-word");
+        let names: Vec<&str> = hits.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a_and_z.txt"]);
+    }
+
+    #[test]
+    fn search_candidates_enforces_short_words_with_fts_words() {
+        let mut store = IndexStore::open_in_memory().expect("store");
+        let mut rows: Vec<Entry> = (0..30)
+            .map(|i| {
+                let name = format!("foo_bar_{i}.log");
+                entry(&format!("C:\\dir\\{name}"), "C:\\dir", &name, false)
+            })
+            .collect();
+        rows.push(entry(
+            "C:\\dir\\foo_bar_x.txt",
+            "C:\\dir",
+            "foo_bar_x.txt",
+            false,
+        ));
+        store.rewrite_entries("C:\\dir", &rows);
+
+        let hits = store
+            .search_candidates("foo bar x", 5)
+            .expect("mixed length query");
+        let names: Vec<&str> = hits.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["foo_bar_x.txt"]);
+
+        // Also verify with .txt distractors using a short word not present in ".txt".
+        let mut txt_rows: Vec<Entry> = (0..30)
+            .map(|i| {
+                let name = format!("foo_bar_{i}.txt");
+                entry(&format!("C:\\dir2\\{name}"), "C:\\dir2", &name, false)
+            })
+            .collect();
+        txt_rows.push(entry(
+            "C:\\dir2\\foo_bar_q.txt",
+            "C:\\dir2",
+            "foo_bar_q.txt",
+            false,
+        ));
+        store.rewrite_entries("C:\\dir2", &txt_rows);
+
+        let q_hits = store
+            .search_candidates("foo bar q", 5)
+            .expect("mixed length query with .txt distractors");
+        let q_names: Vec<&str> = q_hits.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(q_names, vec!["foo_bar_q.txt"]);
+    }
+
+    #[test]
+    fn search_candidates_path_fallback_not_starved_by_name_matches() {
+        let mut store = IndexStore::open_in_memory().expect("store");
+        store.rewrite_entries(
+            "C:\\work\\myproj",
+            &[
+                entry(
+                    "C:\\work\\myproj\\myproj_a.txt",
+                    "C:\\work\\myproj",
+                    "myproj_a.txt",
+                    false,
+                ),
+                entry(
+                    "C:\\work\\myproj\\myproj_b.txt",
+                    "C:\\work\\myproj",
+                    "myproj_b.txt",
+                    false,
+                ),
+                entry(
+                    "C:\\work\\myproj\\notes.txt",
+                    "C:\\work\\myproj",
+                    "notes.txt",
+                    false,
+                ),
+            ],
+        );
+
+        let hits = store.search_candidates("myproj", 3).expect("path fallback");
+        let names: Vec<&str> = hits.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"myproj_a.txt"));
+        assert!(names.contains(&"myproj_b.txt"));
+        assert!(names.contains(&"notes.txt"));
+    }
+
+    #[test]
+    fn migrate_upgrades_legacy_six_column_schema_and_preserves_data() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("legacy.sqlite3");
+
+        {
+            let conn = Connection::open(&db_path).expect("open legacy");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE file_index_dirs (
+                    path      TEXT PRIMARY KEY,
+                    mtime_ns  INTEGER NOT NULL
+                );
+                CREATE TABLE file_index_entries (
+                    path        TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    parent      TEXT NOT NULL,
+                    size        INTEGER NOT NULL,
+                    modified_ns INTEGER NOT NULL,
+                    is_dir      INTEGER NOT NULL
+                );
+                CREATE TABLE file_index_meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE file_index_fts USING fts5(
+                    name,
+                    path,
+                    content='file_index_entries',
+                    content_rowid='rowid',
+                    tokenize='trigram remove_diacritics 1'
+                );
+                CREATE TRIGGER file_index_entries_ai
+                AFTER INSERT ON file_index_entries BEGIN
+                    INSERT INTO file_index_fts(rowid, name, path)
+                    VALUES (new.rowid, new.name, new.path);
+                END;
+                CREATE TRIGGER file_index_entries_ad
+                AFTER DELETE ON file_index_entries BEGIN
+                    INSERT INTO file_index_fts(file_index_fts, rowid, name, path)
+                    VALUES ('delete', old.rowid, old.name, old.path);
+                END;
+                CREATE TRIGGER file_index_entries_au
+                AFTER UPDATE ON file_index_entries BEGIN
+                    INSERT INTO file_index_fts(file_index_fts, rowid, name, path)
+                    VALUES ('delete', old.rowid, old.name, old.path);
+                    INSERT INTO file_index_fts(rowid, name, path)
+                    VALUES (new.rowid, new.name, new.path);
+                END;
+                "#,
+            )
+            .expect("create legacy schema");
+
+            conn.execute(
+                "INSERT INTO file_index_dirs (path, mtime_ns) VALUES (?1, ?2)",
+                params!["C:\\Users\\dabin\\Documents", 999_i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_index_entries (path, name, parent, size, modified_ns, is_dir)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "C:\\Users\\dabin\\Documents\\café.txt",
+                    "café.txt",
+                    "C:\\Users\\dabin\\Documents",
+                    42_i64,
+                    1_700_000_000_i64,
+                    0_i64
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_index_meta (key, value) VALUES ('built_at_ns', '1700000123')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_index_meta (key, value) VALUES ('fts_version', '1')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = IndexStore::open(&db_path).expect("migrate legacy db");
+        assert_eq!(store.built_at().expect("built_at"), Some(1_700_000_123));
+        assert_eq!(store.counts().expect("counts"), (1, 1));
+        assert_eq!(store.entries().expect("entries").len(), 1);
+
+        let hits = store
+            .search_candidates("é", 20)
+            .expect("short accent query");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "café.txt");
+
+        let fts_hits = store
+            .search_candidates("cafe", 20)
+            .expect("fts accent query");
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].name, "café.txt");
     }
 }

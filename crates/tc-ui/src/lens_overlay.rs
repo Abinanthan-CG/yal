@@ -615,16 +615,10 @@ pub fn run_lens_overlay(
     match LensGraphics::new(hwnd, snapshot) {
         Ok(graphics) => unsafe {
             (*state_ptr).graphics = Some(graphics);
-            if let Some((sx, sy, sw, sh)) = config.initial_selection {
-                start_capture_translate(
-                    state_ptr,
-                    SelectionRect {
-                        x: sx,
-                        y: sy,
-                        width: sw,
-                        height: sh,
-                    },
-                );
+            if let Some(raw_sel) = config.initial_selection {
+                if let Some(rect) = normalize_initial_selection(raw_sel, snapshot) {
+                    start_capture_translate(state_ptr, rect);
+                }
             }
             paint_lens_overlay(&mut *state_ptr);
         },
@@ -845,8 +839,8 @@ unsafe fn handle_worker_result(state_ptr: *mut LensOverlayState) {
     let mon = active_monitor_bounds(
         snap,
         (
-            selection.x + (selection.width as i32) / 2,
-            selection.y + (selection.height as i32) / 2,
+            selection.x.saturating_add((selection.width / 2) as i32),
+            selection.y.saturating_add((selection.height / 2) as i32),
         ),
     )
     .to_rect_f();
@@ -904,34 +898,39 @@ unsafe fn flash_status(state: &mut LensOverlayState, msg: impl Into<String>) {
 }
 
 unsafe fn trigger_full_monitor(state_ptr: *mut LensOverlayState) {
-    let state = &*state_ptr;
-    let mon = active_monitor_bounds(state.snapshot(), state.cursor);
-    let sel = SelectionRect {
-        x: mon.left,
-        y: mon.top,
-        width: (mon.right - mon.left).max(1) as u32,
-        height: (mon.bottom - mon.top).max(1) as u32,
+    let sel = {
+        let state = &*state_ptr;
+        let mon = active_monitor_bounds(state.snapshot(), state.cursor);
+        SelectionRect {
+            x: mon.left,
+            y: mon.top,
+            width: (mon.right - mon.left).max(1) as u32,
+            height: (mon.bottom - mon.top).max(1) as u32,
+        }
     };
     start_capture_translate(state_ptr, sel);
 }
 
 unsafe fn finish_lens_overlay(state_ptr: *mut LensOverlayState, result: LensOverlayResult) {
-    let state = &mut *state_ptr;
-    if state.finished {
-        return;
-    }
-    state.tearing_down = true;
-    state.finished = true;
-    state.result = Some(result);
-    // Clear the live HWND gate before hiding/destroying so worker threads never post to a
-    // recycled window handle.
-    *state.live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let _ = KillTimer(Some(state.hwnd), TIMER_PULSE);
-    let _ = KillTimer(Some(state.hwnd), TIMER_STATUS_CLEAR);
+    let (hwnd, previous_foreground) = {
+        let state = &mut *state_ptr;
+        if state.finished {
+            return;
+        }
+        state.tearing_down = true;
+        state.finished = true;
+        state.result = Some(result);
+        // Clear the live HWND gate before hiding/destroying so worker threads never post to a
+        // recycled window handle.
+        *state.live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        (state.hwnd, state.previous_foreground)
+    };
+    let _ = KillTimer(Some(hwnd), TIMER_PULSE);
+    let _ = KillTimer(Some(hwnd), TIMER_STATUS_CLEAR);
     let _ = ReleaseCapture();
-    if IsWindow(Some(state.hwnd)).as_bool() {
+    if IsWindow(Some(hwnd)).as_bool() {
         let _ = SetWindowPos(
-            state.hwnd,
+            hwnd,
             None,
             0,
             0,
@@ -940,9 +939,9 @@ unsafe fn finish_lens_overlay(state_ptr: *mut LensOverlayState, result: LensOver
             SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
         // Wake `GetMessageW` cleanly if `finish_lens_overlay` was triggered via non-queued `SendMessage`.
-        let _ = PostMessageW(Some(state.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     }
-    restore_previous_foreground(state.previous_foreground, state.hwnd);
+    restore_previous_foreground(previous_foreground, hwnd);
 }
 
 unsafe extern "system" fn lens_wnd_proc(
@@ -951,6 +950,13 @@ unsafe extern "system" fn lens_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lens_wnd_proc_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
+}
+
+unsafe fn lens_wnd_proc_inner(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if message == WM_NCCREATE {
         let create = &*(lparam.0 as *const CREATESTRUCTW);
         let state_ptr = create.lpCreateParams as *mut LensOverlayState;
@@ -1052,69 +1058,105 @@ unsafe extern "system" fn lens_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = unpack_lparam_coords(lparam);
-            let state = &mut *state_ptr;
-            state.cursor = (x, y);
-
-            if let Some(btn) = hit_test_toolbar(&state.toolbar_buttons, x as f32, y as f32) {
+            let toolbar_hit = {
+                let state = &mut *state_ptr;
+                state.cursor = (x, y);
+                hit_test_toolbar(&state.toolbar_buttons, x as f32, y as f32)
+            };
+            if let Some(btn) = toolbar_hit {
                 handle_toolbar_click(state_ptr, btn);
                 return LRESULT(0);
             }
 
-            match &mut state.phase {
-                LensPhase::Selecting {
-                    drag_start,
-                    drag_current,
-                } => {
-                    *drag_start = Some((x, y));
-                    *drag_current = (x, y);
+            enum DownAction {
+                StartDrag,
+                CopyBlock(CopyCallback, String),
+                None,
+            }
+            let action = {
+                let state = &mut *state_ptr;
+                match &mut state.phase {
+                    LensPhase::Selecting {
+                        drag_start,
+                        drag_current,
+                    } => {
+                        *drag_start = Some((x, y));
+                        *drag_current = (x, y);
+                        DownAction::StartDrag
+                    }
+                    LensPhase::Translated {
+                        blocks,
+                        peeking_original,
+                        ..
+                    } => {
+                        if !*peeking_original {
+                            if let Some(idx) = hit_test_block(blocks, x as f32, y as f32) {
+                                let text = if blocks[idx].block.translated.trim().is_empty() {
+                                    blocks[idx].block.original.clone()
+                                } else {
+                                    blocks[idx].block.translated.clone()
+                                };
+                                DownAction::CopyBlock(Arc::clone(&state.copy_cb), text)
+                            } else {
+                                DownAction::None
+                            }
+                        } else {
+                            DownAction::None
+                        }
+                    }
+                    LensPhase::Translating { .. } => DownAction::None,
+                }
+            };
+            match action {
+                DownAction::StartDrag => {
                     SetCapture(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
-                LensPhase::Translated {
-                    blocks,
-                    peeking_original,
-                    ..
-                } => {
-                    if !*peeking_original {
-                        if let Some(idx) = hit_test_block(blocks, x as f32, y as f32) {
-                            let text = if blocks[idx].block.translated.trim().is_empty() {
-                                blocks[idx].block.original.clone()
-                            } else {
-                                blocks[idx].block.translated.clone()
-                            };
-                            let cb = Arc::clone(&state.copy_cb);
-                            match cb(&text) {
-                                Ok(()) => flash_status(state, "Copied block to clipboard"),
-                                Err(err) => flash_status(state, format!("Copy failed: {err}")),
+                DownAction::CopyBlock(cb, text) => {
+                    let copy_res = cb(&text);
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let cur_ptr =
+                            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LensOverlayState;
+                        if !cur_ptr.is_null() {
+                            match copy_res {
+                                Ok(()) => flash_status(&mut *cur_ptr, "Copied block to clipboard"),
+                                Err(err) => {
+                                    flash_status(&mut *cur_ptr, format!("Copy failed: {err}"))
+                                }
                             }
                         }
                     }
                 }
-                LensPhase::Translating { .. } => {}
+                DownAction::None => {}
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let (x, y) = unpack_lparam_coords(lparam);
-            let state = &mut *state_ptr;
-            state.cursor = (x, y);
-
-            let maybe_sel = match &mut state.phase {
-                LensPhase::Selecting {
-                    drag_start,
-                    drag_current,
-                } => {
-                    *drag_current = (x, y);
-                    let start = drag_start.take();
-                    let _ = ReleaseCapture();
-                    start.and_then(|s| {
-                        let rect = normalize_selection(s, (x, y), state.snapshot());
-                        (rect.width >= MIN_SELECTION_PX && rect.height >= MIN_SELECTION_PX)
-                            .then_some(rect)
-                    })
+            let (had_drag, maybe_sel) = {
+                let state = &mut *state_ptr;
+                state.cursor = (x, y);
+                let snap = &*state.snapshot;
+                match &mut state.phase {
+                    LensPhase::Selecting {
+                        drag_start,
+                        drag_current,
+                    } => {
+                        *drag_current = (x, y);
+                        let start = drag_start.take();
+                        let sel = start.and_then(|s| {
+                            let rect = normalize_selection(s, (x, y), snap);
+                            (rect.width >= MIN_SELECTION_PX && rect.height >= MIN_SELECTION_PX)
+                                .then_some(rect)
+                        });
+                        (true, sel)
+                    }
+                    _ => (false, None),
                 }
-                _ => None,
             };
+            if had_drag {
+                let _ = ReleaseCapture();
+            }
             if let Some(sel) = maybe_sel {
                 start_capture_translate(state_ptr, sel);
             } else {
@@ -1142,12 +1184,15 @@ unsafe extern "system" fn lens_wnd_proc(
                     finish_lens_overlay(state_ptr, LensOverlayResult::Closed);
                 }
                 VK_TAB => {
-                    let state = &mut *state_ptr;
-                    if !state.target_languages.is_empty() {
-                        state.target_index =
-                            (state.target_index + 1) % state.target_languages.len();
-                    }
-                    if matches!(state.phase, LensPhase::Translated { .. }) {
+                    let should_retranslate = {
+                        let state = &mut *state_ptr;
+                        if !state.target_languages.is_empty() {
+                            state.target_index =
+                                (state.target_index + 1) % state.target_languages.len();
+                        }
+                        matches!(state.phase, LensPhase::Translated { .. })
+                    };
+                    if should_retranslate {
                         start_retranslate(state_ptr);
                     } else {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1174,19 +1219,38 @@ unsafe extern "system" fn lens_wnd_proc(
                     copy_all_and_close(state_ptr);
                 }
                 VK_O => {
-                    let state = &mut *state_ptr;
-                    if let LensPhase::Translated { blocks, .. } = &state.phase {
-                        let joined: String = blocks
-                            .iter()
-                            .map(|b| b.block.original.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n\n");
-                        if !joined.is_empty() {
-                            let cb = Arc::clone(&state.copy_cb);
-                            match cb(&joined) {
-                                Ok(()) => flash_status(state, "Copied original OCR text"),
-                                Err(err) => flash_status(state, format!("Copy failed: {err}")),
+                    let copy_job = {
+                        let state = &*state_ptr;
+                        if let LensPhase::Translated { blocks, .. } = &state.phase {
+                            let joined: String = blocks
+                                .iter()
+                                .map(|b| b.block.original.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            if !joined.is_empty() {
+                                Some((Arc::clone(&state.copy_cb), joined))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((cb, joined)) = copy_job {
+                        let copy_res = cb(&joined);
+                        if IsWindow(Some(hwnd)).as_bool() {
+                            let cur_ptr =
+                                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LensOverlayState;
+                            if !cur_ptr.is_null() {
+                                match copy_res {
+                                    Ok(()) => {
+                                        flash_status(&mut *cur_ptr, "Copied original OCR text")
+                                    }
+                                    Err(err) => {
+                                        flash_status(&mut *cur_ptr, format!("Copy failed: {err}"))
+                                    }
+                                }
                             }
                         }
                     }
@@ -1257,14 +1321,20 @@ unsafe fn handle_toolbar_click(state_ptr: *mut LensOverlayState, btn: ToolbarHit
     match btn {
         ToolbarHit::FullMonitor => trigger_full_monitor(state_ptr),
         ToolbarHit::TargetLang => {
-            let state = &mut *state_ptr;
-            if !state.target_languages.is_empty() {
-                state.target_index = (state.target_index + 1) % state.target_languages.len();
-            }
-            if matches!(state.phase, LensPhase::Translated { .. }) {
+            let (hwnd, should_retranslate) = {
+                let state = &mut *state_ptr;
+                if !state.target_languages.is_empty() {
+                    state.target_index = (state.target_index + 1) % state.target_languages.len();
+                }
+                (
+                    state.hwnd,
+                    matches!(state.phase, LensPhase::Translated { .. }),
+                )
+            };
+            if should_retranslate {
                 start_retranslate(state_ptr);
             } else {
-                let _ = InvalidateRect(Some(state.hwnd), None, false);
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
         ToolbarHit::CopyAll => copy_all_and_close(state_ptr),
@@ -1282,38 +1352,53 @@ unsafe fn handle_toolbar_click(state_ptr: *mut LensOverlayState, btn: ToolbarHit
 }
 
 unsafe fn copy_all_and_close(state_ptr: *mut LensOverlayState) {
-    let state = &mut *state_ptr;
-    let LensPhase::Translated { blocks, .. } = &state.phase else {
-        return;
+    let copy_job = {
+        let state = &mut *state_ptr;
+        let LensPhase::Translated { blocks, .. } = &state.phase else {
+            return;
+        };
+        let joined: String = blocks
+            .iter()
+            .map(|b| {
+                if b.block.translated.trim().is_empty() {
+                    b.block.original.as_str()
+                } else {
+                    b.block.translated.as_str()
+                }
+            })
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if joined.is_empty() {
+            flash_status(state, "Nothing to copy");
+            return;
+        }
+        (
+            state.hwnd,
+            blocks.len(),
+            state.active_target().label.clone(),
+            Arc::clone(&state.copy_cb),
+            joined,
+        )
     };
-    let joined: String = blocks
-        .iter()
-        .map(|b| {
-            if b.block.translated.trim().is_empty() {
-                b.block.original.as_str()
-            } else {
-                b.block.translated.as_str()
-            }
-        })
-        .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if joined.is_empty() {
-        flash_status(state, "Nothing to copy");
+    let (hwnd, count, target_label, cb, joined) = copy_job;
+    let copy_res = cb(&joined);
+    if !IsWindow(Some(hwnd)).as_bool() {
         return;
     }
-    let count = blocks.len();
-    let target_label = state.active_target().label.clone();
-    let cb = Arc::clone(&state.copy_cb);
-    match cb(&joined) {
+    let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LensOverlayState;
+    if cur_ptr.is_null() {
+        return;
+    }
+    match copy_res {
         Ok(()) => finish_lens_overlay(
-            state_ptr,
+            cur_ptr,
             LensOverlayResult::CopiedAll {
                 block_count: count,
                 target_label,
             },
         ),
-        Err(err) => flash_status(state, format!("Copy failed: {err}")),
+        Err(err) => flash_status(&mut *cur_ptr, format!("Copy failed: {err}")),
     }
 }
 
@@ -1324,8 +1409,8 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
             active_monitor_bounds(
                 snap,
                 (
-                    selection.x + (selection.width as i32) / 2,
-                    selection.y + (selection.height as i32) / 2,
+                    selection.x.saturating_add((selection.width / 2) as i32),
+                    selection.y.saturating_add((selection.height / 2) as i32),
                 ),
             )
         }
@@ -1523,8 +1608,10 @@ fn paint_dim_outside_selection(
         };
         let x0 = r.x as f32;
         let y0 = r.y as f32;
-        let x1 = (r.x + r.width as i32) as f32;
-        let y1 = (r.y + r.height as i32) as f32;
+        let w_i32 = i32::try_from(r.width).unwrap_or(i32::MAX);
+        let h_i32 = i32::try_from(r.height).unwrap_or(i32::MAX);
+        let x1 = r.x.saturating_add(w_i32) as f32;
+        let y1 = r.y.saturating_add(h_i32) as f32;
         if y0 > 0.0 {
             gfx.target.FillRectangle(
                 &D2D_RECT_F {
@@ -1573,11 +1660,13 @@ fn paint_dim_outside_selection(
 }
 
 fn paint_selection_frame(gfx: &LensGraphics, r: SelectionRect, color: D2D1_COLOR_F) {
+    let w_i32 = i32::try_from(r.width).unwrap_or(i32::MAX);
+    let h_i32 = i32::try_from(r.height).unwrap_or(i32::MAX);
     let rect = D2D_RECT_F {
         left: r.x as f32 + 0.5,
         top: r.y as f32 + 0.5,
-        right: (r.x + r.width as i32) as f32 - 0.5,
-        bottom: (r.y + r.height as i32) as f32 - 0.5,
+        right: r.x.saturating_add(w_i32) as f32 - 0.5,
+        bottom: r.y.saturating_add(h_i32) as f32 - 0.5,
     };
     let brush = gfx.brush(color);
     unsafe {
@@ -2096,8 +2185,8 @@ fn normalize_selection(
     end: (i32, i32),
     snapshot: &OverlaySnapshot,
 ) -> SelectionRect {
-    let max_x = snapshot.width as i32;
-    let max_y = snapshot.height as i32;
+    let max_x = i32::try_from(snapshot.width).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(snapshot.height).unwrap_or(i32::MAX);
     let x0 = start.0.min(end.0).clamp(0, max_x);
     let y0 = start.1.min(end.1).clamp(0, max_y);
     let x1 = start.0.max(end.0).clamp(0, max_x);
@@ -2108,6 +2197,16 @@ fn normalize_selection(
         width: (x1 - x0).max(0) as u32,
         height: (y1 - y0).max(0) as u32,
     }
+}
+
+fn normalize_initial_selection(
+    (sx, sy, sw, sh): (i32, i32, u32, u32),
+    snapshot: &OverlaySnapshot,
+) -> Option<SelectionRect> {
+    let end_x = sx.saturating_add(i32::try_from(sw).unwrap_or(i32::MAX));
+    let end_y = sy.saturating_add(i32::try_from(sh).unwrap_or(i32::MAX));
+    let rect = normalize_selection((sx, sy), (end_x, end_y), snapshot);
+    (rect.width >= MIN_SELECTION_PX && rect.height >= MIN_SELECTION_PX).then_some(rect)
 }
 
 fn active_monitor_bounds(snapshot: &OverlaySnapshot, local_pt: (i32, i32)) -> MonitorBounds {
@@ -2162,6 +2261,9 @@ fn validate_snapshot(snapshot: &OverlaySnapshot) -> Result<(), String> {
     if snapshot.width == 0 || snapshot.height == 0 {
         return Err("lens overlay snapshot has zero dimensions".to_string());
     }
+    if i32::try_from(snapshot.width).is_err() || i32::try_from(snapshot.height).is_err() {
+        return Err("lens overlay snapshot dimensions exceed i32::MAX".to_string());
+    }
     let expected = (snapshot.width as usize)
         .checked_mul(snapshot.height as usize)
         .and_then(|px| px.checked_mul(4))
@@ -2176,8 +2278,11 @@ fn sample_snapshot_rgb(snapshot: &OverlaySnapshot, x: i32, y: i32) -> Option<[u8
     if x < 0 || y < 0 || x as u32 >= snapshot.width || y as u32 >= snapshot.height {
         return None;
     }
-    let offset = ((y as usize) * (snapshot.width as usize) + (x as usize)) * 4;
-    let px = snapshot.bgra.get(offset..offset + 4)?;
+    let row_offset = (y as usize).checked_mul(snapshot.width as usize)?;
+    let px_index = row_offset.checked_add(x as usize)?;
+    let offset = px_index.checked_mul(4)?;
+    let end = offset.checked_add(4)?;
+    let px = snapshot.bgra.get(offset..end)?;
     Some([px[2], px[1], px[0]])
 }
 
@@ -2421,5 +2526,68 @@ mod tests {
         assert_eq!(hit_test_block(&blocks, 30.0, 30.0), Some(0));
         assert_eq!(hit_test_block(&blocks, 100.0, 35.0), Some(1));
         assert_eq!(hit_test_block(&blocks, 5.0, 5.0), None);
+    }
+
+    #[test]
+    fn snapshot_validation_sampling_and_selection_normalization_guard_overflows() {
+        let too_wide = OverlaySnapshot {
+            origin_x: 0,
+            origin_y: 0,
+            width: (i32::MAX as u32) + 1,
+            height: 1,
+            bgra: Vec::new(),
+        };
+        assert!(validate_snapshot(&too_wide).is_err());
+
+        let too_tall = OverlaySnapshot {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1,
+            height: u32::MAX,
+            bgra: Vec::new(),
+        };
+        assert!(validate_snapshot(&too_tall).is_err());
+
+        let snap = OverlaySnapshot {
+            origin_x: -500,
+            origin_y: -300,
+            width: 64,
+            height: 48,
+            bgra: vec![0x80; 64 * 48 * 4],
+        };
+        assert!(validate_snapshot(&snap).is_ok());
+
+        // Extreme coordinates in `sample_snapshot_rgb` never overflow or panic.
+        assert_eq!(sample_snapshot_rgb(&snap, i32::MIN, 0), None);
+        assert_eq!(sample_snapshot_rgb(&snap, 0, i32::MIN), None);
+        assert_eq!(sample_snapshot_rgb(&snap, i32::MAX, i32::MAX), None);
+        assert_eq!(sample_snapshot_rgb(&snap, 63, 47), Some([0x80, 0x80, 0x80]));
+
+        // `normalize_selection` clamps extreme coordinates cleanly within snapshot bounds.
+        let extreme = normalize_selection((i32::MIN, i32::MIN), (i32::MAX, i32::MAX), &snap);
+        assert_eq!(
+            extreme,
+            SelectionRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+            }
+        );
+
+        // `normalize_initial_selection` clamps huge widths/negative origins and rejects < MIN_SELECTION_PX.
+        let clamped_init =
+            normalize_initial_selection((-100, -50, u32::MAX, u32::MAX), &snap).unwrap();
+        assert_eq!(
+            clamped_init,
+            SelectionRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+            }
+        );
+        assert!(normalize_initial_selection((10, 10, 4, 20), &snap).is_none());
+        assert!(normalize_initial_selection((1000, 1000, 50, 50), &snap).is_none());
     }
 }
