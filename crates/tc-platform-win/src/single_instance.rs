@@ -1,70 +1,50 @@
 use tc_platform::SingleInstance;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
+
+use crate::handle::OwnedHandle;
+use crate::win_helpers::{lock_or_recover, to_wide};
 
 /// The name of the mutex that keeps one instance running.
 const MUTEX_NAME: &str = r"Local\YAL-single-instance";
 
 /// A lock backed by a named mutex.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct WindowsSingleInstance {
-    handle: std::sync::Mutex<Option<HANDLE>>,
+    handle: std::sync::Mutex<Option<OwnedHandle>>,
 }
-
-// A window handle is a plain kernel handle; it is safe to move between threads.
-unsafe impl Send for WindowsSingleInstance {}
-unsafe impl Sync for WindowsSingleInstance {}
 
 impl WindowsSingleInstance {
     pub fn new() -> WindowsSingleInstance {
-        WindowsSingleInstance {
-            handle: std::sync::Mutex::new(None),
-        }
-    }
-}
-
-impl Default for WindowsSingleInstance {
-    fn default() -> Self {
-        WindowsSingleInstance::new()
+        Self::default()
     }
 }
 
 impl SingleInstance for WindowsSingleInstance {
     fn acquire(&self) -> bool {
-        let name: Vec<u16> = MUTEX_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        // A mutex that already exists is how the second instance finds the
-        // first one.
-        let created = match unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) } {
-            Ok(handle) => handle,
-            Err(_) => return false,
+        let name = to_wide(MUTEX_NAME);
+        // A mutex that already exists is how the second instance finds the first one.
+        let Ok(created) = (unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }) else {
+            return false;
         };
         if created.is_invalid() {
             return false;
         }
-        if unsafe { windows::Win32::Foundation::GetLastError() }
-            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
-        {
-            unsafe {
-                let _ = CloseHandle(created);
-            }
+        let handle = OwnedHandle(created);
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             return false;
         }
-        *self.handle.lock().expect("instance lock") = Some(created);
+        *lock_or_recover(&self.handle) = Some(handle);
         true
     }
 
     fn release(&self) {
-        let taken = self.handle.lock().expect("instance lock").take();
-        if let Some(handle) = taken {
+        if let Some(handle) = lock_or_recover(&self.handle).take() {
             unsafe {
-                let _ = ReleaseMutex(handle);
-                let _ = CloseHandle(handle);
+                let _ = ReleaseMutex(handle.raw());
             }
         }
     }
@@ -78,26 +58,19 @@ impl Drop for WindowsSingleInstance {
 
 /// Whether another instance already holds the lock, without taking it.
 pub fn another_instance_is_running() -> bool {
-    let name: Vec<u16> = MUTEX_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let existing = match unsafe {
+    let name = to_wide(MUTEX_NAME);
+    let Ok(existing) = (unsafe {
         OpenMutexW(
             SYNCHRONIZATION_ACCESS_RIGHTS(0x00100000),
             false,
             PCWSTR(name.as_ptr()),
         )
-    } {
-        Ok(handle) => handle,
-        Err(_) => return false,
+    }) else {
+        return false;
     };
     if existing.is_invalid() {
-        false
-    } else {
-        unsafe {
-            let _ = CloseHandle(existing);
-        }
-        true
+        return false;
     }
+    let _guard = OwnedHandle(existing);
+    true
 }

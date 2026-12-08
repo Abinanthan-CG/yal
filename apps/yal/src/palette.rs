@@ -1,38 +1,26 @@
 //! The palette's own state, and the commands the window asks it.
-//!
-//! The decisions live in [`tc_palette`]; this is the bridge.
 
 #![allow(dead_code)]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use tc_palette::{EscapeOutcome, Key, Modifiers, Palette, PaletteAction, Stroke};
 
-/// A key press, as the window sees it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct KeyStroke {
-    /// The name the browser gives the key.
     pub key: String,
-    /// Whether <kbd>Ctrl</kbd> was held.
     #[serde(default)]
     pub ctrl: bool,
-    /// Whether <kbd>Alt</kbd> was held.
     #[serde(default)]
     pub alt: bool,
-    /// Whether <kbd>Shift</kbd> was held.
     #[serde(default)]
     pub shift: bool,
-    /// Whether the Windows key was held.
     #[serde(default)]
     pub win: bool,
 }
 
 impl KeyStroke {
-    /// The key in the palette's own words.
-    ///
-    /// `None` for a key the palette has no name for, which is left to the
-    /// text field.
     pub fn to_stroke(&self) -> Option<Stroke> {
         let key = match self.key.as_str() {
             "Enter" => Key::Enter,
@@ -50,21 +38,12 @@ impl KeyStroke {
             "ArrowLeft" => Key::Left,
             "ArrowRight" => Key::Right,
             other => {
-                if let Some(number) = other
-                    .strip_prefix('F')
-                    .and_then(|rest| rest.parse::<u8>().ok())
-                {
-                    if !(1..=20).contains(&number) {
-                        return None;
-                    }
-                    Key::Function(number)
+                if let Some(n) = other.strip_prefix('F').and_then(|r| r.parse::<u8>().ok()) {
+                    (1..=20).contains(&n).then_some(Key::Function(n))?
                 } else {
-                    let mut characters = other.chars();
-                    let character = characters.next()?;
-                    if characters.next().is_some() {
-                        return None;
-                    }
-                    Key::Character(character)
+                    let mut chars = other.chars();
+                    let ch = chars.next()?;
+                    chars.next().is_none().then_some(Key::Character(ch))?
                 }
             }
         };
@@ -80,170 +59,125 @@ impl KeyStroke {
     }
 }
 
-/// One entry of the actions menu, as the window shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct MenuItem {
-    /// The name the entry is shown under.
     pub label: String,
-    /// The chord, when the action has one.
     pub shortcut: Option<String>,
-    /// Whether the entry is the highlighted one.
     pub selected: bool,
 }
 
-/// What the palette looks like right now.
 #[derive(Debug, Clone, Serialize)]
 pub struct PaletteView {
-    /// The screen on top.
     pub screen: String,
-    /// How many screens are stacked.
     pub depth: usize,
-    /// The text in the search field.
     pub query: String,
-    /// Whether the list is showing.
     pub expanded: bool,
-    /// What the slim bar is showing: `search` or `shortcut`.
     pub compact_bar: String,
-    /// The name of the kind of file the file search is narrowed to.
     pub file_filter: String,
-    /// The actions of the menu, when it is open.
     pub menu: Vec<MenuItem>,
-    /// Whether the menu is open.
     pub menu_open: bool,
-    /// How many fields the selected row takes.
     pub fields: usize,
-    /// Which field has the focus.
     pub focused: usize,
-    /// How the palette is painted.
     pub appearance: String,
-    /// Whether the palette moves when it opens and closes.
     pub animations: bool,
-    /// The factor the interface is drawn at.
     pub scale: f64,
 }
 
-/// What a key press did.
 #[derive(Debug, Clone, Serialize)]
 pub struct KeyOutcome {
-    /// The action, when the palette did something.
     pub action: Option<PaletteAction>,
-    /// Whether the palette closed.
     pub closed: bool,
-    /// Whether the palette went back a screen.
     pub went_back: bool,
-    /// Whether the palette collapsed into its slim bar.
     pub collapsed: bool,
 }
 
-/// One row of the Settings pane.
 #[derive(Debug, Clone, Serialize)]
 pub struct SettingRow {
-    /// The key the setting is stored under.
     pub key: String,
-    /// The name the setting is shown under.
     pub label: String,
-    /// The value the setting has now.
     pub value: String,
-    /// The values it can take.
     pub options: Vec<String>,
 }
 
-/// The Settings pane's rows, in the order they are shown.
-///
-/// These are the settings of *Settings → General*, and each one is the
-/// switch upstream puts there.
 fn general_settings(settings: &tc_palette::PaletteSettings) -> Vec<SettingRow> {
-    let rows: Vec<(&str, &str)> = vec![
+    [
         (tc_palette::KEY_APPEARANCE, "Appearance"),
         (tc_palette::KEY_ANIMATIONS, "Show Animations"),
         (tc_palette::KEY_INTERFACE_SIZE, "Interface Size"),
         (tc_palette::KEY_WINDOW_MODE, "Window Mode"),
         (tc_palette::KEY_ESCAPE_BEHAVIOUR, "Escape Key Behavior"),
         (tc_palette::KEY_POP_TO_ROOT, "Pop to Root Search"),
-    ];
-    rows.into_iter()
-        .map(|(key, label)| {
-            let options = options_of(settings, key);
-            let value = settings.value_of(key).unwrap_or_default();
-            SettingRow {
-                key: key.to_string(),
-                label: label.to_string(),
-                value,
-                options,
-            }
-        })
-        .collect()
+    ]
+    .into_iter()
+    .map(|(key, label)| SettingRow {
+        key: key.to_string(),
+        label: label.to_string(),
+        value: settings.value_of(key).unwrap_or_default(),
+        options: options_of(key),
+    })
+    .collect()
 }
 
-/// The values a setting can take.
-fn options_of(settings: &tc_palette::PaletteSettings, key: &str) -> Vec<String> {
+fn options_of(key: &str) -> Vec<String> {
     match key {
         tc_palette::KEY_APPEARANCE => tc_palette::Appearance::OPTIONS
             .iter()
-            .map(|option| option.label().to_string())
+            .map(|o| o.label().to_string())
             .collect(),
         tc_palette::KEY_ANIMATIONS => vec!["On".to_string(), "Off".to_string()],
         tc_palette::KEY_INTERFACE_SIZE => tc_palette::InterfaceSize::OPTIONS
             .iter()
-            .map(|option| option.label().to_string())
+            .map(|o| o.label().to_string())
             .collect(),
         tc_palette::KEY_WINDOW_MODE => tc_palette::WindowMode::OPTIONS
             .iter()
-            .map(|option| option.label().to_string())
+            .map(|o| o.label().to_string())
             .collect(),
         tc_palette::KEY_ESCAPE_BEHAVIOUR => tc_palette::EscapeBehaviour::OPTIONS
             .iter()
-            .map(|option| option.label().to_string())
+            .map(|o| o.label().to_string())
             .collect(),
         tc_palette::KEY_POP_TO_ROOT => tc_palette::PopToRoot::OPTIONS
             .iter()
-            .map(|option| option.label())
+            .map(|o| o.label())
             .collect(),
-        _ => {
-            let _ = settings;
-            Vec::new()
-        }
+        _ => Vec::new(),
     }
 }
 
-/// The palette the window drives.
 pub struct PaletteState {
-    /// The palette itself.
     palette: Mutex<Palette>,
 }
 
 impl Default for PaletteState {
     fn default() -> Self {
-        PaletteState::new()
+        Self::new()
     }
 }
 
 impl PaletteState {
-    /// A palette at its root.
-    pub fn new() -> PaletteState {
-        PaletteState {
+    pub fn new() -> Self {
+        Self {
             palette: Mutex::new(Palette::new()),
         }
     }
 
-    /// The palette, locked.
-    pub fn lock(&self) -> std::sync::MutexGuard<'_, Palette> {
-        self.palette.lock().expect("the palette lock")
+    pub fn lock(&self) -> MutexGuard<'_, Palette> {
+        crate::lock_or_recover(&self.palette)
     }
 
-    /// What the palette looks like right now.
     pub fn view(&self) -> PaletteView {
         let palette = self.lock();
         let menu = palette.menu();
         let items = menu
-            .map(|menu| {
-                menu.visible()
+            .map(|m| {
+                m.visible()
                     .iter()
                     .enumerate()
-                    .map(|(index, item)| MenuItem {
+                    .map(|(i, item)| MenuItem {
                         label: item.label.clone(),
                         shortcut: item.shortcut.clone(),
-                        selected: index == menu.selected,
+                        selected: i == m.selected,
                     })
                     .collect()
             })
@@ -261,15 +195,14 @@ impl PaletteState {
             file_filter: palette.file_filter().label().to_string(),
             menu: items,
             menu_open: menu.is_some(),
-            fields: fields.map(|fields| fields.count).unwrap_or(0),
-            focused: fields.map(|fields| fields.focused).unwrap_or(0),
+            fields: fields.map_or(0, |f| f.count),
+            focused: fields.map_or(0, |f| f.focused),
             appearance: palette.settings().appearance.label().to_string(),
             animations: palette.settings().animations,
             scale: palette.settings().interface_size.scale(),
         }
     }
 
-    /// Press a key.
     pub fn key(&self, stroke: &KeyStroke, query: &str) -> KeyOutcome {
         let Some(stroke) = stroke.to_stroke() else {
             return KeyOutcome {
@@ -291,50 +224,33 @@ impl PaletteState {
         }
     }
 
-    /// Type in the actions menu's search field.
     pub fn menu_query(&self, query: &str) {
         self.lock().set_menu_query(query);
     }
 
-    /// Open a screen by name.
     pub fn open_screen(&self, screen: &str) {
-        let Some(screen) = screen_of(screen) else {
-            return;
-        };
-        self.lock().open_screen(screen);
+        if let Some(s) = screen_of(screen) {
+            self.lock().open_screen(s);
+        }
     }
 
-    /// Go back one screen.
     pub fn back(&self) -> bool {
         self.lock().back()
     }
 
-    /// Go back to the root search.
     pub fn back_to_root(&self) {
         self.lock().back_to_root();
     }
 
-    /// The Settings pane's rows.
     pub fn settings_rows(&self) -> Vec<SettingRow> {
-        let palette = self.lock();
-        general_settings(palette.settings())
+        general_settings(self.lock().settings())
     }
 
-    /// Move a setting to its next value.
-    ///
-    /// The new value is returned, so the caller can write it down.
     pub fn advance_setting(&self, key: &str) -> Option<String> {
-        let mut palette = self.lock();
-        let next = palette.settings().next_value(key)?;
-        let mut settings = palette.settings().clone();
-        if !apply_setting(&mut settings, key, &next) {
-            return None;
-        }
-        palette.set_settings(settings);
-        Some(next)
+        let next = self.lock().settings().next_value(key)?;
+        self.set_setting(key, &next).then_some(next)
     }
 
-    /// Set a setting to a value.
     pub fn set_setting(&self, key: &str, value: &str) -> bool {
         let mut palette = self.lock();
         let mut settings = palette.settings().clone();
@@ -346,7 +262,6 @@ impl PaletteState {
     }
 }
 
-/// Apply one stored value to the palette's settings.
 fn apply_setting(settings: &mut tc_palette::PaletteSettings, key: &str, value: &str) -> bool {
     match key {
         tc_palette::KEY_APPEARANCE => settings.set_appearance(value),
@@ -359,7 +274,6 @@ fn apply_setting(settings: &mut tc_palette::PaletteSettings, key: &str, value: &
     }
 }
 
-/// The screen a name stands for.
 fn screen_of(name: &str) -> Option<tc_palette::Screen> {
     match name {
         "Launcher" => Some(tc_palette::Screen::Launcher),

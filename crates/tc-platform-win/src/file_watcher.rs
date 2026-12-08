@@ -6,7 +6,6 @@
 //! threads).
 
 use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -22,12 +21,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
-use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
-};
+use windows::Win32::System::Threading::{ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::handle::{OwnedHandle, SharedHandle};
+use crate::win_helpers::{create_event, path_to_wide};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(500);
 const CHANGE_BUFFER_DWORDS: usize = 4096;
@@ -134,13 +132,7 @@ impl FileWatcher {
         roots: Vec<PathBuf>,
         on_changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        // SAFETY: Creating an unnamed manual-reset, initially non-signaled Win32 event.
-        let raw_stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|error| format!("file watcher stop event could not be created: {error}"))?;
-        if raw_stop.is_invalid() {
-            return Err("file watcher stop event handle was invalid".to_string());
-        }
-        let stop_event = OwnedHandle(raw_stop);
+        let stop_event = create_event(None, true, false, "file watcher stop event")?;
 
         let mut handles = Vec::new();
         for root in roots.into_iter().take(MAX_WATCHED_ROOTS) {
@@ -150,12 +142,10 @@ impl FileWatcher {
             let Ok(dir_handle) = open_directory_overlapped(&root) else {
                 continue;
             };
-            // SAFETY: Creating a per-slot unnamed manual-reset Win32 event for overlapped I/O.
-            let raw_io = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
-                Ok(handle) if !handle.is_invalid() => handle,
-                _ => continue,
+            let Ok(io_event) = create_event(None, true, false, "file watcher io event") else {
+                continue;
             };
-            handles.push((dir_handle, OwnedHandle(raw_io)));
+            handles.push((dir_handle, io_event));
         }
 
         if handles.is_empty() {
@@ -211,11 +201,7 @@ impl Drop for FileWatcher {
 }
 
 fn open_directory_overlapped(path: &Path) -> Result<OwnedHandle, String> {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = path_to_wide(path);
     // SAFETY: `wide` is a valid null-terminated UTF-16 path. Opening a directory
     // with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED` is required for
     // asynchronous `ReadDirectoryChangesW`.

@@ -30,35 +30,42 @@ impl Payload {
         }
     }
 
+    /// The payload of a value followed by a unit symbol, spaced or unspaced.
+    pub(crate) fn unit_value(value: f64, symbol: &str, spaced: bool) -> Self {
+        Self::unit_value_parts(value, symbol, spaced, spaced)
+    }
+
+    fn unit_value_parts(value: f64, symbol: &str, display_spaced: bool, copy_spaced: bool) -> Self {
+        let text = Formatter::copy_text(value);
+        let disp_sep = if display_spaced { " " } else { "" };
+        let copy_sep = if copy_spaced { " " } else { "" };
+        Self::Value {
+            display: format!("{}{disp_sep}{symbol}", Formatter::grouped(&text)),
+            copy_text: format!("{text}{copy_sep}{symbol}"),
+        }
+    }
+
     /// The payload of a measurement, as upstream's `CalcResult.Payload.measurement`.
     ///
     /// CSS lengths copy without a space, so the answer pastes straight into a stylesheet.
     pub fn measurement(value: f64, unit: &UnitDef) -> Self {
-        let text = Formatter::copy_text(value);
-        let separator = if unit.category == crate::units::UnitCategory::Pixels {
-            ""
-        } else {
-            " "
-        };
-        Self::Value {
-            display: format!("{} {}", Formatter::grouped(&text), unit.symbol),
-            copy_text: format!("{text}{separator}{}", unit.symbol),
-        }
+        Self::unit_value_parts(
+            value,
+            &unit.symbol,
+            true,
+            unit.category != crate::units::UnitCategory::Pixels,
+        )
     }
 
     /// The payload of a measurement that carries its unit, as upstream's
     /// `CalcResult.Payload.measurement`.
     pub fn measured(value: f64, unit: &crate::measure::Measurement) -> Self {
-        let text = Formatter::copy_text(value);
-        let separator = if unit.category == crate::units::UnitCategory::Pixels {
-            ""
-        } else {
-            " "
-        };
-        Self::Value {
-            display: format!("{} {}", Formatter::grouped(&text), unit.symbol),
-            copy_text: format!("{text}{separator}{}", unit.symbol),
-        }
+        Self::unit_value_parts(
+            value,
+            unit.symbol,
+            true,
+            unit.category != crate::units::UnitCategory::Pixels,
+        )
     }
 
     /// The payload of a percentage, as upstream's `CalcResult.Payload.number(_:suffix:)`.
@@ -171,5 +178,21 @@ impl CalcResult {
             expression,
             ..self.clone()
         }
+    }
+
+    /// Marks this card as non-chainable.
+    pub(crate) fn unchained(mut self) -> Self {
+        self.can_chain = false;
+        self
+    }
+
+    /// A non-chainable card with the two word-name pills.
+    pub(crate) fn unchained_badges(
+        expression: impl Into<String>,
+        source_badge: &str,
+        target_badge: &str,
+        payload: Payload,
+    ) -> Self {
+        Self::with_badges(expression.into(), source_badge, target_badge, payload).unchained()
     }
 }

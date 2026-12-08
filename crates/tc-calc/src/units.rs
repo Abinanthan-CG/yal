@@ -9,6 +9,7 @@
 //! does not know is not. That is what lets the tokenizer tell `10kg` (a measurement) from
 //! `10kg` (a search) and `5k` (five thousand) from `5 K` (five kelvin).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -17,201 +18,78 @@ use crate::formatter::Formatter;
 use crate::result::{CalcResult, Payload};
 use crate::token::Token;
 
-/// What a unit measures, as upstream's `UnitCategory`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UnitCategory {
-    /// Length.
-    Length,
-    /// Weight.
-    Weight,
-    /// Temperature.
-    Temperature,
-    /// Time.
-    Time,
-    /// Area.
-    Area,
-    /// Volume.
-    Volume,
-    /// Digital storage.
-    DigitalStorage,
-    /// Angle.
-    Angle,
-    /// Speed.
-    Speed,
-    /// Pressure.
-    Pressure,
-    /// Data transfer rate.
-    DataRate,
-    /// Acceleration.
-    Acceleration,
-    /// Force.
-    Force,
-    /// Energy.
-    Energy,
-    /// Power.
-    Power,
-    /// Frequency.
-    Frequency,
-    /// Electric current.
-    ElectricCurrent,
-    /// Voltage.
-    Voltage,
-    /// Resistance.
-    Resistance,
-    /// Electric charge.
-    ElectricCharge,
-    /// Volume flow rate.
-    VolumeFlow,
-    /// Capacitance.
-    Capacitance,
-    /// Inductance.
-    Inductance,
-    /// Conductance.
-    Conductance,
-    /// Magnetic flux.
-    MagneticFlux,
-    /// Magnetic flux density.
-    MagneticFluxDensity,
-    /// Torque.
-    Torque,
-    /// Amount of substance.
-    Substance,
-    /// Fuel economy.
-    FuelEconomy,
-    /// Fuel consumption.
-    FuelConsumption,
-    /// Pixels.
-    Pixels,
-    /// Pixel area.
-    PixelArea,
-    /// Pixel density.
-    PixelDensity,
-    /// A unit made of other units.
-    Compound,
+macro_rules! unit_categories {
+    ($($variant:ident => ($key:literal, $display:literal, $dim:expr)),* $(,)?) => {
+        /// What a unit measures, as upstream's `UnitCategory`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum UnitCategory {
+            $($variant,)*
+        }
+
+        impl UnitCategory {
+            /// The name the card shows, as upstream's `UnitCategory.displayName`.
+            pub fn display_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $display,)*
+                }
+            }
+
+            /// The dimension the category measures, as upstream's `UnitCategory.dimension`.
+            ///
+            /// The temperature, the angle and the compound units have none of their own.
+            pub fn dimension(self) -> Option<Dimension> {
+                match self {
+                    $(Self::$variant => $dim,)*
+                }
+            }
+
+            /// The key the catalog's records use for this category, as upstream's
+            /// `UnitCategory(rawValue:)`.
+            fn from_key(key: &str) -> Option<Self> {
+                match key {
+                    $($key => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl UnitCategory {
-    /// The name the card shows, as upstream's `UnitCategory.displayName`.
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Length => "Length",
-            Self::Weight => "Weight",
-            Self::Temperature => "Temperature",
-            Self::Time => "Time",
-            Self::Area => "Area",
-            Self::Volume => "Volume",
-            Self::DigitalStorage => "Digital Storage",
-            Self::Angle => "Angle",
-            Self::Speed => "Speed",
-            Self::Pressure => "Pressure",
-            Self::DataRate => "Data Transfer Rate",
-            Self::Acceleration => "Acceleration",
-            Self::Force => "Force",
-            Self::Energy => "Energy",
-            Self::Power => "Power",
-            Self::Frequency => "Frequency",
-            Self::ElectricCurrent => "Electric Current",
-            Self::Voltage => "Voltage",
-            Self::Resistance => "Resistance",
-            Self::ElectricCharge => "Electric Charge",
-            Self::VolumeFlow => "Volume Flow Rate",
-            Self::Capacitance => "Capacitance",
-            Self::Inductance => "Inductance",
-            Self::Conductance => "Conductance",
-            Self::MagneticFlux => "Magnetic Flux",
-            Self::MagneticFluxDensity => "Magnetic Flux Density",
-            Self::Torque => "Torque",
-            Self::Substance => "Amount of Substance",
-            Self::FuelEconomy => "Fuel Economy",
-            Self::FuelConsumption => "Fuel Consumption",
-            Self::Pixels => "Pixels",
-            Self::PixelArea => "Pixel Area",
-            Self::PixelDensity => "Pixel Density",
-            Self::Compound => "Compound Units",
-        }
-    }
-
-    /// The dimension the category measures, as upstream's `UnitCategory.dimension`.
-    ///
-    /// The temperature, the angle and the compound units have none of their own.
-    pub fn dimension(self) -> Option<Dimension> {
-        Some(match self {
-            Self::Length => Dimension::new(1.0, 0.0, 0.0),
-            Self::Weight => Dimension::new(0.0, 1.0, 0.0),
-            Self::Time => Dimension::new(0.0, 0.0, 1.0),
-            Self::Area => Dimension::new(2.0, 0.0, 0.0),
-            Self::Volume => Dimension::new(3.0, 0.0, 0.0),
-            Self::DigitalStorage => Dimension::data(1.0),
-            Self::Speed => Dimension::new(1.0, 0.0, -1.0),
-            Self::Pressure => Dimension::new(-1.0, 1.0, -2.0),
-            Self::DataRate => Dimension::data(1.0).with_time(-1.0),
-            Self::Acceleration => Dimension::new(1.0, 0.0, -2.0),
-            Self::Force => Dimension::new(1.0, 1.0, -2.0),
-            Self::Energy => Dimension::new(2.0, 1.0, -2.0),
-            Self::Power => Dimension::new(2.0, 1.0, -3.0),
-            Self::Frequency => Dimension::new(0.0, 0.0, -1.0),
-            Self::ElectricCurrent => Dimension::current(1.0),
-            Self::Voltage => Dimension::new(2.0, 1.0, -3.0).with_current(-1.0),
-            Self::Resistance => Dimension::new(2.0, 1.0, -3.0).with_current(-2.0),
-            Self::ElectricCharge => Dimension::new(0.0, 0.0, 1.0).with_current(1.0),
-            Self::VolumeFlow => Dimension::new(3.0, 0.0, -1.0),
-            Self::Capacitance => Dimension::new(-2.0, -1.0, 4.0).with_current(2.0),
-            Self::Inductance => Dimension::new(2.0, 1.0, -2.0).with_current(-2.0),
-            Self::Conductance => Dimension::new(-2.0, 0.0, 3.0).with_current(2.0),
-            Self::MagneticFlux => Dimension::new(2.0, 1.0, -2.0).with_current(-1.0),
-            Self::MagneticFluxDensity => Dimension::new(0.0, 1.0, -2.0).with_current(-1.0),
-            Self::Torque => Dimension::new(2.0, 1.0, -2.0),
-            Self::Substance => Dimension::substance(1.0),
-            Self::FuelEconomy => Dimension::new(-2.0, 0.0, 0.0),
-            Self::FuelConsumption => Dimension::new(2.0, 0.0, 0.0),
-            Self::Pixels => Dimension::pixels(1.0),
-            Self::PixelArea => Dimension::pixels(2.0),
-            Self::PixelDensity => Dimension::new(-1.0, 0.0, 0.0).with_pixels(1.0),
-            Self::Temperature | Self::Angle | Self::Compound => return None,
-        })
-    }
-
-    /// The key the catalog's records use for this category, as upstream's
-    /// `UnitCategory(rawValue:)`.
-    fn from_key(key: &str) -> Option<Self> {
-        Some(match key {
-            "length" => Self::Length,
-            "weight" => Self::Weight,
-            "temperature" => Self::Temperature,
-            "time" => Self::Time,
-            "area" => Self::Area,
-            "volume" => Self::Volume,
-            "digitalStorage" => Self::DigitalStorage,
-            "angle" => Self::Angle,
-            "speed" => Self::Speed,
-            "pressure" => Self::Pressure,
-            "dataRate" => Self::DataRate,
-            "acceleration" => Self::Acceleration,
-            "force" => Self::Force,
-            "energy" => Self::Energy,
-            "power" => Self::Power,
-            "frequency" => Self::Frequency,
-            "electricCurrent" => Self::ElectricCurrent,
-            "voltage" => Self::Voltage,
-            "resistance" => Self::Resistance,
-            "electricCharge" => Self::ElectricCharge,
-            "volumeFlow" => Self::VolumeFlow,
-            "capacitance" => Self::Capacitance,
-            "inductance" => Self::Inductance,
-            "conductance" => Self::Conductance,
-            "magneticFlux" => Self::MagneticFlux,
-            "magneticFluxDensity" => Self::MagneticFluxDensity,
-            "torque" => Self::Torque,
-            "substance" => Self::Substance,
-            "fuelEconomy" => Self::FuelEconomy,
-            "fuelConsumption" => Self::FuelConsumption,
-            "pixels" => Self::Pixels,
-            "pixelArea" => Self::PixelArea,
-            "pixelDensity" => Self::PixelDensity,
-            "compound" => Self::Compound,
-            _ => return None,
-        })
-    }
+unit_categories! {
+    Length => ("length", "Length", Some(Dimension::new(1.0, 0.0, 0.0))),
+    Weight => ("weight", "Weight", Some(Dimension::new(0.0, 1.0, 0.0))),
+    Temperature => ("temperature", "Temperature", None),
+    Time => ("time", "Time", Some(Dimension::new(0.0, 0.0, 1.0))),
+    Area => ("area", "Area", Some(Dimension::new(2.0, 0.0, 0.0))),
+    Volume => ("volume", "Volume", Some(Dimension::new(3.0, 0.0, 0.0))),
+    DigitalStorage => ("digitalStorage", "Digital Storage", Some(Dimension { data: 1.0, ..Dimension::scalar() })),
+    Angle => ("angle", "Angle", None),
+    Speed => ("speed", "Speed", Some(Dimension::new(1.0, 0.0, -1.0))),
+    Pressure => ("pressure", "Pressure", Some(Dimension::new(-1.0, 1.0, -2.0))),
+    DataRate => ("dataRate", "Data Transfer Rate", Some(Dimension { data: 1.0, time: -1.0, ..Dimension::scalar() })),
+    Acceleration => ("acceleration", "Acceleration", Some(Dimension::new(1.0, 0.0, -2.0))),
+    Force => ("force", "Force", Some(Dimension::new(1.0, 1.0, -2.0))),
+    Energy => ("energy", "Energy", Some(Dimension::new(2.0, 1.0, -2.0))),
+    Power => ("power", "Power", Some(Dimension::new(2.0, 1.0, -3.0))),
+    Frequency => ("frequency", "Frequency", Some(Dimension::new(0.0, 0.0, -1.0))),
+    ElectricCurrent => ("electricCurrent", "Electric Current", Some(Dimension { electric_current: 1.0, ..Dimension::scalar() })),
+    Voltage => ("voltage", "Voltage", Some(Dimension { electric_current: -1.0, ..Dimension::new(2.0, 1.0, -3.0) })),
+    Resistance => ("resistance", "Resistance", Some(Dimension { electric_current: -2.0, ..Dimension::new(2.0, 1.0, -3.0) })),
+    ElectricCharge => ("electricCharge", "Electric Charge", Some(Dimension { electric_current: 1.0, ..Dimension::new(0.0, 0.0, 1.0) })),
+    VolumeFlow => ("volumeFlow", "Volume Flow Rate", Some(Dimension::new(3.0, 0.0, -1.0))),
+    Capacitance => ("capacitance", "Capacitance", Some(Dimension { electric_current: 2.0, ..Dimension::new(-2.0, -1.0, 4.0) })),
+    Inductance => ("inductance", "Inductance", Some(Dimension { electric_current: -2.0, ..Dimension::new(2.0, 1.0, -2.0) })),
+    Conductance => ("conductance", "Conductance", Some(Dimension { electric_current: 2.0, ..Dimension::new(-2.0, 0.0, 3.0) })),
+    MagneticFlux => ("magneticFlux", "Magnetic Flux", Some(Dimension { electric_current: -1.0, ..Dimension::new(2.0, 1.0, -2.0) })),
+    MagneticFluxDensity => ("magneticFluxDensity", "Magnetic Flux Density", Some(Dimension { electric_current: -1.0, ..Dimension::new(0.0, 1.0, -2.0) })),
+    Torque => ("torque", "Torque", Some(Dimension::new(2.0, 1.0, -2.0))),
+    Substance => ("substance", "Amount of Substance", Some(Dimension { substance: 1.0, ..Dimension::scalar() })),
+    FuelEconomy => ("fuelEconomy", "Fuel Economy", Some(Dimension::new(-2.0, 0.0, 0.0))),
+    FuelConsumption => ("fuelConsumption", "Fuel Consumption", Some(Dimension::new(2.0, 0.0, 0.0))),
+    Pixels => ("pixels", "Pixels", Some(Dimension { pixels: 1.0, ..Dimension::scalar() })),
+    PixelArea => ("pixelArea", "Pixel Area", Some(Dimension { pixels: 2.0, ..Dimension::scalar() })),
+    PixelDensity => ("pixelDensity", "Pixel Density", Some(Dimension { pixels: 1.0, ..Dimension::new(-1.0, 0.0, 0.0) })),
+    Compound => ("compound", "Compound Units", None),
 }
 
 /// What a quantity is measured in, as upstream's `CalcDimension`.
@@ -252,59 +130,6 @@ impl Dimension {
             currency: 0.0,
             substance: 0.0,
         }
-    }
-
-    /// A dimension of data size alone.
-    const fn data(data: f64) -> Self {
-        Self {
-            data,
-            ..Self::new(0.0, 0.0, 0.0)
-        }
-    }
-
-    /// A dimension of electric current alone.
-    const fn current(electric_current: f64) -> Self {
-        Self {
-            electric_current,
-            ..Self::new(0.0, 0.0, 0.0)
-        }
-    }
-
-    /// A dimension of pixels alone.
-    const fn pixels(pixels: f64) -> Self {
-        Self {
-            pixels,
-            ..Self::new(0.0, 0.0, 0.0)
-        }
-    }
-
-    /// A dimension of substance alone.
-    const fn substance(substance: f64) -> Self {
-        Self {
-            substance,
-            ..Self::new(0.0, 0.0, 0.0)
-        }
-    }
-
-    /// Adds the time exponent, as upstream's `CalcDimension` does for a rate.
-    #[must_use]
-    const fn with_time(mut self, time: f64) -> Self {
-        self.time += time;
-        self
-    }
-
-    /// Adds the electric current exponent.
-    #[must_use]
-    const fn with_current(mut self, current: f64) -> Self {
-        self.electric_current += current;
-        self
-    }
-
-    /// Adds the pixels exponent.
-    #[must_use]
-    const fn with_pixels(mut self, pixels: f64) -> Self {
-        self.pixels += pixels;
-        self
     }
 
     /// The dimension of nothing, as upstream's `CalcDimension.scalar`.
@@ -402,6 +227,14 @@ pub(crate) fn table_keys() -> impl Iterator<Item = &'static str> {
 
 /// Builds the table, as upstream's `CalcUnitCatalog.makeIndex`.
 fn build_table() -> HashMap<String, UnitDef> {
+    let unit_def = |symbol, name, category, factor, offset| UnitDef {
+        symbol,
+        name,
+        category,
+        factor,
+        offset,
+        derived_dimension: None,
+    };
     let mut table: HashMap<String, UnitDef> = HashMap::with_capacity(1024);
     let mut category = UnitCategory::Length;
     for line in RECORDS.lines() {
@@ -416,19 +249,17 @@ fn build_table() -> HashMap<String, UnitDef> {
         let Ok(factor) = fields[2].parse::<f64>() else {
             continue;
         };
-        let offset = if fields.len() == 5 {
-            fields[4].parse::<f64>().unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let definition = UnitDef {
-            symbol: fields[0].to_string(),
-            name: fields[1].to_string(),
+        let offset = fields
+            .get(4)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let definition = unit_def(
+            fields[0].to_string(),
+            fields[1].to_string(),
             category,
             factor,
             offset,
-            derived_dimension: None,
-        };
+        );
         for name in fields[3].split(',') {
             table.insert(name.to_string(), definition.clone());
         }
@@ -454,18 +285,17 @@ fn build_table() -> HashMap<String, UnitDef> {
             };
             let symbol = format!("{prefix}{}", base.symbol);
             let label = format!("{name}{}", base.name.to_lowercase());
-            let unit = UnitDef {
-                symbol: symbol.clone(),
-                name: label.clone(),
-                category: base.category,
-                factor: base.factor * factor,
-                offset: 0.0,
-                derived_dimension: None,
-            };
+            let unit = unit_def(
+                symbol.clone(),
+                label.clone(),
+                base.category,
+                base.factor * factor,
+                0.0,
+            );
             let noun = label.to_lowercase();
             let mut aliases = vec![symbol, noun.clone()];
-            if noun.ends_with('s') {
-                aliases.push(noun[..noun.len() - 1].to_string());
+            if let Some(stem) = noun.strip_suffix('s') {
+                aliases.push(stem.to_string());
             }
             if prefix == "µ" {
                 aliases.push(format!("u{}", base.symbol));
@@ -490,48 +320,37 @@ fn build_table() -> HashMap<String, UnitDef> {
         ("Ti", "Tebi", 1_099_511_627_776.0),
     ] {
         let bytes = format!("{prefix}B/s");
+        let rate_name = if label.is_empty() {
+            "Bytes per Second".to_string()
+        } else {
+            format!("{label}bytes per Second")
+        };
         table.insert(
             bytes.clone(),
-            UnitDef {
-                symbol: bytes.clone(),
-                name: format!(
-                    "{} per Second",
-                    if label.is_empty() {
-                        "Bytes".to_string()
-                    } else {
-                        format!("{label}bytes")
-                    }
-                ),
-                category: UnitCategory::DataRate,
-                factor,
-                offset: 0.0,
-                derived_dimension: None,
-            },
+            unit_def(bytes, rate_name, UnitCategory::DataRate, factor, 0.0),
         );
         if !prefix.is_empty() {
             let bits = format!("{prefix}bit");
             table.insert(
                 bits.clone(),
-                UnitDef {
-                    symbol: bits.clone(),
-                    name: format!("{label}bits"),
-                    category: UnitCategory::DigitalStorage,
-                    factor: factor / 8.0,
-                    offset: 0.0,
-                    derived_dimension: None,
-                },
+                unit_def(
+                    bits.clone(),
+                    format!("{label}bits"),
+                    UnitCategory::DigitalStorage,
+                    factor / 8.0,
+                    0.0,
+                ),
             );
             let rate = format!("{bits}/s");
             table.insert(
                 rate.clone(),
-                UnitDef {
-                    symbol: rate,
-                    name: format!("{label}bits per Second"),
-                    category: UnitCategory::DataRate,
-                    factor: factor / 8.0,
-                    offset: 0.0,
-                    derived_dimension: None,
-                },
+                unit_def(
+                    rate,
+                    format!("{label}bits per Second"),
+                    UnitCategory::DataRate,
+                    factor / 8.0,
+                    0.0,
+                ),
             );
         }
     }
@@ -544,152 +363,80 @@ fn build_table() -> HashMap<String, UnitDef> {
 ///
 /// The second field says whether the answer is written as feet and inches.
 fn auto_target(symbol: &str) -> Option<(&'static str, bool)> {
-    Some(match symbol {
-        "mm" => ("in", false),
-        "cm" => ("in", false),
-        "m" => ("ft", true),
-        "km" => ("mi", false),
-        "dm" => ("cm", false),
-        "in" => ("cm", false),
-        "ft" => ("m", false),
-        "yd" => ("m", false),
-        "mi" => ("km", false),
-        "mg" => ("g", false),
-        "g" => ("oz", false),
-        "kg" => ("lb", false),
-        "oz" => ("g", false),
-        "lb" => ("kg", false),
-        "°C" => ("f", false),
-        "°F" => ("c", false),
-        "K" => ("c", false),
-        "ms" => ("s", false),
-        "s" => ("ms", false),
-        "min" => ("s", false),
-        "hr" => ("min", false),
-        "day" => ("hr", false),
-        "week" => ("day", false),
-        "mo" => ("day", false),
-        "yr" => ("day", false),
-        "workdays" => ("hr", false),
-        "mm²" => ("in2", false),
-        "cm²" => ("in2", false),
-        "m²" => ("ft2", false),
-        "km²" => ("mi2", false),
-        "in²" => ("cm2", false),
-        "ft²" => ("m2", false),
-        "yd²" => ("m2", false),
-        "mi²" => ("km2", false),
-        "acre" => ("m2", false),
-        "ha" => ("acre", false),
-        "dm²" => ("cm2", false),
-        "mL" => ("floz", false),
-        "L" => ("gal", false),
-        "cup" => ("ml", false),
-        "tbsp" => ("ml", false),
-        "tsp" => ("ml", false),
-        "gal" => ("l", false),
-        "qt" => ("l", false),
-        "pt" => ("ml", false),
-        "fl oz" => ("ml", false),
-        "cL" => ("ml", false),
-        "dL" => ("ml", false),
-        "mm³" => ("ml", false),
-        "cm³" => ("ml", false),
-        "dm³" => ("l", false),
-        "m³" => ("l", false),
-        "in³" => ("ml", false),
-        "ft³" => ("l", false),
-        "yd³" => ("l", false),
-        "L/s" => ("l/min", false),
-        "L/min" => ("l/h", false),
-        "L/h" => ("l/min", false),
-        "m³/s" => ("l/s", false),
-        "m³/h" => ("l/min", false),
-        "gal/min" => ("l/min", false),
-        "mpg" => ("km/l", false),
-        "km/L" => ("mpg", false),
-        "bit" => ("b", false),
-        "B" => ("bit", false),
-        "kB" => ("kib", false),
-        "MB" => ("mib", false),
-        "GB" => ("gib", false),
-        "TB" => ("tib", false),
-        "PB" => ("tb", false),
-        "KiB" => ("kb", false),
-        "MiB" => ("mb", false),
-        "GiB" => ("gb", false),
-        "TiB" => ("tb", false),
-        "deg" => ("rad", false),
-        "rad" => ("deg", false),
-        "grad" => ("deg", false),
-        "turn" => ("deg", false),
-        "arcmin" => ("deg", false),
-        "arcsec" => ("deg", false),
-        "km/h" => ("mph", false),
-        "mph" => ("kmh", false),
-        "m/s" => ("kmh", false),
-        "kn" => ("kmh", false),
-        "ft/s" => ("mph", false),
-        "bar" => ("psi", false),
-        "psi" => ("bar", false),
-        "atm" => ("psi", false),
-        "mbar" => ("psi", false),
-        "kPa" => ("psi", false),
-        "hPa" => ("psi", false),
-        "mmHg" => ("psi", false),
-        "Torr" => ("psi", false),
-        "Mbps" => ("kbps", false),
-        "Gbps" => ("mbps", false),
-        "Kbps" => ("bps", false),
-        "bps" => ("kbps", false),
-        "Tbps" => ("gbps", false),
-        "Bps" => ("bps", false),
-        "kBps" => ("kbps", false),
-        "MBps" => ("mbps", false),
-        "GBps" => ("gbps", false),
-        "TBps" => ("tbps", false),
-        "Wh" => ("kwh", false),
-        "mWh" => ("wh", false),
-        "kWh" => ("wh", false),
-        "MWh" => ("kwh", false),
-        "W" => ("kw", false),
-        "mW" => ("w", false),
-        "kW" => ("w", false),
-        "MW" => ("kw", false),
-        "A" => ("ma", false),
-        "mA" => ("a", false),
-        "µA" => ("ma", false),
-        "MA" => ("a", false),
-        "V" => ("mv", false),
-        "mV" => ("v", false),
-        "kV" => ("v", false),
-        "MV" => ("kv", false),
-        "Ω" => ("kohm", false),
-        "mΩ" => ("ohm", false),
-        "kΩ" => ("ohm", false),
-        "MΩ" => ("kohm", false),
-        "As" => ("ah", false),
-        "Ah" => ("mah", false),
-        "mAh" => ("ah", false),
-        "MAh" => ("ah", false),
-        "px" => ("rem", false),
-        "rem" => ("px", false),
-        "em" => ("px", false),
-        "ppi" => ("px/cm", false),
-        "px/cm" => ("ppi", false),
-        "px/mm" => ("ppi", false),
-        "px/m" => ("ppi", false),
-        _ => return None,
-    })
-}
-
-/// Whether a token connects a value to a target, as upstream's `CalcUnits.isConnector`.
-pub fn is_connector(token: &Token) -> bool {
-    match token {
-        Token::Arrow => true,
-        Token::Ident(name) => matches!(name.as_str(), "to" | "in" | "as" | "into"),
-        _ => false,
-    }
+    let target = match_map!(symbol;
+        "mm" | "cm" => "in",
+        "m" => "ft",
+        "km" => "mi",
+        "dm" | "in" => "cm",
+        "ft" | "yd" => "m",
+        "mi" => "km",
+        "mg" | "oz" => "g",
+        "g" => "oz",
+        "kg" => "lb",
+        "lb" => "kg",
+        "°C" => "f",
+        "°F" | "K" => "c",
+        "ms" | "min" => "s",
+        "s" => "ms",
+        "hr" => "min",
+        "day" | "workdays" => "hr",
+        "week" | "mo" | "yr" => "day",
+        "mm²" | "cm²" => "in2",
+        "m²" => "ft2",
+        "km²" => "mi2",
+        "in²" | "dm²" => "cm2",
+        "ft²" | "yd²" | "acre" => "m2",
+        "mi²" => "km2",
+        "ha" => "acre",
+        "mL" => "floz",
+        "L" => "gal",
+        "cup" | "tbsp" | "tsp" | "pt" | "fl oz" | "cL" | "dL" | "mm³" | "cm³" | "in³" => "ml",
+        "gal" | "qt" | "dm³" | "m³" | "ft³" | "yd³" => "l",
+        "L/s" | "L/h" | "m³/h" | "gal/min" => "l/min",
+        "L/min" => "l/h",
+        "m³/s" => "l/s",
+        "mpg" => "km/l",
+        "km/L" => "mpg",
+        "bit" => "b",
+        "B" => "bit",
+        "kB" => "kib",
+        "MB" => "mib",
+        "GB" => "gib",
+        "TB" => "tib",
+        "PB" | "TiB" => "tb",
+        "KiB" => "kb",
+        "MiB" => "mb",
+        "GiB" => "gb",
+        "deg" => "rad",
+        "rad" | "grad" | "turn" | "arcmin" | "arcsec" => "deg",
+        "km/h" | "ft/s" => "mph",
+        "mph" | "m/s" | "kn" => "kmh",
+        "bar" | "atm" | "mbar" | "kPa" | "hPa" | "mmHg" | "Torr" => "psi",
+        "psi" => "bar",
+        "Mbps" | "bps" | "kBps" => "kbps",
+        "Gbps" | "MBps" => "mbps",
+        "Kbps" | "Bps" => "bps",
+        "Tbps" | "GBps" => "gbps",
+        "TBps" => "tbps",
+        "Wh" | "MWh" => "kwh",
+        "mWh" | "kWh" => "wh",
+        "W" | "MW" => "kw",
+        "mW" | "kW" => "w",
+        "A" | "µA" => "ma",
+        "mA" | "MA" => "a",
+        "V" => "mv",
+        "mV" | "kV" => "v",
+        "MV" => "kv",
+        "Ω" | "MΩ" => "kohm",
+        "mΩ" | "kΩ" => "ohm",
+        "As" | "mAh" | "MAh" => "ah",
+        "Ah" => "mah",
+        "px" => "rem",
+        "rem" | "em" => "px",
+        "ppi" => "px/cm",
+        "px/cm" | "px/mm" | "px/m" => "ppi",
+    )?;
+    Some((target, symbol == "m"))
 }
 
 /// The speed dimension, as upstream's `CalcUnits.speed`.
@@ -737,162 +484,12 @@ pub fn convert(amount: f64, from: &UnitDef, to: &UnitDef) -> f64 {
     (amount * from.factor + from.offset - to.offset) / to.factor
 }
 
-/// What a conversion produced, as upstream's `CalcUnits.ConversionParse`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ConversionParse {
-    /// The conversion worked.
-    Value {
-        /// The amount that was typed.
-        input: f64,
-        /// The unit it was in.
-        from: UnitDef,
-        /// The unit it was converted into.
-        to: UnitDef,
-        /// The answer.
-        output: f64,
-    },
-    /// The two units do not measure the same thing.
-    Mismatch {
-        /// The unit the amount was in.
-        from: UnitDef,
-        /// The unit it was asked for.
-        to: UnitDef,
-    },
-}
-
-/// The conversion of `expr unit (to|in|->) unit`, as upstream's
-/// `CalcUnits.parseConversion`.
-///
-/// Matching the last position lets `in` double as inches.
-pub fn parse_conversion(tokens: &[Token], catalog: &dyn Catalog) -> Option<ConversionParse> {
-    if tokens.len() < 3 || !is_connector(&tokens[tokens.len() - 2]) {
-        return None;
+/// Resolve a unit definition zero-clone for standard catalogs, falling back to an owned lookup.
+fn resolve_unit(catalog: &dyn Catalog, name: &str) -> Option<Cow<'static, UnitDef>> {
+    if let Some(unit) = catalog.unit_ref(name) {
+        return Some(Cow::Borrowed(unit));
     }
-    let Token::Ident(to_name) = &tokens[tokens.len() - 1] else {
-        return None;
-    };
-    let Token::Ident(from_name) = &tokens[tokens.len() - 3] else {
-        return None;
-    };
-    if !catalog.has_unit(to_name) || !catalog.has_unit(from_name) {
-        return None;
-    }
-    let value_tokens = &tokens[..tokens.len() - 3];
-    let input = if value_tokens.is_empty() {
-        1.0
-    } else {
-        scalar(value_tokens)?
-    };
-    let to = catalog.unit_definition(to_name)?;
-    let from = catalog.unit_definition(from_name)?;
-
-    if from.category != to.category && reciprocal(&from, &to) {
-        let output = reciprocal_value(input, &from, &to)?;
-        return Some(ConversionParse::Value {
-            input,
-            from,
-            to,
-            output,
-        });
-    }
-    if from.category != to.category {
-        return Some(ConversionParse::Mismatch { from, to });
-    }
-    let output = convert(input, &from, &to);
-    if !output.is_finite() {
-        return None;
-    }
-    Some(ConversionParse::Value {
-        input,
-        from,
-        to,
-        output,
-    })
-}
-
-/// The conversion of two unit names, as upstream's `CalcUnits.parseUnitPairConversion`.
-///
-/// `day s` is one day in seconds. The units must be of the same kind, so that a
-/// two-word search does not produce a card.
-pub fn parse_unit_pair_conversion(
-    tokens: &[Token],
-    catalog: &dyn Catalog,
-) -> Option<ConversionParse> {
-    if tokens.len() != 2 {
-        return None;
-    }
-    let Token::Ident(from_name) = &tokens[0] else {
-        return None;
-    };
-    let Token::Ident(to_name) = &tokens[1] else {
-        return None;
-    };
-    if !catalog.has_unit(from_name) || !catalog.has_unit(to_name) {
-        return None;
-    }
-    let from = catalog.unit_definition(from_name)?;
-    let to = catalog.unit_definition(to_name)?;
-    if from.category != to.category {
-        return None;
-    }
-    let output = convert(1.0, &from, &to);
-    if !output.is_finite() {
-        return None;
-    }
-    Some(ConversionParse::Value {
-        input: 1.0,
-        from,
-        to,
-        output,
-    })
-}
-
-/// The conversion of `expr unit` with no connector, as upstream's
-/// `CalcUnits.parseBareConversion`.
-///
-/// The `c`, `f` and `k` are left out, so `5k` stays a search.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BareConversion {
-    /// The amount that was typed.
-    pub input: f64,
-    /// The unit it was in.
-    pub from: UnitDef,
-    /// The unit it was converted into.
-    pub to: UnitDef,
-    /// The answer.
-    pub output: f64,
-    /// Whether the answer is written as feet and inches.
-    pub compound: bool,
-}
-
-/// The conversion of `expr unit` with no connector, as upstream's
-/// `CalcUnits.parseBareConversion`.
-pub fn parse_bare_conversion(tokens: &[Token], catalog: &dyn Catalog) -> Option<BareConversion> {
-    if tokens.len() < 2 {
-        return None;
-    }
-    let Token::Ident(from_name) = &tokens[tokens.len() - 1] else {
-        return None;
-    };
-    if matches!(from_name.as_str(), "c" | "f" | "k") || !catalog.has_unit(from_name) {
-        return None;
-    }
-    let value_tokens = &tokens[..tokens.len() - 1];
-    let input = scalar(value_tokens)?;
-    let from = catalog.unit_definition(from_name)?;
-    let (target, compound) = auto_target(&from.symbol)?;
-    let to = catalog.unit_definition(target)?;
-    let output = convert(input, &from, &to);
-    if !output.is_finite() {
-        return None;
-    }
-    Some(BareConversion {
-        input,
-        from,
-        to,
-        output,
-        compound,
-    })
+    catalog.unit_definition(name).map(Cow::Owned)
 }
 
 /// The value of the tokens, when they are a plain amount.
@@ -906,58 +503,16 @@ pub fn parse_bare_conversion(tokens: &[Token], catalog: &dyn Catalog) -> Option<
 /// A query that is not answered here is not answered wrongly; it is left to the caller.
 fn scalar(tokens: &[Token]) -> Option<f64> {
     match tokens {
-        [Token::Number(value)] | [Token::CompactNumber(value)] => Some(*value),
-        [Token::IntLiteral(value, _)] => Some(*value as f64),
+        [t] => t.any_number_value(),
         _ => None,
     }
 }
 
-/// The card of a conversion, as upstream's `CalcEngine` shows it.
-fn conversion_card(parse: ConversionParse, query: &str) -> CalcResult {
-    match parse {
-        ConversionParse::Value {
-            input,
-            from,
-            to,
-            output,
-        } => CalcResult::with_badges(
-            format!("{} {}", Formatter::display(input), from.symbol),
-            &from.name,
-            &to.name,
-            Payload::measurement(output, &to),
-        ),
-        ConversionParse::Mismatch { from, to } => CalcResult::new(
-            query.to_string(),
-            Payload::Error {
-                message: format!(
-                    "Cannot convert {} to {}.",
-                    from.category.display_name(),
-                    to.category.display_name()
-                ),
-            },
-        ),
-    }
-}
-
-/// The card of a bare conversion, as upstream's `CalcEngine` shows it.
-fn bare_card(conversion: &BareConversion) -> CalcResult {
-    let payload = if conversion.compound {
-        let text = Formatter::compound_feet_inches(conversion.output);
-        Payload::Value {
-            display: text.clone(),
-            copy_text: text,
-        }
-    } else {
-        Payload::measurement(conversion.output, &conversion.to)
-    };
+fn measurement_card(input: f64, from: &UnitDef, to: &UnitDef, payload: Payload) -> CalcResult {
     CalcResult::with_badges(
-        format!(
-            "{} {}",
-            Formatter::display(conversion.input),
-            conversion.from.symbol
-        ),
-        &conversion.from.name,
-        &conversion.to.name,
+        format!("{} {}", Formatter::display(input), from.symbol),
+        &from.name,
+        &to.name,
         payload,
     )
 }
@@ -986,7 +541,7 @@ pub fn parse_mixed_conversion(tokens: &[Token], catalog: &dyn Catalog) -> Option
         return None;
     }
     for index in 2..tokens.len() {
-        if !is_connector(&tokens[index]) {
+        if !tokens[index].is_connector() {
             continue;
         }
         let target = &tokens[index + 1..];
@@ -1000,14 +555,13 @@ pub fn parse_mixed_conversion(tokens: &[Token], catalog: &dyn Catalog) -> Option
         if source.len() < 2 {
             continue;
         }
-        let amount = match &source[source.len() - 2] {
-            Token::Number(value) | Token::CompactNumber(value) => *value,
-            _ => continue,
+        let Some(amount) = source[source.len() - 2].number_value() else {
+            continue;
         };
         let Token::Ident(from_name) = &source[source.len() - 1] else {
             continue;
         };
-        let Some(from) = catalog.unit_definition(from_name) else {
+        let Some(from) = resolve_unit(catalog, from_name) else {
             continue;
         };
         // The two units of the answer must measure what the amount measures.
@@ -1038,56 +592,40 @@ pub fn evaluate(tokens: &[Token], query: &str, catalog: &dyn Catalog) -> Option<
     if let Some(result) = parse_mixed_conversion(tokens, catalog) {
         return Some(result);
     }
-    if catalog.is_standard_catalog() {
-        return eval_standard_conversion_fast(tokens, query, catalog);
-    }
-    if let Some(parse) = parse_conversion(tokens, catalog) {
-        return Some(conversion_card(parse, query));
-    }
-    if let Some(parse) = parse_unit_pair_conversion(tokens, catalog) {
-        return Some(conversion_card(parse, query));
-    }
-    parse_bare_conversion(tokens, catalog).map(|c| bare_card(&c))
-}
+    let n = tokens.len();
 
-/// Zero-clone unit conversion evaluator for standard catalogs (`FullCatalog` / `UnitCatalog`).
-fn eval_standard_conversion_fast(
-    tokens: &[Token],
-    query: &str,
-    catalog: &dyn Catalog,
-) -> Option<CalcResult> {
     // 1. `<expr> <from_unit> (to|in|as|into|->) <to_unit>`
-    if tokens.len() >= 3 && is_connector(&tokens[tokens.len() - 2]) {
-        if let (Token::Ident(from_name), Token::Ident(to_name)) =
-            (&tokens[tokens.len() - 3], &tokens[tokens.len() - 1])
-        {
-            if let (Some(from), Some(to)) = (catalog.unit_ref(from_name), catalog.unit_ref(to_name))
-            {
-                let value_tokens = &tokens[..tokens.len() - 3];
+    if n >= 3 && tokens[n - 2].is_connector() {
+        if let (Token::Ident(from_name), Token::Ident(to_name)) = (&tokens[n - 3], &tokens[n - 1]) {
+            if catalog.has_unit(from_name) && catalog.has_unit(to_name) {
+                let value_tokens = &tokens[..n - 3];
                 let input = if value_tokens.is_empty() {
                     1.0
                 } else {
                     scalar(value_tokens)?
                 };
-                return make_conversion_card(input, from, to, query);
+                let from = resolve_unit(catalog, from_name)?;
+                let to = resolve_unit(catalog, to_name)?;
+                return make_conversion_card(input, &from, &to, query);
             }
         }
         return None;
     }
 
     // 2. `<from_unit> <to_unit>` pair conversion
-    if tokens.len() == 2 {
+    if n == 2 {
         if let (Token::Ident(from_name), Token::Ident(to_name)) = (&tokens[0], &tokens[1]) {
-            if let (Some(from), Some(to)) = (catalog.unit_ref(from_name), catalog.unit_ref(to_name))
-            {
+            if catalog.has_unit(from_name) && catalog.has_unit(to_name) {
+                let from = resolve_unit(catalog, from_name)?;
+                let to = resolve_unit(catalog, to_name)?;
                 if from.category == to.category {
-                    let output = convert(1.0, from, to);
+                    let output = convert(1.0, &from, &to);
                     if output.is_finite() {
-                        return Some(CalcResult::with_badges(
-                            format!("1 {}", from.symbol),
-                            &from.name,
-                            &to.name,
-                            Payload::measurement(output, to),
+                        return Some(measurement_card(
+                            1.0,
+                            &from,
+                            &to,
+                            Payload::measurement(output, &to),
                         ));
                     }
                 }
@@ -1096,31 +634,25 @@ fn eval_standard_conversion_fast(
     }
 
     // 3. `<scalar> <from_unit>` bare conversion
-    if tokens.len() >= 2 {
-        if let Token::Ident(from_name) = &tokens[tokens.len() - 1] {
-            if !matches!(from_name.as_str(), "c" | "f" | "k") {
-                if let Some(from) = catalog.unit_ref(from_name) {
-                    let (target, compound) = auto_target(&from.symbol)?;
-                    let to = catalog.unit_ref(target)?;
-                    let input = scalar(&tokens[..tokens.len() - 1])?;
-                    let output = convert(input, from, to);
-                    if output.is_finite() {
-                        let payload = if compound {
-                            let text = Formatter::compound_feet_inches(output);
-                            Payload::Value {
-                                display: text.clone(),
-                                copy_text: text,
-                            }
-                        } else {
-                            Payload::measurement(output, to)
-                        };
-                        return Some(CalcResult::with_badges(
-                            format!("{} {}", Formatter::display(input), from.symbol),
-                            &from.name,
-                            &to.name,
-                            payload,
-                        ));
-                    }
+    if n >= 2 {
+        if let Token::Ident(from_name) = &tokens[n - 1] {
+            if !matches!(from_name.as_str(), "c" | "f" | "k") && catalog.has_unit(from_name) {
+                let input = scalar(&tokens[..n - 1])?;
+                let from = resolve_unit(catalog, from_name)?;
+                let (target, compound) = auto_target(&from.symbol)?;
+                let to = resolve_unit(catalog, target)?;
+                let output = convert(input, &from, &to);
+                if output.is_finite() {
+                    let payload = if compound {
+                        let text = Formatter::compound_feet_inches(output);
+                        Payload::Value {
+                            display: text.clone(),
+                            copy_text: text,
+                        }
+                    } else {
+                        Payload::measurement(output, &to)
+                    };
+                    return Some(measurement_card(input, &from, &to, payload));
                 }
             }
         }
@@ -1135,16 +667,16 @@ pub(crate) fn make_conversion_card(
     to: &UnitDef,
     query: &str,
 ) -> Option<CalcResult> {
-    if from.category != to.category && reciprocal(from, to) {
-        let output = reciprocal_value(input, from, to)?;
-        return Some(CalcResult::with_badges(
-            format!("{} {}", Formatter::display(input), from.symbol),
-            &from.name,
-            &to.name,
-            Payload::measurement(output, to),
-        ));
-    }
     if from.category != to.category {
+        if reciprocal(from, to) {
+            let output = reciprocal_value(input, from, to)?;
+            return Some(measurement_card(
+                input,
+                from,
+                to,
+                Payload::measurement(output, to),
+            ));
+        }
         return Some(CalcResult::new(
             query.to_string(),
             Payload::Error {
@@ -1157,15 +689,9 @@ pub(crate) fn make_conversion_card(
         ));
     }
     let output = convert(input, from, to);
-    if !output.is_finite() {
-        return None;
-    }
-    Some(CalcResult::with_badges(
-        format!("{} {}", Formatter::display(input), from.symbol),
-        &from.name,
-        &to.name,
-        Payload::measurement(output, to),
-    ))
+    output
+        .is_finite()
+        .then(|| measurement_card(input, from, to, Payload::measurement(output, to)))
 }
 
 /// The catalog of the calculator, with the units in it.

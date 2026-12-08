@@ -1,33 +1,27 @@
 //! Pure Direct2D + DirectWrite renderer for YAL's standalone Settings window.
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::{
-    Common::{
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-        D2D_RECT_F, D2D_SIZE_U,
-    },
+    Common::{D2D_RECT_F, D2D_SIZE_U},
     ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::Matrix3x2;
 
-use crate::model::ToastKind;
-use crate::paint::{
-    build_launch_ring_geometry_scaled, dwrite_format, dwrite_format_wrapped, measure_width,
-    shortcut_keycap_tokens, to_d2d, DISPLAY_FONT_FAMILY, FONT_FAMILY,
+use crate::d2d_shared::{
+    apply_ellipsis_trimming, build_launch_ring_geometry_scaled, create_hwnd_render_target,
+    create_round_stroke_style, create_text_layout, draw_line_d2d, draw_text_d2d,
+    draw_vertical_fade_d2d, dwrite_format, dwrite_format_wrapped, end_draw_ok, fill_ellipse_d2d,
+    fill_rect_d2d, fill_rounded_d2d, linear_gradient_brush, measure_width, shared_d2d_factory,
+    shared_dwrite_factory, shortcut_keycap_tokens, stroke_ellipse_d2d, stroke_rounded_d2d, to_d2d,
+    DISPLAY_FONT_FAMILY, FONT_FAMILY,
 };
+use crate::model::ToastKind;
 use crate::theme::{Appearance, Color, Theme, ThemePreset};
 
 use super::state::{
@@ -41,9 +35,6 @@ pub(super) fn search_surface_color(theme: &Theme) -> Color {
     let sidebar_base = theme.fg_alpha(0.025).blend_over(theme.background);
     theme.fg_alpha(0.06).blend_over(sidebar_base)
 }
-
-const D2DERR_RECREATE_TARGET_HRESULT: windows::core::HRESULT =
-    windows::core::HRESULT(0x8899_000C_u32 as i32);
 
 pub(super) struct SettingsRenderer {
     target: ID2D1HwndRenderTarget,
@@ -70,77 +61,43 @@ pub(super) struct SettingsRenderer {
 
 impl SettingsRenderer {
     pub(super) fn new(hwnd: HWND, dpi: f32) -> Result<Self, String> {
-        let factory = crate::d2d_shared::shared_d2d_factory()?;
-        let dwrite = crate::d2d_shared::shared_dwrite_factory()?;
-
+        let factory = shared_d2d_factory()?;
+        let dwrite = shared_dwrite_factory()?;
         let dpi = dpi.max(96.0);
-        let mut client = RECT::default();
-        let _ = unsafe { GetClientRect(hwnd, &mut client) };
-        let px_w = (client.right - client.left).max(1) as u32;
-        let px_h = (client.bottom - client.top).max(1) as u32;
+        let (target, solid_brush, last_px) = create_hwnd_render_target(&factory, hwnd, dpi, true)?;
 
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: dpi,
-            dpiY: dpi,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd,
-            pixelSize: D2D_SIZE_U {
-                width: px_w,
-                height: px_h,
-            },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-        };
-        let target = unsafe {
-            factory
-                .CreateHwndRenderTarget(&props, &hwnd_props)
-                .map_err(|e| format!("Settings render target failed: {e}"))?
-        };
-
-        let titlebar_fmt = dwrite_format(
-            &dwrite,
+        let fmt = |family, weight, size, align| dwrite_format(&dwrite, family, weight, size, align);
+        let titlebar_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             13.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let nav_fmt = dwrite_format(
-            &dwrite,
+        let nav_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_NORMAL,
             13.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let nav_active_fmt = dwrite_format(
-            &dwrite,
+        let nav_active_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_MEDIUM,
             13.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let section_fmt = dwrite_format(
-            &dwrite,
+        let section_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             11.5,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let row_title_fmt = dwrite_format(
-            &dwrite,
+        let row_title_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_MEDIUM,
             13.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let row_sub_fmt = dwrite_format(
-            &dwrite,
+        let row_sub_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_NORMAL,
             11.5,
@@ -153,89 +110,55 @@ impl SettingsRenderer {
             11.5,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let control_fmt = dwrite_format(
-            &dwrite,
+        let control_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_NORMAL,
             11.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let control_bold_fmt = dwrite_format(
-            &dwrite,
+        let control_bold_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_MEDIUM,
             11.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let keycap_fmt = dwrite_format(
-            &dwrite,
+        let keycap_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_MEDIUM,
             10.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let micro_fmt = dwrite_format(
-            &dwrite,
+        let micro_fmt = fmt(
             FONT_FAMILY,
             DWRITE_FONT_WEIGHT_NORMAL,
             10.5,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let about_title_fmt = dwrite_format(
-            &dwrite,
+        let about_title_fmt = fmt(
             DISPLAY_FONT_FAMILY,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             16.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
 
-        let trimming = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            delimiter: 0,
-            delimiterCount: 0,
-        };
-        for fmt in [
-            &titlebar_fmt,
-            &nav_fmt,
-            &nav_active_fmt,
-            &section_fmt,
-            &row_title_fmt,
-            &row_sub_fmt,
-            &control_fmt,
-            &control_bold_fmt,
-            &micro_fmt,
-            &about_title_fmt,
-        ] {
-            unsafe {
-                if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(fmt) {
-                    let _ = fmt.SetTrimming(&trimming, &sign);
-                }
-            }
-        }
+        let _ = apply_ellipsis_trimming(
+            &dwrite,
+            &[
+                &titlebar_fmt,
+                &nav_fmt,
+                &nav_active_fmt,
+                &section_fmt,
+                &row_title_fmt,
+                &row_sub_fmt,
+                &control_fmt,
+                &control_bold_fmt,
+                &micro_fmt,
+                &about_title_fmt,
+            ],
+        );
 
-        let round_stroke = unsafe {
-            let sp = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                dashCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                miterLimit: 10.0,
-                ..Default::default()
-            };
-            factory.CreateStrokeStyle(&sp, None).ok()
-        };
+        let round_stroke = create_round_stroke_style(&factory);
         let (logo_ring, logo_arrow) = build_launch_ring_geometry_scaled(&factory, 1.35);
-        let transparent = D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.0,
-        };
-        let solid_brush = unsafe {
-            target
-                .CreateSolidColorBrush(&transparent, None)
-                .map_err(|e| format!("Settings solid brush failed: {e}"))?
-        };
 
         Ok(Self {
             target,
@@ -257,7 +180,7 @@ impl SettingsRenderer {
             logo_ring,
             logo_arrow,
             solid_brush,
-            last_px: (px_w, px_h),
+            last_px,
         })
     }
 
@@ -284,13 +207,6 @@ impl SettingsRenderer {
         }
     }
 
-    fn brush(&mut self, color: Color) -> ID2D1SolidColorBrush {
-        unsafe {
-            self.solid_brush.SetColor(&to_d2d(color));
-        }
-        self.solid_brush.clone()
-    }
-
     fn layout(
         &self,
         text: &str,
@@ -298,60 +214,58 @@ impl SettingsRenderer {
         w: f32,
         h: f32,
     ) -> Option<IDWriteTextLayout> {
-        if text.is_empty() || w <= 1.0 {
+        if w <= 1.0 {
             return None;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe { self.dwrite.CreateTextLayout(&wide, fmt, w, h).ok() }
+        create_text_layout(&self.dwrite, fmt, text, w, h)
     }
 
     fn fill_rect(&mut self, rect: DipRect, color: Color) {
-        let b = self.brush(color);
-        unsafe {
-            self.target.FillRectangle(
-                &D2D_RECT_F {
-                    left: rect.left,
-                    top: rect.top,
-                    right: rect.right,
-                    bottom: rect.bottom,
-                },
-                &b,
-            );
-        }
+        fill_rect_d2d(&self.target, &self.solid_brush, rect, color);
     }
 
     fn fill_round(&mut self, rect: DipRect, radius: f32, color: Color) {
-        let b = self.brush(color);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        unsafe {
-            self.target.FillRoundedRectangle(&rr, &b);
-        }
+        fill_rounded_d2d(&self.target, &self.solid_brush, rect, radius, color);
     }
 
     fn stroke_round(&mut self, rect: DipRect, radius: f32, width: f32, color: Color) {
-        let b = self.brush(color);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        unsafe {
-            self.target.DrawRoundedRectangle(&rr, &b, width, None);
-        }
+        stroke_rounded_d2d(
+            &self.target,
+            &self.solid_brush,
+            rect,
+            radius,
+            width,
+            color,
+            None,
+        );
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
+        fill_ellipse_d2d(&self.target, &self.solid_brush, (cx, cy), (r, r), color);
+    }
+
+    fn stroke_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, width: f32, color: Color) {
+        stroke_ellipse_d2d(
+            &self.target,
+            &self.solid_brush,
+            (cx, cy),
+            (rx, ry),
+            width,
+            color,
+            self.round_stroke.as_ref(),
+        );
+    }
+
+    fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color) {
+        draw_line_d2d(
+            &self.target,
+            &self.solid_brush,
+            (x0, y0),
+            (x1, y1),
+            width,
+            color,
+            self.round_stroke.as_ref(),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -366,15 +280,7 @@ impl SettingsRenderer {
         color: Color,
     ) {
         if let Some(tl) = self.layout(text, fmt, w, h) {
-            let b = self.brush(color);
-            unsafe {
-                self.target.DrawTextLayout(
-                    Vector2 { X: x, Y: y },
-                    &tl,
-                    &b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
-            }
+            draw_text_d2d(&self.target, &self.solid_brush, &tl, (x, y), color, false);
         }
     }
 
@@ -385,8 +291,7 @@ impl SettingsRenderer {
         theme: &Theme,
     ) -> bool {
         let size = unsafe { self.target.GetSize() };
-        let w = size.width;
-        let h = size.height;
+        let (w, h) = (size.width, size.height);
         let hl = Theme::hairline(self.dpi);
 
         unsafe {
@@ -394,10 +299,16 @@ impl SettingsRenderer {
             self.target.Clear(Some(&to_d2d(theme.background)));
         }
 
-        // 1. 2-layer vertical theme surface gradient across the window.
-        self.draw_surface_gradient(theme, w, h);
+        if theme.background != theme.background_secondary {
+            draw_vertical_fade_d2d(
+                &self.target,
+                DipRect::new(0.0, 0.0, w, h),
+                theme.background,
+                theme.background_secondary,
+            );
+        }
 
-        // 2. Left Sidebar surface (`fg@2.5%` subtle tint) + right hairline separator.
+        // Left Sidebar + right hairline separator.
         self.fill_rect(
             DipRect::new(0.0, 0.0, SIDEBAR_WIDTH_DIP, h),
             theme.fg_alpha(0.025),
@@ -407,7 +318,7 @@ impl SettingsRenderer {
             theme.border,
         );
 
-        // 3. Top Titlebar strip (`fg@4%` tint + bottom hairline + top specular rim).
+        // Top Titlebar strip + bottom hairline + top specular rim.
         self.fill_rect(
             DipRect::new(0.0, 0.0, w, TITLEBAR_HEIGHT_DIP),
             theme.fg_alpha(0.035),
@@ -422,10 +333,10 @@ impl SettingsRenderer {
         };
         self.fill_rect(DipRect::new(0.0, 0.0, w, hl), top_rim);
 
-        // Sidebar title ("Settings")
+        let titlebar_fmt = self.titlebar_fmt.clone();
         self.draw_text(
             "Settings",
-            &self.titlebar_fmt.clone(),
+            &titlebar_fmt,
             18.0,
             (TITLEBAR_HEIGHT_DIP - 18.0) * 0.5,
             SIDEBAR_WIDTH_DIP - 28.0,
@@ -433,13 +344,11 @@ impl SettingsRenderer {
             theme.text_dim,
         );
 
-        // Right breadcrumb header (Category name or Search Results + optional toast badge).
         let header_title = if view.search_query.trim().is_empty() {
             view.category.label().to_string()
         } else {
             format!("Search: \"{}\"", view.search_query.trim())
         };
-        let titlebar_fmt = self.titlebar_fmt.clone();
         self.draw_text(
             &header_title,
             &titlebar_fmt,
@@ -450,7 +359,6 @@ impl SettingsRenderer {
             theme.text,
         );
 
-        // Optional status toast in the right header bar with ambient glow.
         if let Some((kind, ref msg)) = view.toast {
             let dot_col = match kind {
                 ToastKind::Success => theme.success_color(),
@@ -463,18 +371,7 @@ impl SettingsRenderer {
             let toast_rect = DipRect::new(toast_right - toast_w, 8.0, toast_right, 34.0);
             self.fill_round(toast_rect, 6.0, dot_col.with_alpha(0.14));
             self.stroke_round(toast_rect, 6.0, hl, dot_col.with_alpha(0.32));
-            let dot = D2D1_ELLIPSE {
-                point: Vector2 {
-                    X: toast_rect.left + 12.0,
-                    Y: (toast_rect.top + toast_rect.bottom) * 0.5,
-                },
-                radiusX: 3.0,
-                radiusY: 3.0,
-            };
-            let db = self.brush(dot_col);
-            unsafe {
-                self.target.FillEllipse(&dot, &db);
-            }
+            self.fill_circle(toast_rect.left + 12.0, toast_rect.center_y(), 3.0, dot_col);
             let fmt = self.row_sub_fmt.clone();
             self.draw_text(
                 msg,
@@ -487,15 +384,14 @@ impl SettingsRenderer {
             );
         }
 
-        // Top-right close `×` button.
         let close_r = SettingsViewState::close_btn_rect();
         let close_hov = view.hovered == Some(SettingsHitTarget::CloseWindow);
         if close_hov {
             self.fill_rect(close_r, Color::rgb(0xc4, 0x2b, 0x1c));
         }
         self.draw_close_x(
-            (close_r.left + close_r.right) * 0.5,
-            (close_r.top + close_r.bottom) * 0.5,
+            close_r.center_x(),
+            close_r.center_y(),
             if close_hov {
                 Color::rgb(0xff, 0xff, 0xff)
             } else {
@@ -503,26 +399,28 @@ impl SettingsRenderer {
             },
         );
 
-        // 4. Sidebar Search Box Frame (exact same opaque surface as `WM_CTLCOLOREDIT`).
+        // Sidebar Search Box Frame.
         let search_r = SettingsViewState::sidebar_search_rect();
         self.fill_round(search_r, 6.0, search_surface_color(theme));
         self.stroke_round(search_r, 6.0, hl, theme.fg_alpha(0.16));
         self.draw_search_icon(
             search_r.left + 13.0,
-            (search_r.top + search_r.bottom) * 0.5,
+            search_r.center_y(),
             theme.text_tertiary(),
         );
 
-        // 5. Sidebar Navigation Tabs with crisp Direct2D vector icons.
+        // Sidebar Navigation Tabs.
         let searching = !view.search_query.trim().is_empty();
         for (cat, rect) in SettingsViewState::sidebar_item_rects() {
             let active = !searching && view.category == cat;
             let hov = view.hovered == Some(SettingsHitTarget::SidebarCategory(cat));
             if active {
                 self.fill_round(rect, 6.0, theme.selection);
-                // Crisp 3×16px accent left pill indicator.
-                let bar = DipRect::xywh(rect.left + 2.0, rect.top + 9.0, 3.0, 16.0);
-                self.fill_round(bar, 1.5, theme.accent);
+                self.fill_round(
+                    DipRect::xywh(rect.left + 2.0, rect.top + 9.0, 3.0, 16.0),
+                    1.5,
+                    theme.accent,
+                );
             } else if hov {
                 self.fill_round(rect, 6.0, theme.hover);
             }
@@ -534,12 +432,7 @@ impl SettingsRenderer {
             } else {
                 theme.text_dim
             };
-            self.draw_category_icon(
-                cat,
-                rect.left + 20.0,
-                (rect.top + rect.bottom) * 0.5,
-                icon_col,
-            );
+            self.draw_category_icon(cat, rect.left + 20.0, rect.center_y(), icon_col);
             let fmt = if active {
                 self.nav_active_fmt.clone()
             } else {
@@ -556,7 +449,6 @@ impl SettingsRenderer {
             );
         }
 
-        // Sidebar footer version caption.
         let micro_fmt = self.micro_fmt.clone();
         self.draw_text(
             &format!("YAL v{} · Pure Rust", view.snapshot.version),
@@ -568,17 +460,11 @@ impl SettingsRenderer {
             theme.text_tertiary(),
         );
 
-        // 6. Right Scrollable Content Viewport.
+        // Right Scrollable Content Viewport.
         let vp = SettingsViewState::viewport_rect();
-        let vp_clip = D2D_RECT_F {
-            left: vp.left,
-            top: vp.top,
-            right: vp.right,
-            bottom: vp.bottom,
-        };
         unsafe {
             self.target
-                .PushAxisAlignedClip(&vp_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                .PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
         let dy = vp.top - view.scroll_offset;
@@ -586,19 +472,20 @@ impl SettingsRenderer {
             self.draw_block(block, view, theme, dy, hl);
         }
 
-        // Scroll-edge soft alpha fades when overflowing.
         let max_scroll = view.max_scroll(layout);
         if max_scroll > 1.0 {
             let fade_r = (vp.right - 12.0).max(vp.left);
             if view.scroll_offset > 1.0 {
-                self.draw_vertical_fade(
+                draw_vertical_fade_d2d(
+                    &self.target,
                     DipRect::new(vp.left, vp.top, fade_r, vp.top + 18.0),
                     theme.background.with_alpha(0.86),
                     theme.background.with_alpha(0.0),
                 );
             }
             if view.scroll_offset < max_scroll - 1.0 {
-                self.draw_vertical_fade(
+                draw_vertical_fade_d2d(
+                    &self.target,
                     DipRect::new(vp.left, vp.bottom - 18.0, fade_r, vp.bottom),
                     theme.background_secondary.with_alpha(0.0),
                     theme.background_secondary.with_alpha(0.86),
@@ -616,14 +503,12 @@ impl SettingsRenderer {
         unsafe {
             self.target.PopAxisAlignedClip();
         }
+        end_draw_ok(&self.target)
+    }
 
-        unsafe {
-            match self.target.EndDraw(None, None) {
-                Ok(()) => true,
-                Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT => false,
-                Err(_) => true,
-            }
-        }
+    fn draw_card_box(&mut self, rect: DipRect, theme: &Theme, hl: f32) {
+        self.fill_round(rect, 8.0, theme.fg_alpha(0.03));
+        self.stroke_round(rect, 8.0, hl, theme.fg_alpha(0.08));
     }
 
     fn draw_block(
@@ -649,9 +534,7 @@ impl SettingsRenderer {
                 );
             }
             SettingsBlock::CardFrame { rect, rows } => {
-                let cr = rect.translated_y(dy);
-                self.fill_round(cr, 8.0, theme.fg_alpha(0.03));
-                self.stroke_round(cr, 8.0, hl, theme.fg_alpha(0.08));
+                self.draw_card_box(rect.translated_y(dy), theme, hl);
                 for (i, row) in rows.iter().enumerate() {
                     let rr = row.rect.translated_y(dy);
                     if i > 0 {
@@ -664,9 +547,7 @@ impl SettingsRenderer {
                 }
             }
             SettingsBlock::ThemeSwatchGrid { card_rect, cards } => {
-                let cr = card_rect.translated_y(dy);
-                self.fill_round(cr, 8.0, theme.fg_alpha(0.03));
-                self.stroke_round(cr, 8.0, hl, theme.fg_alpha(0.08));
+                self.draw_card_box(card_rect.translated_y(dy), theme, hl);
                 let sys_dark = view.snapshot.system_dark;
                 for &(preset, rect, active) in cards {
                     let r = rect.translated_y(dy);
@@ -681,16 +562,16 @@ impl SettingsRenderer {
                 is_compact,
             } => {
                 let cr = card_rect.translated_y(dy);
-                self.fill_round(cr, 8.0, theme.fg_alpha(0.03));
-                self.stroke_round(cr, 8.0, hl, theme.fg_alpha(0.08));
-                let c_r = compact_rect.translated_y(dy);
-                let e_r = expanded_rect.translated_y(dy);
+                self.draw_card_box(cr, theme, hl);
+                let (c_r, e_r) = (
+                    compact_rect.translated_y(dy),
+                    expanded_rect.translated_y(dy),
+                );
                 let c_hov = view.hovered == Some(SettingsHitTarget::WindowModeCard(true));
                 let e_hov = view.hovered == Some(SettingsHitTarget::WindowModeCard(false));
                 self.draw_window_mode_card(c_r, true, *is_compact, c_hov, theme, hl);
                 self.draw_window_mode_card(e_r, false, !*is_compact, e_hov, theme, hl);
 
-                // Side explanatory text in the right portion of the Window Mode card (wrapped).
                 let info_x = e_r.right + 20.0;
                 let info_w = (cr.right - info_x - 16.0).max(40.0);
                 let tf = self.row_title_fmt.clone();
@@ -723,9 +604,7 @@ impl SettingsRenderer {
                 );
             }
             SettingsBlock::InlineInputCard { card_rect, rows } => {
-                let cr = card_rect.translated_y(dy);
-                self.fill_round(cr, 8.0, theme.fg_alpha(0.03));
-                self.stroke_round(cr, 8.0, hl, theme.fg_alpha(0.08));
+                self.draw_card_box(card_rect.translated_y(dy), theme, hl);
                 for (i, row) in rows.iter().enumerate() {
                     let rr = row.rect.translated_y(dy);
                     if i > 0 {
@@ -739,11 +618,8 @@ impl SettingsRenderer {
             }
             SettingsBlock::AboutCard { card_rect, version } => {
                 let cr = card_rect.translated_y(dy);
-                self.fill_round(cr, 8.0, theme.fg_alpha(0.03));
-                self.stroke_round(cr, 8.0, hl, theme.fg_alpha(0.08));
-                // YAL Launch Ring emblem on the left.
-                let cx = cr.left + 40.0;
-                let cy = (cr.top + cr.bottom) * 0.5;
+                self.draw_card_box(cr, theme, hl);
+                let (cx, cy) = (cr.left + 40.0, cr.center_y());
                 let badge = DipRect::xywh(cx - 22.0, cy - 22.0, 44.0, 44.0);
                 self.fill_round(badge, 10.0, theme.accent.with_alpha(0.14));
                 self.stroke_round(badge, 10.0, hl, theme.accent.with_alpha(0.32));
@@ -805,15 +681,14 @@ impl SettingsRenderer {
         dy: f32,
         hl: f32,
     ) {
-        // Compute leftmost control edge so title & subtitle never collide with controls.
         let mut control_left = rr.right - 14.0;
         for ctrl in &row.controls {
             let l = match ctrl {
-                ControlVisual::ToggleSwitch { rect, .. } => rect.left,
+                ControlVisual::ToggleSwitch { rect, .. }
+                | ControlVisual::PillButton { rect, .. }
+                | ControlVisual::Badge { rect, .. } => rect.left,
                 ControlVisual::Segmented { outer, .. } => outer.left,
-                ControlVisual::PillButton { rect, .. } => rect.left,
                 ControlVisual::HotkeyRecorder { keycap_rect, .. } => keycap_rect.left,
-                ControlVisual::Badge { rect, .. } => rect.left,
             };
             control_left = control_left.min(l);
         }
@@ -953,8 +828,8 @@ impl SettingsRenderer {
                             },
                         );
                         self.draw_close_x(
-                            (cr.left + cr.right) * 0.5,
-                            (cr.top + cr.bottom) * 0.5,
+                            cr.center_x(),
+                            cr.center_y(),
                             if chov { red } else { theme.text_dim },
                         );
                     }
@@ -1021,7 +896,6 @@ impl SettingsRenderer {
             self.draw_text(badge, &fmt, br.left, br.top + 2.0, br.width(), 16.0, col);
         }
 
-        // Recessed frame around the native Win32 child `EDIT` slot.
         let er = row.edit_slot.rect.translated_y(dy);
         self.fill_round(er, 6.0, theme.field);
         self.stroke_round(er, 6.0, hl, theme.fg_alpha(0.22));
@@ -1045,8 +919,6 @@ impl SettingsRenderer {
         hl: f32,
     ) {
         let sample = Theme::from_preset(preset, sys_dark);
-
-        // Mini preview box fills top 44px; label sits cleanly below.
         let preview = DipRect::new(
             rect.left + 4.0,
             rect.top + 4.0,
@@ -1054,7 +926,6 @@ impl SettingsRenderer {
             rect.bottom - 22.0,
         );
 
-        // Card outer container.
         self.fill_round(
             rect,
             8.0,
@@ -1067,50 +938,18 @@ impl SettingsRenderer {
             },
         );
 
-        // Mini theme gradient surface inside preview box.
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: to_d2d(sample.background),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: to_d2d(sample.background_secondary),
-            },
-        ];
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 {
-                X: preview.left,
-                Y: preview.top,
-            },
-            endPoint: Vector2 {
-                X: preview.left,
-                Y: preview.bottom,
-            },
-        };
-        unsafe {
-            if let Ok(col) = self.target.CreateGradientStopCollection(
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                if let Ok(grad) = self.target.CreateLinearGradientBrush(&props, None, &col) {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: preview.left,
-                            top: preview.top,
-                            right: preview.right,
-                            bottom: preview.bottom,
-                        },
-                        radiusX: 5.0,
-                        radiusY: 5.0,
-                    };
-                    self.target.FillRoundedRectangle(&rr, &grad);
-                }
+        if let Some(grad) = linear_gradient_brush(
+            &self.target,
+            (preview.left, preview.top),
+            (preview.left, preview.bottom),
+            &[(0.0, sample.background), (1.0, sample.background_secondary)],
+        ) {
+            unsafe {
+                self.target
+                    .FillRoundedRectangle(&preview.to_rounded(5.0), &grad);
             }
         }
 
-        // Miniature launcher chrome inside preview (search bar + selected row + accent dot).
         self.fill_rect(
             DipRect::new(
                 preview.left + 1.0,
@@ -1140,21 +979,9 @@ impl SettingsRenderer {
             1.5,
             sample.text,
         );
-        let accent_dot = D2D1_ELLIPSE {
-            point: Vector2 {
-                X: preview.right - 12.0,
-                Y: preview.top + 22.5,
-            },
-            radiusX: 3.0,
-            radiusY: 3.0,
-        };
-        let ab = self.brush(sample.accent);
-        unsafe {
-            self.target.FillEllipse(&accent_dot, &ab);
-        }
+        self.fill_circle(preview.right - 12.0, preview.top + 22.5, 3.0, sample.accent);
         self.stroke_round(preview, 5.0, hl, sample.fg_alpha(0.16));
 
-        // Preset name caption.
         let fmt = if active {
             self.control_bold_fmt.clone()
         } else {
@@ -1207,7 +1034,6 @@ impl SettingsRenderer {
             },
         );
 
-        // Mini desktop backdrop + miniature YAL window preview.
         let stage = DipRect::new(
             rect.left + 10.0,
             rect.top + 10.0,
@@ -1314,7 +1140,6 @@ impl SettingsRenderer {
             self.stroke_round(rect, r, hl, theme.fg_alpha(0.26));
         }
         let thumb_r = 5.5_f32;
-        let cy = (rect.top + rect.bottom) * 0.5;
         let cx = if on {
             rect.right - 3.0 - thumb_r
         } else {
@@ -1329,15 +1154,7 @@ impl SettingsRenderer {
         } else {
             theme.fg_alpha(0.90)
         };
-        let ell = D2D1_ELLIPSE {
-            point: Vector2 { X: cx, Y: cy },
-            radiusX: thumb_r,
-            radiusY: thumb_r,
-        };
-        let tb = self.brush(thumb_col);
-        unsafe {
-            self.target.FillEllipse(&ell, &tb);
-        }
+        self.fill_circle(cx, rect.center_y(), thumb_r, thumb_col);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1352,7 +1169,6 @@ impl SettingsRenderer {
         hl: f32,
     ) {
         let (bg, border, fg) = if primary {
-            // WCAG 2.1 midpoint luminance (`0.179`) guarantees >= 4.5:1 text contrast on all accents.
             let fg_on = if theme.accent.relative_luminance() > 0.179 {
                 Color::rgb(0x12, 0x12, 0x14)
             } else {
@@ -1428,97 +1244,18 @@ impl SettingsRenderer {
             widths.iter().sum::<f32>() + (tokens.len().saturating_sub(1) as f32 * 3.0);
         let mut x =
             (container.left + (container.width() - total_w) * 0.5).max(container.left + 4.0);
-        let cy = (container.top + container.bottom) * 0.5;
+        let cy = container.center_y();
         let cap_h = 19.0_f32;
+        let fmt = self.keycap_fmt.clone();
         for (tok, cw) in tokens.iter().zip(widths) {
             let r = DipRect::xywh(x, cy - cap_h * 0.5, cw, cap_h);
             self.fill_round(r, 4.0, theme.fg_alpha(0.08));
             self.stroke_round(r, 4.0, hl, theme.fg_alpha(0.22));
-            let fmt = self.keycap_fmt.clone();
             self.draw_text(tok, &fmt, r.left, r.top + 2.0, r.width(), 15.0, theme.text);
             x += cw + 3.0;
         }
         unsafe {
             self.target.PopAxisAlignedClip();
-        }
-    }
-
-    fn draw_surface_gradient(&mut self, theme: &Theme, w: f32, h: f32) {
-        if theme.background == theme.background_secondary {
-            return;
-        }
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: to_d2d(theme.background),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: to_d2d(theme.background_secondary),
-            },
-        ];
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 { X: 0.0, Y: 0.0 },
-            endPoint: Vector2 { X: 0.0, Y: h },
-        };
-        unsafe {
-            if let Ok(col) = self.target.CreateGradientStopCollection(
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                if let Ok(grad) = self.target.CreateLinearGradientBrush(&props, None, &col) {
-                    let full = D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: w,
-                        bottom: h,
-                    };
-                    self.target.FillRectangle(&full, &grad);
-                }
-            }
-        }
-    }
-
-    fn draw_vertical_fade(&self, rect: DipRect, top: Color, bottom: Color) {
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: to_d2d(top),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: to_d2d(bottom),
-            },
-        ];
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 {
-                X: rect.left,
-                Y: rect.top,
-            },
-            endPoint: Vector2 {
-                X: rect.left,
-                Y: rect.bottom,
-            },
-        };
-        unsafe {
-            if let Ok(col) = self.target.CreateGradientStopCollection(
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                if let Ok(grad) = self.target.CreateLinearGradientBrush(&props, None, &col) {
-                    self.target.FillRectangle(
-                        &D2D_RECT_F {
-                            left: rect.left,
-                            top: rect.top,
-                            right: rect.right,
-                            bottom: rect.bottom,
-                        },
-                        &grad,
-                    );
-                }
-            }
         }
     }
 
@@ -1558,255 +1295,63 @@ impl SettingsRenderer {
     }
 
     fn draw_close_x(&mut self, cx: f32, cy: f32, color: Color) {
-        let b = self.brush(color);
-        let stroke = self.round_stroke.clone();
         let r = 4.2;
-        unsafe {
-            self.target.DrawLine(
-                Vector2 {
-                    X: cx - r,
-                    Y: cy - r,
-                },
-                Vector2 {
-                    X: cx + r,
-                    Y: cy + r,
-                },
-                &b,
-                1.35,
-                stroke.as_ref(),
-            );
-            self.target.DrawLine(
-                Vector2 {
-                    X: cx + r,
-                    Y: cy - r,
-                },
-                Vector2 {
-                    X: cx - r,
-                    Y: cy + r,
-                },
-                &b,
-                1.35,
-                stroke.as_ref(),
-            );
-        }
+        self.draw_line(cx - r, cy - r, cx + r, cy + r, 1.35, color);
+        self.draw_line(cx + r, cy - r, cx - r, cy + r, 1.35, color);
     }
 
     fn draw_search_icon(&mut self, cx: f32, cy: f32, color: Color) {
-        let b = self.brush(color);
-        let stroke = self.round_stroke.clone();
-        let ell = D2D1_ELLIPSE {
-            point: Vector2 {
-                X: cx - 1.2,
-                Y: cy - 1.2,
-            },
-            radiusX: 4.2,
-            radiusY: 4.2,
-        };
-        unsafe {
-            self.target.DrawEllipse(&ell, &b, 1.35, stroke.as_ref());
-            self.target.DrawLine(
-                Vector2 {
-                    X: cx + 2.0,
-                    Y: cy + 2.0,
-                },
-                Vector2 {
-                    X: cx + 5.0,
-                    Y: cy + 5.0,
-                },
-                &b,
-                1.35,
-                stroke.as_ref(),
-            );
-        }
+        self.stroke_ellipse(cx - 1.2, cy - 1.2, 4.2, 4.2, 1.35, color);
+        self.draw_line(cx + 2.0, cy + 2.0, cx + 5.0, cy + 5.0, 1.35, color);
     }
 
-    /// Clean custom Direct2D vector icons for all 6 sidebar categories (zero Unicode fallback boxes).
+    /// Clean custom Direct2D vector icons for all 6 sidebar categories.
     fn draw_category_icon(&mut self, cat: SettingsCategory, cx: f32, cy: f32, color: Color) {
-        let b = self.brush(color);
-        let stroke = self.round_stroke.clone();
         let sw = 1.4_f32;
-        unsafe {
-            match cat {
-                SettingsCategory::General => {
-                    // Gear / concentric control ring
-                    let outer = D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 5.4,
-                        radiusY: 5.4,
-                    };
-                    let inner = D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 2.0,
-                        radiusY: 2.0,
-                    };
-                    self.target.DrawEllipse(&outer, &b, sw, stroke.as_ref());
-                    self.target.FillEllipse(&inner, &b);
+        match cat {
+            SettingsCategory::General => {
+                self.stroke_ellipse(cx, cy, 5.4, 5.4, sw, color);
+                self.fill_circle(cx, cy, 2.0, color);
+            }
+            SettingsCategory::Hotkeys => {
+                stroke_rounded_d2d(
+                    &self.target,
+                    &self.solid_brush,
+                    DipRect::new(cx - 6.5, cy - 4.4, cx + 6.5, cy + 4.4),
+                    1.8,
+                    sw,
+                    color,
+                    self.round_stroke.as_ref(),
+                );
+                self.draw_line(cx - 3.2, cy + 1.6, cx + 3.2, cy + 1.6, 1.3, color);
+                for dx in [-3.4_f32, 0.0, 3.4] {
+                    self.fill_circle(cx + dx, cy - 1.4, 0.9, color);
                 }
-                SettingsCategory::Hotkeys => {
-                    // Keyboard frame + key dots
-                    let kb = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: cx - 6.5,
-                            top: cy - 4.4,
-                            right: cx + 6.5,
-                            bottom: cy + 4.4,
-                        },
-                        radiusX: 1.8,
-                        radiusY: 1.8,
-                    };
-                    self.target
-                        .DrawRoundedRectangle(&kb, &b, sw, stroke.as_ref());
-                    self.target.DrawLine(
-                        Vector2 {
-                            X: cx - 3.2,
-                            Y: cy + 1.6,
-                        },
-                        Vector2 {
-                            X: cx + 3.2,
-                            Y: cy + 1.6,
-                        },
-                        &b,
-                        1.3,
-                        stroke.as_ref(),
-                    );
-                    for dx in [-3.4_f32, 0.0, 3.4] {
-                        let dot = D2D1_ELLIPSE {
-                            point: Vector2 {
-                                X: cx + dx,
-                                Y: cy - 1.4,
-                            },
-                            radiusX: 0.9,
-                            radiusY: 0.9,
-                        };
-                        self.target.FillEllipse(&dot, &b);
-                    }
+            }
+            SettingsCategory::Features => {
+                self.draw_line(cx - 6.0, cy - 2.8, cx + 6.0, cy - 2.8, sw, color);
+                self.draw_line(cx - 6.0, cy + 2.8, cx + 6.0, cy + 2.8, sw, color);
+                self.fill_circle(cx + 2.0, cy - 2.8, 2.0, color);
+                self.fill_circle(cx - 2.2, cy + 2.8, 2.0, color);
+            }
+            SettingsCategory::OcrColor => {
+                let (s, arm) = (5.4_f32, 2.6_f32);
+                for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let (px, py) = (cx + sx * s, cy + sy * s);
+                    self.draw_line(px, py, px - sx * arm, py, sw, color);
+                    self.draw_line(px, py, px, py - sy * arm, sw, color);
                 }
-                SettingsCategory::Features => {
-                    // Dual horizontal sliders
-                    self.target.DrawLine(
-                        Vector2 {
-                            X: cx - 6.0,
-                            Y: cy - 2.8,
-                        },
-                        Vector2 {
-                            X: cx + 6.0,
-                            Y: cy - 2.8,
-                        },
-                        &b,
-                        sw,
-                        stroke.as_ref(),
-                    );
-                    self.target.DrawLine(
-                        Vector2 {
-                            X: cx - 6.0,
-                            Y: cy + 2.8,
-                        },
-                        Vector2 {
-                            X: cx + 6.0,
-                            Y: cy + 2.8,
-                        },
-                        &b,
-                        sw,
-                        stroke.as_ref(),
-                    );
-                    let k1 = D2D1_ELLIPSE {
-                        point: Vector2 {
-                            X: cx + 2.0,
-                            Y: cy - 2.8,
-                        },
-                        radiusX: 2.0,
-                        radiusY: 2.0,
-                    };
-                    let k2 = D2D1_ELLIPSE {
-                        point: Vector2 {
-                            X: cx - 2.2,
-                            Y: cy + 2.8,
-                        },
-                        radiusX: 2.0,
-                        radiusY: 2.0,
-                    };
-                    self.target.FillEllipse(&k1, &b);
-                    self.target.FillEllipse(&k2, &b);
-                }
-                SettingsCategory::OcrColor => {
-                    // Viewfinder scan brackets + focus dot
-                    let s = 5.4_f32;
-                    let arm = 2.6_f32;
-                    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                        let px = cx + sx * s;
-                        let py = cy + sy * s;
-                        self.target.DrawLine(
-                            Vector2 { X: px, Y: py },
-                            Vector2 {
-                                X: px - sx * arm,
-                                Y: py,
-                            },
-                            &b,
-                            sw,
-                            stroke.as_ref(),
-                        );
-                        self.target.DrawLine(
-                            Vector2 { X: px, Y: py },
-                            Vector2 {
-                                X: px,
-                                Y: py - sy * arm,
-                            },
-                            &b,
-                            sw,
-                            stroke.as_ref(),
-                        );
-                    }
-                    let dot = D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 1.7,
-                        radiusY: 1.7,
-                    };
-                    self.target.FillEllipse(&dot, &b);
-                }
-                SettingsCategory::Translate => {
-                    // Clean globe meridian + equator
-                    let g = D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 5.8,
-                        radiusY: 5.8,
-                    };
-                    let m = D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 2.7,
-                        radiusY: 5.8,
-                    };
-                    self.target.DrawEllipse(&g, &b, sw, stroke.as_ref());
-                    self.target.DrawEllipse(&m, &b, 1.1, stroke.as_ref());
-                    self.target.DrawLine(
-                        Vector2 { X: cx - 5.5, Y: cy },
-                        Vector2 { X: cx + 5.5, Y: cy },
-                        &b,
-                        1.1,
-                        stroke.as_ref(),
-                    );
-                }
-                SettingsCategory::DataAbout => {
-                    // Shield / info circle
-                    let c = D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 5.6,
-                        radiusY: 5.6,
-                    };
-                    self.target.DrawEllipse(&c, &b, sw, stroke.as_ref());
-                    let dot = D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy - 2.3 },
-                        radiusX: 0.9,
-                        radiusY: 0.9,
-                    };
-                    self.target.FillEllipse(&dot, &b);
-                    self.target.DrawLine(
-                        Vector2 { X: cx, Y: cy - 0.2 },
-                        Vector2 { X: cx, Y: cy + 3.0 },
-                        &b,
-                        sw,
-                        stroke.as_ref(),
-                    );
-                }
+                self.fill_circle(cx, cy, 1.7, color);
+            }
+            SettingsCategory::Translate => {
+                self.stroke_ellipse(cx, cy, 5.8, 5.8, sw, color);
+                self.stroke_ellipse(cx, cy, 2.7, 5.8, 1.1, color);
+                self.draw_line(cx - 5.5, cy, cx + 5.5, cy, 1.1, color);
+            }
+            SettingsCategory::DataAbout => {
+                self.stroke_ellipse(cx, cy, 5.6, 5.6, sw, color);
+                self.fill_circle(cx, cy - 2.3, 0.9, color);
+                self.draw_line(cx, cy - 0.2, cx, cy + 3.0, sw, color);
             }
         }
     }
@@ -1815,22 +1360,18 @@ impl SettingsRenderer {
         let ring = self.logo_ring.clone();
         let arrow = self.logo_arrow.clone();
         let stroke = self.round_stroke.clone();
-        let b = self.brush(accent);
         unsafe {
-            let tr = Matrix3x2::translation(cx, cy);
-            self.target.SetTransform(&tr);
+            self.solid_brush.SetColor(&to_d2d(accent));
+            self.target.SetTransform(&Matrix3x2::translation(cx, cy));
             if let Some(geo) = ring.as_ref() {
-                self.target.DrawGeometry(geo, &b, 2.0, stroke.as_ref());
+                self.target
+                    .DrawGeometry(geo, &self.solid_brush, 2.0, stroke.as_ref());
             }
             if let Some(geo) = arrow.as_ref() {
-                self.target.DrawGeometry(geo, &b, 2.0, stroke.as_ref());
+                self.target
+                    .DrawGeometry(geo, &self.solid_brush, 2.0, stroke.as_ref());
             }
             self.target.SetTransform(&Matrix3x2::identity());
         }
-    }
-
-    #[allow(dead_code)]
-    fn _ensure_radial_import_clean() {
-        let _ = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES::default();
     }
 }

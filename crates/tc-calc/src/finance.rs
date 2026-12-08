@@ -11,10 +11,22 @@
 
 use crate::catalog::Catalog;
 use crate::duration;
-use crate::parser::Parser;
+use crate::helpers::{
+    first_pat_match, money_or_number_payload, operands_of_pat, scalar_of, value_of, Pat,
+};
 use crate::result::{CalcResult, Payload};
-use crate::token::{operands_of, Operator, Token};
-use crate::value::{ParseError, UnsupportedArea, Value};
+use crate::token::{Operator, Token};
+use crate::value::{UnsupportedArea, Value};
+
+/// Patterns matching principal, term, and rate (`bool` is `true` when term comes first).
+const TERM_PATS: &[(&[Pat], bool)] = &[
+    (pat![_ "for" _ "at" _ %], true),
+    (pat![_ "after" _ "at" _ %], true),
+    (pat![_ "over" _ "at" _ %], true),
+    (pat![_ "at" _ % "for" _], false),
+    (pat![_ "at" _ % "after" _], false),
+    (pat![_ "at" _ % "over" _], false),
+];
 
 /// The card of a money phrase about growth, loans and returns.
 pub fn evaluate(
@@ -25,7 +37,7 @@ pub fn evaluate(
     if let Some(result) = investment_return(tokens, query, catalog)? {
         return Ok(Some(result));
     }
-    if !contains(tokens, "at") || !tokens.iter().any(|token| *token == percent()) {
+    if !Token::has_ident(tokens, "at") || !tokens.contains(&Token::Op(Operator::Percent)) {
         return Ok(None);
     }
     if let Some(result) = investment_required(tokens, query, catalog)? {
@@ -159,7 +171,7 @@ fn terms_answer(
     }
     Ok(Some(CalcResult::phrase(
         query,
-        amount_payload(answer),
+        money_or_number_payload(&answer),
         badge,
     )))
 }
@@ -175,19 +187,20 @@ fn question(rest: &mut Vec<Token>) -> Question {
         ),
     ];
     for (lead, question) in leads {
-        if starts_with(rest, lead) {
+        if Token::starts_with_idents(rest, lead) {
             rest.drain(0..lead.len());
             return question;
         }
     }
-    let frequency = match rest.first() {
-        Some(Token::Ident(name)) => match name.as_str() {
-            "monthly" => Frequency::Monthly,
-            "annual" | "yearly" => Frequency::Annual,
-            "total" => Frequency::Total,
-            _ => return Question::FutureValue,
-        },
-        _ => return Question::FutureValue,
+    let Some(Token::Ident(name)) = rest.first() else {
+        return Question::FutureValue;
+    };
+    let Some(frequency) = match_map!(name.as_str();
+        "monthly" => Frequency::Monthly,
+        "annual" | "yearly" => Frequency::Annual,
+        "total" => Frequency::Total,
+    ) else {
+        return Question::FutureValue;
     };
     if rest.len() <= 3 {
         return Question::FutureValue;
@@ -195,8 +208,8 @@ fn question(rest: &mut Vec<Token>) -> Question {
     let Some(Token::Ident(noun)) = rest.get(1) else {
         return Question::FutureValue;
     };
-    if ["payment", "payments", "repayment", "repayments"].contains(&noun.as_str()) {
-        if rest.get(2) == Some(&Token::Ident("on".to_string())) {
+    if matches_words!(noun.as_str(); "payment" "payments" "repayment" "repayments") {
+        if rest.get(2).is_some_and(|t| t.is_ident("on")) {
             rest.drain(0..3);
             return Question::Payment(frequency);
         }
@@ -205,12 +218,8 @@ fn question(rest: &mut Vec<Token>) -> Question {
     if noun != "interest" {
         return Question::FutureValue;
     }
-    let tail = if rest.get(2) == Some(&Token::Ident("repayment".to_string())) {
-        1
-    } else {
-        0
-    };
-    if rest.get(2 + tail) != Some(&Token::Ident("on".to_string())) {
+    let tail = usize::from(rest.get(2).is_some_and(|t| t.is_ident("repayment")));
+    if !rest.get(2 + tail).is_some_and(|t| t.is_ident("on")) {
         return Question::FutureValue;
     }
     rest.drain(0..3 + tail);
@@ -221,67 +230,55 @@ fn question(rest: &mut Vec<Token>) -> Question {
 ///
 /// A trailing `compounding quarterly` sets it; yearly otherwise.
 fn compounding(rest: &mut Vec<Token>) -> f64 {
-    let periods: [(&str, f64); 6] = [
-        ("daily", 365.0),
-        ("weekly", 52.0),
-        ("monthly", 12.0),
-        ("quarterly", 4.0),
-        ("yearly", 1.0),
-        ("annually", 1.0),
-    ];
     if rest.len() <= 2 {
         return 1.0;
     }
     let Some(Token::Ident(name)) = rest.last() else {
         return 1.0;
     };
-    let Some((_, count)) = periods.iter().find(|(period, _)| period == name) else {
+    let Some(count) = match_map!(name.as_str();
+        "daily" => 365.0,
+        "weekly" => 52.0,
+        "monthly" => 12.0,
+        "quarterly" => 4.0,
+        "yearly" | "annually" => 1.0,
+    ) else {
         return 1.0;
     };
-    let before = rest[rest.len() - 2].clone();
-    if before != Token::Ident("compounding".to_string())
-        && before != Token::Ident("compounded".to_string())
-    {
+    let before = &rest[rest.len() - 2];
+    if !before.is_ident("compounding") && !before.is_ident("compounded") {
         return 1.0;
     }
     rest.truncate(rest.len() - 2);
-    *count
+    count
 }
 
 /// The principal, the term and the rate.
 fn terms(tokens: &[Token], catalog: &dyn Catalog) -> Result<Option<Terms>, UnsupportedArea> {
-    let normalized: Vec<Token> = tokens
+    let Some((parts, term_first)) = TERM_PATS
         .iter()
-        .map(|token| {
-            if token == &Token::Ident("after".to_string())
-                || token == &Token::Ident("over".to_string())
-            {
-                Token::Ident("for".to_string())
-            } else {
-                token.clone()
-            }
-        })
-        .collect();
-    let (principal, term, rate) = if let Some(parts) = operands_of(&normalized, &term_first()) {
-        (parts[0].clone(), parts[1].clone(), parts[2].clone())
-    } else if let Some(parts) = operands_of(&normalized, &rate_first()) {
-        (parts[0].clone(), parts[2].clone(), parts[1].clone())
-    } else {
+        .find_map(|&(pat, tf)| operands_of_pat(tokens, pat).map(|parts| (parts, tf)))
+    else {
         return Ok(None);
     };
-    let Some(amount) = value_of(&principal, catalog)? else {
+    let (principal, term, rate) = if term_first {
+        (&parts[0], &parts[1], &parts[2])
+    } else {
+        (&parts[0], &parts[2], &parts[1])
+    };
+    let Some(amount) = value_of(principal, catalog)? else {
         return Ok(None);
     };
     if amount.is_percent {
         return Ok(None);
     }
-    let Some(years) = years_of(&term, catalog) else {
+    let Some(years) = years_of(term, catalog) else {
         return Ok(None);
     };
     if years <= 0.0 || years > 1000.0 {
         return Ok(None);
     }
-    let Some(percent) = scalar_of(&rate, catalog) else {
+    let Some(percent) = scalar_of(rate, catalog) else {
         return Ok(None);
     };
     Ok(Some(Terms {
@@ -289,30 +286,6 @@ fn terms(tokens: &[Token], catalog: &dyn Catalog) -> Result<Option<Terms>, Unsup
         years,
         rate: percent / 100.0,
     }))
-}
-
-/// `for 3 years at 7%`.
-fn term_first() -> Vec<Option<Token>> {
-    vec![
-        None,
-        Some(word("for")),
-        None,
-        Some(word("at")),
-        None,
-        Some(percent()),
-    ]
-}
-
-/// `at 7% for 3 years`.
-fn rate_first() -> Vec<Option<Token>> {
-    vec![
-        None,
-        Some(word("at")),
-        None,
-        Some(percent()),
-        Some(word("for")),
-        None,
-    ]
 }
 
 /// The term in years.
@@ -328,84 +301,51 @@ fn investment_return(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    if !contains(tokens, "invested") && !contains(tokens, "grew") {
+    if !Token::has_ident(tokens, "invested") && !Token::has_ident(tokens, "grew") {
         return Ok(None);
     }
-    let mut rest = tokens.to_vec();
-    for suffix in [
-        vec![word("as"), word("a"), percent()],
-        vec![word("as"), percent()],
-    ] {
-        if rest.len() > suffix.len() && rest[rest.len() - suffix.len()..] == suffix[..] {
-            rest.truncate(rest.len() - suffix.len());
+    let rest = match tokens {
+        [head @ .., a, b, Token::Op(Operator::Percent)]
+            if !head.is_empty() && a.is_ident("as") && b.is_ident("a") =>
+        {
+            head
         }
-    }
-    if let Some(parts) = operands_of(
-        &rest,
-        &[None, Some(word("invested")), None, Some(word("returned"))],
-    ) {
+        [head @ .., a, Token::Op(Operator::Percent)] if !head.is_empty() && a.is_ident("as") => {
+            head
+        }
+        _ => tokens,
+    };
+    if let Some(parts) = operands_of_pat(rest, pat![_ "invested" _ "returned"]) {
         let Some(gain) = ratio(&parts[1], &parts[0], catalog) else {
             return Ok(None);
         };
         return Ok(percent_card((gain - 1.0) * 100.0, query, "Return"));
     }
-    let periods_per_year: [(&str, f64); 7] = [
-        ("annual", 1.0),
-        ("annualized", 1.0),
-        ("yearly", 1.0),
-        ("quarterly", 4.0),
-        ("monthly", 12.0),
-        ("weekly", 52.0),
-        ("daily", 365.0),
-    ];
     if rest.len() <= 3 {
         return Ok(None);
     }
     let Some(Token::Ident(lead)) = rest.first() else {
         return Ok(None);
     };
-    let Some((_, periods)) = periods_per_year.iter().find(|(name, _)| name == lead) else {
+    let Some(periods) = match_map!(lead.as_str();
+        "annual" | "annualized" | "yearly" => 1.0,
+        "quarterly" => 4.0,
+        "monthly" => 12.0,
+        "weekly" => 52.0,
+        "daily" => 365.0,
+    ) else {
         return Ok(None);
     };
-    if rest[1] != word("return") || rest[2] != word("on") {
+    if !rest[1].is_ident("return") || !rest[2].is_ident("on") {
         return Ok(None);
     }
-    let normalized: Vec<Token> = rest[3..]
-        .iter()
-        .map(|token| {
-            if token == &word("over") {
-                word("after")
-            } else {
-                token.clone()
-            }
-        })
-        .collect();
-    let parts = operands_of(
-        &normalized,
-        &[
-            None,
-            Some(word("invested")),
-            None,
-            Some(word("returned")),
-            Some(word("after")),
-            None,
-        ],
-    )
-    .or_else(|| {
-        operands_of(
-            &normalized,
-            &[
-                None,
-                Some(word("that")),
-                Some(word("grew")),
-                Some(word("to")),
-                None,
-                Some(word("after")),
-                None,
-            ],
-        )
-    });
-    let Some(parts) = parts else {
+    const RETURN_PATS: &[&[Pat]] = &[
+        pat![_ "invested" _ "returned" "after" _],
+        pat![_ "invested" _ "returned" "over" _],
+        pat![_ "that" "grew" "to" _ "after" _],
+        pat![_ "that" "grew" "to" _ "over" _],
+    ];
+    let Some(parts) = first_pat_match(&rest[3..], RETURN_PATS) else {
         return Ok(None);
     };
     let Some(gain) = ratio(&parts[1], &parts[0], catalog) else {
@@ -430,18 +370,8 @@ fn investment_required(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    let Some(parts) = operands_of(
-        tokens,
-        &[
-            Some(word("investment")),
-            Some(word("required")),
-            Some(word("for")),
-            None,
-            Some(word("at")),
-            None,
-            Some(percent()),
-        ],
-    ) else {
+    let Some(parts) = operands_of_pat(tokens, pat!["investment" "required" "for" _ "at" _ %])
+    else {
         return Ok(None);
     };
     let Some(rate) = scalar_of(&parts[1], catalog) else {
@@ -462,7 +392,7 @@ fn investment_required(
     }
     Ok(Some(CalcResult::phrase(
         query,
-        amount_payload(yearly),
+        money_or_number_payload(&yearly),
         "Investment",
     )))
 }
@@ -508,59 +438,4 @@ fn percent_card(value: f64, query: &str, badge: &str) -> Option<CalcResult> {
         return None;
     }
     Some(CalcResult::phrase(query, Payload::percentage(value), badge))
-}
-
-/// The payload of an amount, keeping the money it carries.
-fn amount_payload(amount: Value) -> Payload {
-    match amount.currency {
-        Some(currency) => Payload::money(amount.amount, currency.code),
-        None => Payload::number(amount.amount),
-    }
-}
-
-/// The value of a run of tokens.
-fn value_of(tokens: &[Token], catalog: &dyn Catalog) -> Result<Option<Value>, UnsupportedArea> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if !value.is_boolean => Ok(Some(value)),
-        Ok(_) => Ok(None),
-        Err(ParseError::NotACalculation) => Ok(None),
-        Err(ParseError::Unsupported(area)) => Err(area),
-    }
-}
-
-/// The number of a run of tokens.
-fn scalar_of(tokens: &[Token], catalog: &dyn Catalog) -> Option<f64> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if value.is_scalar() => Some(value.effective()),
-        _ => None,
-    }
-}
-
-/// Whether the tokens hold a word.
-fn contains(tokens: &[Token], word_text: &str) -> bool {
-    tokens
-        .iter()
-        .any(|token| token == &Token::Ident(word_text.to_string()))
-}
-
-/// Whether the tokens start with these words.
-fn starts_with(tokens: &[Token], lead: &[&str]) -> bool {
-    if tokens.len() < lead.len() {
-        return false;
-    }
-    lead.iter()
-        .enumerate()
-        .all(|(index, text)| tokens[index] == Token::Ident((*text).to_string()))
-}
-
-/// A word token.
-fn word(text: &str) -> Token {
-    Token::Ident(text.to_string())
-}
-
-/// The `%` token.
-fn percent() -> Token {
-    Token::Op(Operator::Percent)
 }

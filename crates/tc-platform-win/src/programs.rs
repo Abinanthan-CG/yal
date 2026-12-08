@@ -12,22 +12,26 @@
 
 use std::path::{Path, PathBuf};
 
-use std::ffi::c_void;
-
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-    HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, RRF_RT_REG_SZ,
+    RegEnumKeyW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY,
+    KEY_WOW64_64KEY,
 };
 
 use tc_apps::{deduplicate, Program, Source};
 
+use crate::win_helpers::{open_reg_key, read_reg_sz, RoMtaGuard};
+
 /// The registry keys that list installed programs.
-const UNINSTALL_KEYS: [&str; 3] = [
+const UNINSTALL_KEYS: [&str; 2] = [
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+];
+
+const REG_VIEWS: [(HKEY, windows::Win32::System::Registry::REG_SAM_FLAGS); 3] = [
+    (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
+    (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+    (HKEY_CURRENT_USER, KEY_WOW64_64KEY),
 ];
 
 /// The registry key that says how Windows starts a program.
@@ -54,63 +58,53 @@ pub fn programs() -> Vec<Program> {
 fn store_programs() -> Vec<Program> {
     use windows::core::HSTRING;
     use windows::Management::Deployment::PackageManager;
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-    let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-    let found = (|| -> Vec<Program> {
-        let Ok(manager) = PackageManager::new() else {
-            return Vec::new();
+    let _ro_guard = RoMtaGuard::init();
+    let Ok(manager) = PackageManager::new() else {
+        return Vec::new();
+    };
+    let Ok(packages) = manager.FindPackagesByUserSecurityId(&HSTRING::new()) else {
+        return Vec::new();
+    };
+
+    let mut found = Vec::new();
+    for package in packages {
+        if package.IsFramework().unwrap_or(true) || package.IsResourcePackage().unwrap_or(true) {
+            continue;
+        }
+        let publisher = package
+            .PublisherDisplayName()
+            .ok()
+            .map(|p| p.to_string())
+            .filter(|p| !p.trim().is_empty());
+
+        let Ok(entries) = package.GetAppListEntries() else {
+            continue;
         };
-        let Ok(packages) = manager.FindPackagesByUserSecurityId(&HSTRING::new()) else {
-            return Vec::new();
-        };
-
-        let mut found = Vec::new();
-        for package in packages {
-            if package.IsFramework().unwrap_or(true) || package.IsResourcePackage().unwrap_or(true)
-            {
-                continue;
-            }
-            let publisher = package
-                .PublisherDisplayName()
-                .ok()
-                .map(|p| p.to_string())
-                .filter(|p| !p.trim().is_empty());
-
-            let Ok(entries) = package.GetAppListEntries() else {
+        for entry in entries {
+            let Ok(aumid) = entry.AppUserModelId() else {
                 continue;
             };
-            for entry in entries {
-                let Ok(aumid) = entry.AppUserModelId() else {
-                    continue;
-                };
-                let aumid = aumid.to_string();
-                if aumid.trim().is_empty() {
-                    continue;
-                }
-                let name = entry
-                    .DisplayInfo()
-                    .ok()
-                    .and_then(|info| info.DisplayName().ok())
-                    .map(|d| d.to_string())
-                    .unwrap_or_default();
-                let trimmed = name.trim();
-                if trimmed.is_empty() || trimmed.contains("${") || trimmed.starts_with('@') {
-                    continue;
-                }
-                let target = format!(r"shell:AppsFolder\{aumid}");
-                found.push(
-                    Program::new(trimmed.to_string(), target, Source::Store)
-                        .with_publisher(publisher.clone()),
-                );
+            let aumid = aumid.to_string();
+            if aumid.trim().is_empty() {
+                continue;
             }
+            let name = entry
+                .DisplayInfo()
+                .ok()
+                .and_then(|info| info.DisplayName().ok())
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.contains("${") || trimmed.starts_with('@') {
+                continue;
+            }
+            let target = format!(r"shell:AppsFolder\{aumid}");
+            found.push(
+                Program::new(trimmed.to_string(), target, Source::Store)
+                    .with_publisher(publisher.clone()),
+            );
         }
-        found
-    })();
-
-    // All WinRT objects have dropped above; now balance the apartment init.
-    if ro_ok {
-        unsafe { RoUninitialize() };
     }
     found
 }
@@ -126,26 +120,17 @@ fn start_menu_programs() -> Vec<Program> {
 
 /// The two Start Menu folders Windows keeps.
 fn start_menu_folders() -> Vec<PathBuf> {
-    let mut folders = Vec::new();
-    if let Ok(program_data) = std::env::var("ProgramData") {
-        folders.push(
-            PathBuf::from(program_data)
+    ["ProgramData", "APPDATA"]
+        .into_iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .map(|base| {
+            PathBuf::from(base)
                 .join("Microsoft")
                 .join("Windows")
                 .join("Start Menu")
-                .join("Programs"),
-        );
-    }
-    if let Ok(app_data) = std::env::var("APPDATA") {
-        folders.push(
-            PathBuf::from(app_data)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
-    }
-    folders
+                .join("Programs")
+        })
+        .collect()
 }
 
 /// Walk a Start Menu folder, and the folders one level under it.
@@ -196,12 +181,7 @@ fn collect_shortcuts(folder: &Path, found: &mut Vec<Program>, depth: usize) {
 fn registry_programs() -> Vec<Program> {
     let mut found = Vec::new();
     for key in UNINSTALL_KEYS {
-        // The 64-bit view of the machine's programs, then the 32-bit one.
-        for (root, view) in [
-            (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
-            (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
-            (HKEY_CURRENT_USER, KEY_WOW64_64KEY),
-        ] {
+        for (root, view) in REG_VIEWS {
             collect_uninstall_key(root, key, view, &mut found);
         }
     }
@@ -215,38 +195,33 @@ fn collect_uninstall_key(
     view: windows::Win32::System::Registry::REG_SAM_FLAGS,
     found: &mut Vec<Program>,
 ) {
-    let Ok(key) = open_key(root, path, view) else {
+    let Some(key) = open_reg_key(root, path, KEY_READ | view) else {
         return;
     };
-    for name in subkey_names(key) {
-        let Ok(subkey) = open_key(key, &name, view) else {
+    for name in subkey_names(key.0) {
+        let Some(subkey) = open_reg_key(key.0, &name, KEY_READ | view) else {
             continue;
         };
         // A Windows update or a driver is not something the user opens.
-        if string_value(subkey, "SystemComponent").as_deref() == Some("1") {
-            close_key(subkey);
+        if string_value(subkey.0, "SystemComponent").as_deref() == Some("1")
+            || string_value(subkey.0, "ParentKeyName").is_some()
+        {
             continue;
         }
-        if string_value(subkey, "ParentKeyName").is_some() {
-            close_key(subkey);
-            continue;
-        }
-        let Some(display_name) = string_value(subkey, "DisplayName") else {
-            close_key(subkey);
+        let Some(display_name) = string_value(subkey.0, "DisplayName") else {
             continue;
         };
         let trimmed_name = display_name.trim();
         if trimmed_name.is_empty() || trimmed_name.contains("${") || trimmed_name.starts_with('@') {
-            close_key(subkey);
             continue;
         }
 
-        let publisher = string_value(subkey, "Publisher");
-        let version = string_value(subkey, "DisplayVersion").filter(|v| !v.trim().is_empty());
-        let icon = string_value(subkey, "DisplayIcon");
-        let install = string_value(subkey, "InstallLocation").filter(|v| !v.trim().is_empty());
-        let uninstall = string_value(subkey, "UninstallString").filter(|v| !v.trim().is_empty());
-        close_key(subkey);
+        let publisher = string_value(subkey.0, "Publisher");
+        let version = string_value(subkey.0, "DisplayVersion").filter(|v| !v.trim().is_empty());
+        let icon = string_value(subkey.0, "DisplayIcon");
+        let install = string_value(subkey.0, "InstallLocation").filter(|v| !v.trim().is_empty());
+        let uninstall = string_value(subkey.0, "UninstallString").filter(|v| !v.trim().is_empty());
+        drop(subkey);
 
         // The icon's path is the executable, with a ",0" index behind it.
         let target = icon
@@ -260,75 +235,39 @@ fn collect_uninstall_key(
             continue;
         }
 
-        // The version tells two copies of one program apart, which is what
-        // upstream does with the version and the containing folder.
         let alternates = version.into_iter().collect::<Vec<_>>();
-
         found.push(
             Program::new(display_name, target, Source::Registry)
                 .with_alternates(alternates)
                 .with_publisher(publisher),
         );
     }
-    close_key(key);
 }
 
 /// The programs the registry's App Paths keys name.
 fn app_path_programs() -> Vec<Program> {
     let mut found = Vec::new();
-    for (root, view) in [
-        (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
-        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
-        (HKEY_CURRENT_USER, KEY_WOW64_64KEY),
-    ] {
-        let Ok(key) = open_key(root, APP_PATHS_KEY, view) else {
+    for (root, view) in REG_VIEWS {
+        let Some(key) = open_reg_key(root, APP_PATHS_KEY, KEY_READ | view) else {
             continue;
         };
-        for name in subkey_names(key) {
-            let Ok(subkey) = open_key(key, &name, view) else {
+        for name in subkey_names(key.0) {
+            let Some(subkey) = open_reg_key(key.0, &name, KEY_READ | view) else {
                 continue;
             };
-            let target = string_value(subkey, "").or_else(|| string_value(subkey, "Path"));
-            close_key(subkey);
+            let target = string_value(subkey.0, "").or_else(|| string_value(subkey.0, "Path"));
             let Some(target) = target else { continue };
             if target.trim().is_empty() {
                 continue;
             }
-            // The key is the executable's name, without its extension.
             let display = name.trim_end_matches(".exe").trim().to_string();
             if display.is_empty() {
                 continue;
             }
             found.push(Program::new(display, target, Source::AppPath));
         }
-        close_key(key);
     }
     found
-}
-
-/// Close a registry key.
-fn close_key(key: HKEY) {
-    // SAFETY: the handle came from open_key and is closed exactly once.
-    let _ = unsafe { RegCloseKey(key) };
-}
-
-/// Open a registry key for reading.
-fn open_key(
-    root: HKEY,
-    path: &str,
-    view: windows::Win32::System::Registry::REG_SAM_FLAGS,
-) -> Result<HKEY, ()> {
-    let wide = to_wide(path);
-    let mut key = HKEY::default();
-    // SAFETY: the path is a null-terminated wide string, and the out-parameter
-    // is a valid handle slot.
-    let status =
-        unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), None, KEY_READ | view, &mut key) };
-    if status == ERROR_SUCCESS {
-        Ok(key)
-    } else {
-        Err(())
-    }
 }
 
 /// The names of a key's subkeys.
@@ -336,13 +275,9 @@ fn subkey_names(key: HKEY) -> Vec<String> {
     let mut names = Vec::new();
     let mut index = 0u32;
     loop {
-        // A key's name is at most 255 characters, so the buffer is never too
-        // small and the call never has to be repeated.
         let mut buffer = [0u16; 256];
-        // SAFETY: the buffer holds 256 wide characters, and the name is
-        // written into it and null-terminated.
-        let status = unsafe { RegEnumKeyW(key, index, Some(&mut buffer)) };
-        if status != ERROR_SUCCESS {
+        // SAFETY: the buffer holds 256 wide characters, and the name is written and NUL-terminated.
+        if unsafe { RegEnumKeyW(key, index, Some(&mut buffer)) } != ERROR_SUCCESS {
             break;
         }
         let length = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
@@ -352,54 +287,8 @@ fn subkey_names(key: HKEY) -> Vec<String> {
     names
 }
 
-/// A string value of a key.
 fn string_value(key: HKEY, name: &str) -> Option<String> {
-    let wide_name = to_wide(name);
-    let mut size: u32 = 0;
-    // SAFETY: the handle is open, and the first call asks for the size only.
-    let status = unsafe {
-        RegGetValueW(
-            key,
-            PCWSTR::null(),
-            PCWSTR(wide_name.as_ptr()),
-            RRF_RT_REG_SZ,
-            None,
-            None,
-            Some(&mut size),
-        )
-    };
-    if status != ERROR_SUCCESS || size == 0 {
-        return None;
-    }
-    let mut buffer = vec![0u16; size as usize / 2 + 1];
-    // SAFETY: the buffer holds `size` bytes of wide characters, and the value
-    // is written into it and null-terminated.
-    let status = unsafe {
-        RegGetValueW(
-            key,
-            PCWSTR::null(),
-            PCWSTR(wide_name.as_ptr()),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buffer.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return None;
-    }
-    let length = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
-    let text = String::from_utf16_lossy(&buffer[..length]);
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
-}
-
-/// A string, wide and null-terminated.
-fn to_wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
+    read_reg_sz(key, name).filter(|text| !text.is_empty())
 }
 
 #[cfg(test)]
@@ -467,6 +356,6 @@ mod tests {
 
     #[test]
     fn a_wide_string_is_null_terminated() {
-        assert_eq!(to_wide("ab"), vec![0x61, 0x62, 0]);
+        assert_eq!(crate::win_helpers::to_wide("ab"), vec![0x61, 0x62, 0]);
     }
 }

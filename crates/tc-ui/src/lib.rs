@@ -14,6 +14,7 @@ pub mod paint;
 pub mod settings_window;
 pub mod theme;
 pub mod tokens;
+pub(crate) mod win32_host;
 pub mod window;
 
 pub use capture_overlay::{

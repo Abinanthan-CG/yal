@@ -9,10 +9,13 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GLOBAL_ALLOC_FLAGS, GMEM_MOVEABLE,
+    GMEM_ZEROINIT,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+
+use crate::win_helpers::{lock_or_recover, to_wide};
 
 const MAX_DIB_DIMENSION: u32 = 4096;
 const BITMAPINFOHEADER_SIZE: usize = 40;
@@ -32,9 +35,7 @@ struct ClipboardGuard {
 
 impl ClipboardGuard {
     fn open() -> Result<Self, String> {
-        let process_lock = CLIPBOARD_PROCESS_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let process_lock = lock_or_recover(&CLIPBOARD_PROCESS_LOCK);
         // SAFETY: Passing `None` associates the open clipboard with the current task,
         // serialized within this process by `CLIPBOARD_PROCESS_LOCK`.
         // `CloseClipboard` is guaranteed to run on `Drop` if this succeeds.
@@ -69,10 +70,6 @@ impl GlobalLockGuard {
         let raw = unsafe { GlobalLock(handle) } as *mut u8;
         let ptr = NonNull::new(raw)?;
         Some(Self { handle, ptr })
-    }
-
-    fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
     }
 
     fn as_mut_ptr(&self) -> *mut u8 {
@@ -126,7 +123,56 @@ impl Drop for OwnedGlobal {
     }
 }
 
-/// The Windows clipboard, supporting Unicode text, `CF_HDROP` file lists, and `CF_DIB` images.
+/// Allocate a moveable `HGLOBAL`, populate it via `fill`, and transfer ownership
+/// to an already-open clipboard under `format`.
+fn set_clipboard_global(
+    format: u32,
+    byte_len: usize,
+    flags: GLOBAL_ALLOC_FLAGS,
+    empty_first: bool,
+    err_label: &str,
+    fill: impl FnOnce(*mut u8),
+) -> Result<(), String> {
+    if empty_first {
+        // SAFETY: Caller holds an open `ClipboardGuard`.
+        unsafe {
+            let _ = EmptyClipboard();
+        }
+    }
+    // SAFETY: `byte_len` is non-zero and `flags` includes `GMEM_MOVEABLE`.
+    let raw_handle = unsafe { GlobalAlloc(flags, byte_len) }.map_err(|e| e.to_string())?;
+    let owned = OwnedGlobal::new(raw_handle);
+    {
+        let lock = GlobalLockGuard::lock(raw_handle)
+            .ok_or_else(|| "the clipboard could not be locked".to_string())?;
+        fill(lock.as_mut_ptr());
+    }
+    // SAFETY: Clipboard is open and `raw_handle` is unlocked `GMEM_MOVEABLE` memory.
+    if let Err(error) = unsafe { SetClipboardData(format, Some(HANDLE(raw_handle.0))) } {
+        return Err(format!("{err_label}: {error}"));
+    }
+    owned.into_clipboard();
+    Ok(())
+}
+
+fn set_clipboard_bytes(
+    format: u32,
+    bytes: &[u8],
+    empty_first: bool,
+    err_label: &str,
+) -> Result<(), String> {
+    set_clipboard_global(
+        format,
+        bytes.len(),
+        GMEM_MOVEABLE,
+        empty_first,
+        err_label,
+        |dst| {
+            // SAFETY: `dst` has `bytes.len()` non-overlapping writable bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        },
+    )
+}
 #[derive(Debug, Default)]
 pub struct WindowsClipboard;
 
@@ -173,33 +219,12 @@ impl WindowsClipboard {
     pub fn write_dib_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
         let dib = encode_dib_rgba(width, height, rgba)?;
         let _clip = ClipboardGuard::open()?;
-        // SAFETY: Clipboard is open via `_clip`; emptying stale formats before setting data.
-        unsafe {
-            let _ = EmptyClipboard();
-        }
-        // SAFETY: `dib.len()` is non-zero (at least 44 bytes) and `GMEM_MOVEABLE` is
-        // required by `SetClipboardData`.
-        let raw_handle =
-            unsafe { GlobalAlloc(GMEM_MOVEABLE, dib.len()) }.map_err(|error| error.to_string())?;
-        let owned = OwnedGlobal::new(raw_handle);
-        {
-            let lock = GlobalLockGuard::lock(raw_handle)
-                .ok_or_else(|| "the clipboard could not be locked".to_string())?;
-            // SAFETY: `raw_handle` was allocated with `dib.len()` bytes, `lock` holds an
-            // exclusive valid pointer to it, and `dib` does not overlap with global memory.
-            unsafe {
-                std::ptr::copy_nonoverlapping(dib.as_ptr(), lock.as_mut_ptr(), dib.len());
-            }
-        }
-        // Lock is dropped before `SetClipboardData`.
-        // SAFETY: Clipboard is open, `raw_handle` is unlocked `GMEM_MOVEABLE` memory
-        // containing a valid `CF_DIB` payload.
-        if let Err(error) = unsafe { SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(raw_handle.0))) }
-        {
-            return Err(format!("the clipboard image could not be written: {error}"));
-        }
-        owned.into_clipboard();
-        Ok(())
+        set_clipboard_bytes(
+            CF_DIB.0 as u32,
+            &dib,
+            true,
+            "the clipboard image could not be written",
+        )
     }
     /// Write Unicode text to the clipboard tagged with Windows privacy /
     /// history-exclusion formats (`ExcludeClipboardContentFromMonitorProcessing`,
@@ -230,98 +255,58 @@ impl Clipboard for WindowsClipboard {
     }
 }
 
-fn exclude_monitor_clipboard_format() -> u32 {
-    static EXCLUDE_FORMAT: OnceLock<u32> = OnceLock::new();
-    *EXCLUDE_FORMAT.get_or_init(|| {
-        // SAFETY: `w!(...)` produces a valid null-terminated UTF-16 string literal.
-        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) }
+fn privacy_clipboard_formats() -> (u32, u32, u32) {
+    static FORMATS: OnceLock<(u32, u32, u32)> = OnceLock::new();
+    *FORMATS.get_or_init(|| unsafe {
+        // SAFETY: `w!(...)` produces valid NUL-terminated UTF-16 string literals.
+        (
+            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
+            RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+            RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
+        )
     })
-}
-
-fn clipboard_history_format() -> u32 {
-    static HISTORY_FORMAT: OnceLock<u32> = OnceLock::new();
-    *HISTORY_FORMAT.get_or_init(|| {
-        // SAFETY: `w!(...)` produces a valid null-terminated UTF-16 string literal.
-        unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) }
-    })
-}
-
-fn cloud_clipboard_format() -> u32 {
-    static CLOUD_FORMAT: OnceLock<u32> = OnceLock::new();
-    *CLOUD_FORMAT.get_or_init(|| {
-        // SAFETY: `w!(...)` produces a valid null-terminated UTF-16 string literal.
-        unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) }
-    })
-}
-
-fn set_clipboard_dword_format(format: u32, value: u32) {
-    if format == 0 {
-        return;
-    }
-    let bytes = value.to_le_bytes();
-    // SAFETY: `bytes.len()` is 4 (non-zero) and `GMEM_MOVEABLE` is required by `SetClipboardData`.
-    let Ok(raw_handle) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }) else {
-        return;
-    };
-    let owned = OwnedGlobal::new(raw_handle);
-    {
-        let Some(lock) = GlobalLockGuard::lock(raw_handle) else {
-            return;
-        };
-        // SAFETY: `raw_handle` holds 4 bytes and `lock` grants exclusive access.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), lock.as_mut_ptr(), bytes.len());
-        }
-    }
-    // SAFETY: Caller holds an open `ClipboardGuard` and `raw_handle` is unlocked.
-    if unsafe { SetClipboardData(format, Some(HANDLE(raw_handle.0))) }.is_ok() {
-        owned.into_clipboard();
-    }
 }
 
 fn attach_clipboard_history_exclusion_formats() {
-    set_clipboard_dword_format(exclude_monitor_clipboard_format(), 0);
-    set_clipboard_dword_format(clipboard_history_format(), 0);
-    set_clipboard_dword_format(cloud_clipboard_format(), 0);
+    let (exclude_fmt, history_fmt, cloud_fmt) = privacy_clipboard_formats();
+    for format in [exclude_fmt, history_fmt, cloud_fmt] {
+        if format != 0 {
+            let _ = set_clipboard_bytes(format, &0u32.to_le_bytes(), false, "clipboard format");
+        }
+    }
 }
 
 /// Returns `true` when the current clipboard payload carries Windows privacy
 /// hints from a password manager or security tool indicating it must not be
 /// recorded in clipboard history.
 pub fn is_sensitive_clipboard() -> bool {
-    let exclude_fmt = exclude_monitor_clipboard_format();
-    if exclude_fmt != 0 {
-        // SAFETY: `exclude_fmt` is a valid registered clipboard format identifier.
-        if unsafe { IsClipboardFormatAvailable(exclude_fmt) }.is_ok() {
-            return true;
-        }
+    let (exclude_fmt, history_fmt, _) = privacy_clipboard_formats();
+    // SAFETY: `exclude_fmt` is a valid registered clipboard format identifier.
+    if exclude_fmt != 0 && unsafe { IsClipboardFormatAvailable(exclude_fmt) }.is_ok() {
+        return true;
     }
-
-    let history_fmt = clipboard_history_format();
-    if history_fmt != 0 {
-        // SAFETY: `history_fmt` is a valid registered clipboard format identifier.
-        if unsafe { IsClipboardFormatAvailable(history_fmt) }.is_ok() {
-            if let Ok(_clip) = ClipboardGuard::open() {
-                // SAFETY: Clipboard is open via `_clip` and `history_fmt` is valid.
-                if let Ok(handle) = unsafe { GetClipboardData(history_fmt) } {
-                    let hglobal = HGLOBAL(handle.0);
-                    // SAFETY: `hglobal` is a valid handle returned by `GetClipboardData`.
-                    if unsafe { GlobalSize(hglobal) } >= 4 {
-                        if let Some(lock) = GlobalLockGuard::lock(hglobal) {
-                            // SAFETY: `GlobalSize` confirmed at least 4 bytes are available.
-                            let bytes = unsafe { lock.as_slice(4) };
-                            let flag = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                            if flag == 0 {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // SAFETY: `history_fmt` is a valid registered clipboard format identifier.
+    if history_fmt == 0 || unsafe { IsClipboardFormatAvailable(history_fmt) }.is_err() {
+        return false;
     }
-
-    false
+    let Ok(_clip) = ClipboardGuard::open() else {
+        return false;
+    };
+    // SAFETY: Clipboard is open via `_clip` and `history_fmt` is valid.
+    let Ok(handle) = (unsafe { GetClipboardData(history_fmt) }) else {
+        return false;
+    };
+    let hglobal = HGLOBAL(handle.0);
+    // SAFETY: `hglobal` is a valid handle returned by `GetClipboardData`.
+    if unsafe { GlobalSize(hglobal) } < 4 {
+        return false;
+    }
+    let Some(lock) = GlobalLockGuard::lock(hglobal) else {
+        return false;
+    };
+    // SAFETY: `GlobalSize` confirmed at least 4 bytes are available.
+    let bytes = unsafe { lock.as_slice(4) };
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0
 }
 
 /// Parse a Windows `CF_DIB` byte buffer into straight (unassociated) top-down RGBA pixels.
@@ -408,108 +393,49 @@ pub fn parse_dib_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let out_len = w.checked_mul(h)?.checked_mul(4)?;
     let mut out = vec![0u8; out_len];
 
-    match (bi_compression, bi_bit_count) {
-        (BI_RGB, 24) => {
-            for y in 0..h {
-                let src_y = if top_down { y } else { h - 1 - y };
-                let src_row = pixel_offset + src_y * stride;
-                let dst_row = y * w * 4;
-                for x in 0..w {
-                    let s = src_row + x * 3;
-                    let d = dst_row + x * 4;
-                    out[d] = bytes[s + 2];
-                    out[d + 1] = bytes[s + 1];
-                    out[d + 2] = bytes[s];
-                    out[d + 3] = 255;
-                }
+    if bpp == 3 {
+        for y in 0..h {
+            let src_row = pixel_offset + if top_down { y } else { h - 1 - y } * stride;
+            let dst_row = y * w * 4;
+            for x in 0..w {
+                let s = src_row + x * 3;
+                let d = dst_row + x * 4;
+                out[d..d + 4].copy_from_slice(&[bytes[s + 2], bytes[s + 1], bytes[s], 255]);
             }
         }
-        (BI_RGB, 32) => {
-            let mut all_alpha_zero = true;
-            'scan: for y in 0..h {
+    } else {
+        let (r_mask, g_mask, b_mask, a_mask) =
+            bitfields.unwrap_or((0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000));
+        let all_alpha_zero = a_mask == 0
+            || (0..h).all(|y| {
                 let src_row = pixel_offset + y * stride;
-                for x in 0..w {
-                    if bytes[src_row + x * 4 + 3] != 0 {
-                        all_alpha_zero = false;
-                        break 'scan;
-                    }
-                }
-            }
-            for y in 0..h {
-                let src_y = if top_down { y } else { h - 1 - y };
-                let src_row = pixel_offset + src_y * stride;
-                let dst_row = y * w * 4;
-                for x in 0..w {
+                (0..w).all(|x| {
                     let s = src_row + x * 4;
-                    let d = dst_row + x * 4;
-                    let b = bytes[s];
-                    let g = bytes[s + 1];
-                    let r = bytes[s + 2];
-                    if all_alpha_zero {
-                        out[d] = r;
-                        out[d + 1] = g;
-                        out[d + 2] = b;
-                        out[d + 3] = 255;
-                    } else {
-                        out[d] = r;
-                        out[d + 1] = g;
-                        out[d + 2] = b;
-                        out[d + 3] = bytes[s + 3];
-                    }
-                }
-            }
-        }
-        (BI_BITFIELDS, 32) => {
-            let (r_mask, g_mask, b_mask, a_mask) = bitfields?;
-            let all_alpha_zero = if a_mask == 0 {
-                true
-            } else {
-                let mut zero = true;
-                'scan_bf: for y in 0..h {
-                    let src_row = pixel_offset + y * stride;
-                    for x in 0..w {
-                        let s = src_row + x * 4;
-                        let pixel = u32::from_le_bytes([
-                            bytes[s],
-                            bytes[s + 1],
-                            bytes[s + 2],
-                            bytes[s + 3],
-                        ]);
-                        if (pixel & a_mask) != 0 {
-                            zero = false;
-                            break 'scan_bf;
-                        }
-                    }
-                }
-                zero
-            };
-            for y in 0..h {
-                let src_y = if top_down { y } else { h - 1 - y };
-                let src_row = pixel_offset + src_y * stride;
-                let dst_row = y * w * 4;
-                for x in 0..w {
-                    let s = src_row + x * 4;
-                    let d = dst_row + x * 4;
-                    let pixel =
+                    let px =
                         u32::from_le_bytes([bytes[s], bytes[s + 1], bytes[s + 2], bytes[s + 3]]);
-                    let r = extract_masked_channel(pixel, r_mask);
-                    let g = extract_masked_channel(pixel, g_mask);
-                    let b = extract_masked_channel(pixel, b_mask);
-                    if all_alpha_zero {
-                        out[d] = r;
-                        out[d + 1] = g;
-                        out[d + 2] = b;
-                        out[d + 3] = 255;
-                    } else {
-                        out[d] = r;
-                        out[d + 1] = g;
-                        out[d + 2] = b;
-                        out[d + 3] = extract_masked_channel(pixel, a_mask);
-                    }
-                }
+                    (px & a_mask) == 0
+                })
+            });
+        for y in 0..h {
+            let src_row = pixel_offset + if top_down { y } else { h - 1 - y } * stride;
+            let dst_row = y * w * 4;
+            for x in 0..w {
+                let s = src_row + x * 4;
+                let d = dst_row + x * 4;
+                let px = u32::from_le_bytes([bytes[s], bytes[s + 1], bytes[s + 2], bytes[s + 3]]);
+                let a = if all_alpha_zero {
+                    255
+                } else {
+                    extract_masked_channel(px, a_mask)
+                };
+                out[d..d + 4].copy_from_slice(&[
+                    extract_masked_channel(px, r_mask),
+                    extract_masked_channel(px, g_mask),
+                    extract_masked_channel(px, b_mask),
+                    a,
+                ]);
             }
         }
-        _ => return None,
     }
 
     Some((width, height, out))
@@ -558,35 +484,30 @@ pub fn encode_dib_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
 
     for px in rgba.as_chunks::<4>().0 {
-        let r = px[0];
-        let g = px[1];
-        let b = px[2];
-        let a = px[3];
-        out.extend_from_slice(&[b, g, r, a]);
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
 
     Ok(out)
 }
 
 #[inline]
+fn read_le<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
+    bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()
+}
+
+#[inline]
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let end = offset.checked_add(2)?;
-    let slice = bytes.get(offset..end)?;
-    Some(u16::from_le_bytes([slice[0], slice[1]]))
+    read_le(bytes, offset).map(u16::from_le_bytes)
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    let slice = bytes.get(offset..end)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    read_le(bytes, offset).map(u32::from_le_bytes)
 }
 
 #[inline]
 fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
-    let end = offset.checked_add(4)?;
-    let slice = bytes.get(offset..end)?;
-    Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    read_le(bytes, offset).map(i32::from_le_bytes)
 }
 
 #[inline]
@@ -619,7 +540,7 @@ fn read_clipboard_text() -> Option<String> {
     }
     let lock = GlobalLockGuard::lock(hglobal)?;
     // SAFETY: `lock` keeps `hglobal` locked and valid for `byte_size` bytes.
-    let raw_bytes = unsafe { std::slice::from_raw_parts(lock.as_ptr(), byte_size) };
+    let raw_bytes = unsafe { lock.as_slice(byte_size) };
     let mut wide = Vec::with_capacity(byte_size / 2);
     for pair in raw_bytes.as_chunks::<2>().0 {
         let unit = u16::from_le_bytes(*pair);
@@ -633,37 +554,22 @@ fn read_clipboard_text() -> Option<String> {
 
 /// Put Unicode text on an open clipboard after emptying stale formats.
 fn write_clipboard_text(text: &str) -> Result<(), String> {
-    // SAFETY: Caller holds an open `ClipboardGuard`.
-    unsafe {
-        let _ = EmptyClipboard();
-    }
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide
+    let wide = to_wide(text);
+    let byte_len = wide
         .len()
         .checked_mul(std::mem::size_of::<u16>())
         .ok_or_else(|| "clipboard text size overflow".to_string())?;
-    // SAFETY: `bytes` is non-zero (at least one null terminator) and `GMEM_MOVEABLE` is
-    // required by `SetClipboardData`.
-    let raw_handle =
-        unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }.map_err(|error| error.to_string())?;
-    let owned = OwnedGlobal::new(raw_handle);
-    {
-        let lock = GlobalLockGuard::lock(raw_handle)
-            .ok_or_else(|| "the clipboard could not be locked".to_string())?;
-        // SAFETY: `raw_handle` has `wide.len()` UTF-16 code units allocated and `lock`
-        // provides an exclusive non-overlapping destination pointer.
-        unsafe {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), lock.as_mut_ptr() as *mut u16, wide.len());
-        }
-    }
-    // SAFETY: Clipboard is open and `raw_handle` is unlocked `GMEM_MOVEABLE` memory.
-    if let Err(error) =
-        unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(raw_handle.0))) }
-    {
-        return Err(format!("the clipboard could not be written: {error}"));
-    }
-    owned.into_clipboard();
-    Ok(())
+    set_clipboard_global(
+        CF_UNICODETEXT.0 as u32,
+        byte_len,
+        GMEM_MOVEABLE,
+        true,
+        "the clipboard could not be written",
+        |dst| {
+            // SAFETY: `dst` has `wide.len()` UTF-16 code units allocated.
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), dst as *mut u16, wide.len()) };
+        },
+    )
 }
 
 /// Read copied file paths (`CF_HDROP`) from an open clipboard.
@@ -699,10 +605,6 @@ fn read_clipboard_files() -> Option<Vec<String>> {
 
 /// Write a double-null-terminated Unicode `DROPFILES` structure (`CF_HDROP`).
 fn write_clipboard_files(paths: &[String]) -> Result<(), String> {
-    // SAFETY: Caller holds an open `ClipboardGuard`.
-    unsafe {
-        let _ = EmptyClipboard();
-    }
     let mut wide_list: Vec<u16> = Vec::new();
     for path in paths {
         wide_list.extend(path.encode_utf16());
@@ -718,37 +620,30 @@ fn write_clipboard_files(paths: &[String]) -> Result<(), String> {
     let total_bytes = header_size
         .checked_add(list_bytes)
         .ok_or_else(|| "DROPFILES allocation overflow".to_string())?;
-    // SAFETY: `total_bytes` is non-zero and `GMEM_MOVEABLE | GMEM_ZEROINIT` is valid.
-    let raw_handle = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) }
-        .map_err(|error| error.to_string())?;
-    let owned = OwnedGlobal::new(raw_handle);
-    {
-        let lock = GlobalLockGuard::lock(raw_handle)
-            .ok_or_else(|| "the clipboard could not be locked".to_string())?;
-        let pointer = lock.as_mut_ptr();
-        let header = DROPFILES {
-            pFiles: header_size as u32,
-            pt: POINT { x: 0, y: 0 },
-            fNC: false.into(),
-            fWide: true.into(),
-        };
-        // SAFETY: `pointer` is aligned for `DROPFILES` (Win32 `GlobalAlloc` returns at
-        // least 8-byte aligned memory) and `total_bytes >= header_size + list_bytes`.
-        unsafe {
-            std::ptr::write(pointer as *mut DROPFILES, header);
-            std::ptr::copy_nonoverlapping(
-                wide_list.as_ptr(),
-                pointer.add(header_size) as *mut u16,
-                wide_list.len(),
-            );
-        }
-    }
-    // SAFETY: Clipboard is open and `raw_handle` is unlocked `GMEM_MOVEABLE` memory.
-    if let Err(error) = unsafe { SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(raw_handle.0))) } {
-        return Err(format!("files could not be copied to clipboard: {error}"));
-    }
-    owned.into_clipboard();
-    Ok(())
+    set_clipboard_global(
+        CF_HDROP.0 as u32,
+        total_bytes,
+        GMEM_MOVEABLE | GMEM_ZEROINIT,
+        true,
+        "files could not be copied to clipboard",
+        |pointer| {
+            let header = DROPFILES {
+                pFiles: header_size as u32,
+                pt: POINT { x: 0, y: 0 },
+                fNC: false.into(),
+                fWide: true.into(),
+            };
+            // SAFETY: `pointer` is at least 8-byte aligned and has `header_size + list_bytes` bytes.
+            unsafe {
+                std::ptr::write(pointer as *mut DROPFILES, header);
+                std::ptr::copy_nonoverlapping(
+                    wide_list.as_ptr(),
+                    pointer.add(header_size) as *mut u16,
+                    wide_list.len(),
+                );
+            }
+        },
+    )
 }
 
 #[cfg(test)]

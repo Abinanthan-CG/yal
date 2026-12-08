@@ -113,6 +113,20 @@ pub const ACTION_MENU_HEADER_H: f32 = 38.0;
 pub const ACTION_MENU_ROW_H: f32 = 32.0;
 pub const ACTION_MENU_MAX_VISIBLE: usize = 8;
 
+#[inline]
+fn step_bounded_index(selected: &mut usize, len: usize, forward: bool) {
+    if len == 0 {
+        *selected = 0;
+        return;
+    }
+    let sel = (*selected).min(len - 1);
+    *selected = if forward {
+        (sel + 1).min(len - 1)
+    } else {
+        sel.saturating_sub(1)
+    };
+}
+
 impl ActionMenuModel {
     pub fn filtered_indices(&self) -> Vec<usize> {
         let q = self.query.trim().to_ascii_lowercase();
@@ -138,22 +152,12 @@ impl ActionMenuModel {
 
     pub fn select_next(&mut self) {
         let len = self.filtered_indices().len();
-        if len == 0 {
-            self.selected = 0;
-            return;
-        }
-        let sel = self.selected.min(len - 1);
-        self.selected = if sel + 1 < len { sel + 1 } else { sel };
+        step_bounded_index(&mut self.selected, len, true);
     }
 
     pub fn select_previous(&mut self) {
         let len = self.filtered_indices().len();
-        if len == 0 {
-            self.selected = 0;
-            return;
-        }
-        let sel = self.selected.min(len - 1);
-        self.selected = sel.saturating_sub(1);
+        step_bounded_index(&mut self.selected, len, false);
     }
 
     /// Total desired height of the floating Action Panel in DIPs for its current filtered rows.
@@ -223,15 +227,7 @@ impl ActionMenuModel {
         let filtered = self.filtered_indices();
         let scroll = self.scroll_start_for_slots(filtered.len(), slots);
         let target = scroll.checked_add(idx)?;
-        if target < filtered.len() {
-            Some(target)
-        } else {
-            None
-        }
-    }
-
-    pub fn scroll_start(&self, total: usize) -> usize {
-        self.scroll_start_for_slots(total, ACTION_MENU_MAX_VISIBLE)
+        (target < filtered.len()).then_some(target)
     }
 }
 
@@ -288,23 +284,11 @@ impl GridModel {
     }
 
     pub fn select_left(&mut self) {
-        let len = self.cells.len();
-        if len == 0 {
-            self.selected = 0;
-            return;
-        }
-        let sel = self.selected.min(len - 1);
-        self.selected = sel.saturating_sub(1);
+        step_bounded_index(&mut self.selected, self.cells.len(), false);
     }
 
     pub fn select_right(&mut self) {
-        let len = self.cells.len();
-        if len == 0 {
-            self.selected = 0;
-            return;
-        }
-        let sel = self.selected.min(len - 1);
-        self.selected = if sel + 1 < len { sel + 1 } else { sel };
+        step_bounded_index(&mut self.selected, self.cells.len(), true);
     }
 
     pub fn select_up(&mut self) {
@@ -650,26 +634,12 @@ impl Model {
 
     /// Moves the selection down, stopping at the last row.
     pub fn select_next(&mut self) {
-        if self.rows.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let sel = self.selected.min(self.rows.len() - 1);
-        self.selected = if sel + 1 < self.rows.len() {
-            sel + 1
-        } else {
-            sel
-        };
+        step_bounded_index(&mut self.selected, self.rows.len(), true);
     }
 
     /// Moves the selection up, stopping at the first row.
     pub fn select_previous(&mut self) {
-        if self.rows.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let sel = self.selected.min(self.rows.len() - 1);
-        self.selected = sel.saturating_sub(1);
+        step_bounded_index(&mut self.selected, self.rows.len(), false);
     }
 
     /// Jump selection forward to the first row of the next section (`Ctrl+Down`),

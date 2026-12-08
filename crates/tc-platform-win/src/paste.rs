@@ -12,19 +12,16 @@ use std::time::Duration;
 
 use tc_platform::Clipboard;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY,
     VK_BACK, VK_CONTROL, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetForegroundWindow,
+    GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
 };
 
 use crate::clipboard::WindowsClipboard;
+use crate::win_helpers::{key_input, process_exe_path, send_inputs, window_class, window_pid};
 use crate::window_control;
 
 /// Returns `true` when there is a valid, visible, non-shell target window
@@ -57,116 +54,49 @@ unsafe fn is_pasteable_window(hwnd: HWND) -> bool {
     {
         return false;
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let pid = window_pid(hwnd);
     if pid == 0 || pid == std::process::id() {
         return false;
     }
 
-    let mut buf = [0u16; 128];
-    let len = GetClassNameW(hwnd, &mut buf);
-    if len > 0 {
-        let class = String::from_utf16_lossy(&buf[..len as usize]);
-        if matches!(
-            class.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "NotifyIconOverflowWindow"
-                | "TopLevelWindowForOverflowXamlIsland"
-                | "Shell_InputSwitchTopLevelWindow"
-                | "TaskListThumbnailWnd"
-                | "TaskSwitcherWnd"
-                | "MultitaskingViewFrame"
-                | "TrayNotifyWnd"
-        ) {
-            return false;
-        }
-        if class == "Windows.UI.Core.CoreWindow" {
-            if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut pbuf = [0u16; 512];
-                let mut plen = pbuf.len() as u32;
-                let ok = QueryFullProcessImageNameW(
-                    proc_handle,
-                    PROCESS_NAME_FORMAT(0),
-                    windows::core::PWSTR(pbuf.as_mut_ptr()),
-                    &mut plen,
-                )
-                .is_ok();
-                let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
-                if ok && plen > 0 {
-                    let exe = String::from_utf16_lossy(&pbuf[..plen as usize]).to_ascii_lowercase();
-                    if exe.ends_with("startmenuexperiencehost.exe")
-                        || exe.ends_with("searchhost.exe")
-                        || exe.ends_with("searchapp.exe")
-                        || exe.ends_with("shellexperiencehost.exe")
-                    {
-                        return false;
-                    }
-                }
+    let class = window_class(hwnd);
+    if matches!(
+        class.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "TaskListThumbnailWnd"
+            | "TaskSwitcherWnd"
+            | "MultitaskingViewFrame"
+            | "TrayNotifyWnd"
+    ) {
+        return false;
+    }
+    if class == "Windows.UI.Core.CoreWindow" {
+        if let Some(exe) = process_exe_path(pid) {
+            let lower = exe.to_ascii_lowercase();
+            if lower.ends_with("startmenuexperiencehost.exe")
+                || lower.ends_with("searchhost.exe")
+                || lower.ends_with("searchapp.exe")
+                || lower.ends_with("shellexperiencehost.exe")
+            {
+                return false;
             }
         }
     }
     true
 }
 
-/// Asynchronously restore focus to the previous foreground window and inject
-/// `text` directly as Unicode keyboard events (`SendInput` with
-/// `KEYEVENTF_UNICODE`) without touching or overwriting the Windows clipboard.
-///
-/// Ideal for short Unicode insertions such as emojis (including UTF-16
-/// surrogate pairs and ZWJ sequences) so the user's clipboard contents and
-/// Clipboard History stay untouched.
-pub fn type_unicode_async(text: &str) -> Result<(), String> {
-    if text.is_empty() {
-        return Ok(());
-    }
+/// Restore focus to the previous foreground window on a background thread and invoke
+/// `action(hwnd)` only if Windows genuinely returned focus to that exact window.
+fn spawn_foreground_paste(action: impl FnOnce(HWND) + Send + 'static) -> Result<(), String> {
     let Some(handle) = window_control::last_foreground() else {
         return Ok(());
     };
-    let inputs = unicode_key_inputs(text);
-    if inputs.is_empty() {
-        return Ok(());
-    }
-
-    std::thread::spawn(move || {
-        // Give YAL a brief moment to hide before restoring focus to the target app.
-        std::thread::sleep(Duration::from_millis(45));
-        let hwnd = HWND(handle as *mut c_void);
-        if hwnd.0.is_null() {
-            return;
-        }
-        // SAFETY: `hwnd` is non-null and validated with `is_pasteable_window` before restoring focus.
-        unsafe {
-            if !is_pasteable_window(hwnd) {
-                return;
-            }
-            if GetForegroundWindow() != hwnd {
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(35));
-        // SAFETY: `hwnd` is re-validated and verified as the active foreground window, and
-        // `inputs` holds well-formed `INPUT_KEYBOARD` `KEYEVENTF_UNICODE` records.
-        unsafe {
-            if is_pasteable_window(hwnd) && GetForegroundWindow() == hwnd {
-                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-            }
-        }
-    });
-    Ok(())
-}
-
-/// Write `text` to the clipboard immediately, then asynchronously restore the
-/// previous foreground window and send `Ctrl+V` (or `Ctrl+Shift+V` for
-/// terminals) only if focus genuinely returned to that window.
-pub fn copy_and_paste_async(text: &str) -> Result<(), String> {
-    WindowsClipboard::new().write_text(text)?;
-    let Some(handle) = window_control::last_foreground() else {
-        return Ok(());
-    };
-
     std::thread::spawn(move || {
         // Give YAL a brief moment to hide before restoring focus to the target app.
         std::thread::sleep(Duration::from_millis(45));
@@ -185,14 +115,35 @@ pub fn copy_and_paste_async(text: &str) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(35));
         // SAFETY: `hwnd` is re-validated and verified as the active foreground window.
-        unsafe {
-            if is_pasteable_window(hwnd) && GetForegroundWindow() == hwnd {
-                let use_ctrl_shift_v = is_terminal_window(hwnd);
-                send_paste(use_ctrl_shift_v);
-            }
+        if unsafe { is_pasteable_window(hwnd) && GetForegroundWindow() == hwnd } {
+            action(hwnd);
         }
     });
     Ok(())
+}
+
+/// Asynchronously restore focus to the previous foreground window and inject
+/// `text` directly as Unicode keyboard events (`SendInput` with
+/// `KEYEVENTF_UNICODE`) without touching or overwriting the Windows clipboard.
+pub fn type_unicode_async(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let inputs = unicode_key_inputs(text);
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    spawn_foreground_paste(move |_| {
+        let _ = send_inputs(&inputs);
+    })
+}
+
+/// Write `text` to the clipboard immediately, then asynchronously restore the
+/// previous foreground window and send `Ctrl+V` (or `Ctrl+Shift+V` for
+/// terminals) only if focus genuinely returned to that window.
+pub fn copy_and_paste_async(text: &str) -> Result<(), String> {
+    WindowsClipboard::new().write_text(text)?;
+    spawn_foreground_paste(|hwnd| send_paste(is_terminal_window(hwnd)))
 }
 
 /// Asynchronously erase `backspaces` characters in the currently focused window
@@ -209,10 +160,7 @@ pub fn erase_and_paste_async(backspaces: usize, text: String) -> Result<(), Stri
             }
             let count = backspaces.min(256);
             if count > 0 {
-                // SAFETY: `send_backspaces` constructs a valid `INPUT` slice for `SendInput`.
-                unsafe {
-                    send_backspaces(count);
-                }
+                send_backspaces(count);
             }
             std::thread::sleep(Duration::from_millis(20));
             // SAFETY: `GetForegroundWindow` returns null or a valid window handle; `IsWindow`
@@ -220,8 +168,7 @@ pub fn erase_and_paste_async(backspaces: usize, text: String) -> Result<(), Stri
             unsafe {
                 let hwnd = GetForegroundWindow();
                 if !hwnd.0.is_null() && IsWindow(Some(hwnd)).as_bool() {
-                    let use_ctrl_shift_v = is_terminal_window(hwnd);
-                    send_paste(use_ctrl_shift_v);
+                    send_paste(is_terminal_window(hwnd));
                 }
             }
         })
@@ -234,35 +181,7 @@ pub fn erase_and_paste_async(backspaces: usize, text: String) -> Result<(), Stri
 /// with `Ctrl+V`.
 pub fn paste_image_async(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     WindowsClipboard::new().write_dib_rgba(width, height, rgba)?;
-    let Some(handle) = window_control::last_foreground() else {
-        return Ok(());
-    };
-
-    std::thread::spawn(move || {
-        // Give YAL a brief moment to hide before restoring focus to the target app.
-        std::thread::sleep(Duration::from_millis(45));
-        let hwnd = HWND(handle as *mut c_void);
-        if hwnd.0.is_null() {
-            return;
-        }
-        // SAFETY: `hwnd` is non-null and validated with `is_pasteable_window` before restoring focus.
-        unsafe {
-            if !is_pasteable_window(hwnd) {
-                return;
-            }
-            if GetForegroundWindow() != hwnd {
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(35));
-        // SAFETY: `hwnd` is re-validated and verified as the active foreground window.
-        unsafe {
-            if is_pasteable_window(hwnd) && GetForegroundWindow() == hwnd {
-                send_paste(false);
-            }
-        }
-    });
-    Ok(())
+    spawn_foreground_paste(|_| send_paste(false))
 }
 
 /// Write a list of file paths to the Windows clipboard as `CF_HDROP` immediately,
@@ -270,45 +189,15 @@ pub fn paste_image_async(width: u32, height: u32, rgba: &[u8]) -> Result<(), Str
 /// with `Ctrl+V`.
 pub fn paste_files_async(paths: &[String]) -> Result<(), String> {
     WindowsClipboard::new().write_files(paths)?;
-    let Some(handle) = window_control::last_foreground() else {
-        return Ok(());
-    };
-
-    std::thread::spawn(move || {
-        // Give YAL a brief moment to hide before restoring focus to the target app.
-        std::thread::sleep(Duration::from_millis(45));
-        let hwnd = HWND(handle as *mut c_void);
-        if hwnd.0.is_null() {
-            return;
-        }
-        // SAFETY: `hwnd` is non-null and validated with `is_pasteable_window` before restoring focus.
-        unsafe {
-            if !is_pasteable_window(hwnd) {
-                return;
-            }
-            if GetForegroundWindow() != hwnd {
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(35));
-        // SAFETY: `hwnd` is re-validated and verified as the active foreground window.
-        unsafe {
-            if is_pasteable_window(hwnd) && GetForegroundWindow() == hwnd {
-                send_paste(false);
-            }
-        }
-    });
-    Ok(())
+    spawn_foreground_paste(|_| send_paste(false))
 }
 
 /// Detect common Windows terminal emulators that expect `Ctrl+Shift+V`.
-unsafe fn is_terminal_window(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 128];
-    let len = GetClassNameW(hwnd, &mut buf);
-    if len <= 0 {
+fn is_terminal_window(hwnd: HWND) -> bool {
+    let class = window_class(hwnd).to_ascii_lowercase();
+    if class.is_empty() {
         return false;
     }
-    let class = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
     matches!(
         class.as_str(),
         "cascadia_hosting_window_class"
@@ -320,50 +209,31 @@ unsafe fn is_terminal_window(hwnd: HWND) -> bool {
     ) || class.contains("terminal")
 }
 
-unsafe fn send_backspaces(count: usize) {
+fn send_backspaces(count: usize) {
     let mut inputs = Vec::with_capacity(count * 2);
     for _ in 0..count {
-        inputs.push(key_input(VK_BACK.0, false));
-        inputs.push(key_input(VK_BACK.0, true));
+        inputs.push(key_input(VK_BACK, false));
+        inputs.push(key_input(VK_BACK, true));
     }
-    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    let _ = send_inputs(&inputs);
 }
 
-unsafe fn send_paste(with_shift: bool) {
+fn send_paste(with_shift: bool) {
     let mut inputs = Vec::with_capacity(6);
-    inputs.push(key_input(VK_CONTROL.0, false));
+    inputs.push(key_input(VK_CONTROL, false));
     if with_shift {
-        inputs.push(key_input(VK_SHIFT.0, false));
+        inputs.push(key_input(VK_SHIFT, false));
     }
-    inputs.push(key_input(VK_V.0, false));
-    inputs.push(key_input(VK_V.0, true));
+    inputs.push(key_input(VK_V, false));
+    inputs.push(key_input(VK_V, true));
     if with_shift {
-        inputs.push(key_input(VK_SHIFT.0, true));
+        inputs.push(key_input(VK_SHIFT, true));
     }
-    inputs.push(key_input(VK_CONTROL.0, true));
-    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-}
-
-fn key_input(vk: u16, up: bool) -> INPUT {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    Default::default()
-                },
-                ..Default::default()
-            },
-        },
-    }
+    inputs.push(key_input(VK_CONTROL, true));
+    let _ = send_inputs(&inputs);
 }
 
 fn unicode_key_inputs(text: &str) -> Vec<INPUT> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut inputs = Vec::with_capacity(units.len() * 2);
     for unit in units {

@@ -8,10 +8,24 @@
 
 use crate::catalog::Catalog;
 use crate::duration;
-use crate::parser::Parser;
+use crate::helpers::{money_or_number_payload, operands_of_pat, scalar_of, value_of, Pat};
 use crate::result::{CalcResult, Payload};
-use crate::token::{operands_of, Operator, Token};
-use crate::value::{ParseError, UnsupportedArea};
+use crate::token::Token;
+use crate::value::UnsupportedArea;
+
+/// Compounded change patterns paired with direction (`0` = none, `1` = growth, `-1` = decay).
+const COMPOUND_PATS: &[(i8, &[Pat])] = &[
+    (0, pat![_ "after" _ "at" _ % "every" _]),
+    (1, pat![_ "after" _ "at" _ % "growth" "every" _]),
+    (-1, pat![_ "after" _ "at" _ % "decay" "every" _]),
+];
+
+/// Time-to-reach patterns paired with direction (`0` = none, `1` = growth, `-1` = decay).
+const PERIOD_PATS: &[(i8, &[Pat])] = &[
+    (0, pat![_ "to" _ "at" _ % "every" _]),
+    (1, pat![_ "to" _ "at" _ % "growth" "every" _]),
+    (-1, pat![_ "to" _ "at" _ % "decay" "every" _]),
+];
 
 /// The card of a phrase about a steady rate.
 pub fn evaluate(
@@ -19,7 +33,7 @@ pub fn evaluate(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    if !contains(tokens, "every") {
+    if !Token::has_ident(tokens, "every") {
         return Ok(None);
     }
     if let Some(result) = compounded(tokens, query, catalog)? {
@@ -31,30 +45,14 @@ pub fn evaluate(
     rate_over(tokens, query, catalog)
 }
 
-/// The way the amount changes: `growth`, `decay`, or neither.
-fn modifiers() -> Vec<Vec<Token>> {
-    vec![Vec::new(), vec![word("growth")], vec![word("decay")]]
-}
-
 /// The card of a compounded change.
 fn compounded(
     tokens: &[Token],
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    for modifier in modifiers() {
-        let mut pattern: Vec<Option<Token>> = vec![
-            None,
-            Some(word("after")),
-            None,
-            Some(word("at")),
-            None,
-            Some(percent()),
-        ];
-        pattern.extend(modifier.iter().cloned().map(Some));
-        pattern.push(Some(word("every")));
-        pattern.push(None);
-        let Some(parts) = operands_of(tokens, &pattern) else {
+    for &(dir, pat) in COMPOUND_PATS {
+        let Some(parts) = operands_of_pat(tokens, pat) else {
             continue;
         };
         let Some(mut start) = value_of(&parts[0], catalog)? else {
@@ -63,7 +61,7 @@ fn compounded(
         if start.is_percent {
             continue;
         }
-        let Some(per_period) = rate(&parts[2], &modifier, catalog) else {
+        let Some(per_period) = rate(&parts[2], dir, catalog) else {
             continue;
         };
         let Some(periods) = duration_ratio(&parts[1], &parts[3], catalog) else {
@@ -76,11 +74,11 @@ fn compounded(
         if !start.amount.is_finite() {
             return Ok(None);
         }
-        let payload = match start.currency {
-            Some(currency) => Payload::money(start.amount, currency.code),
-            None => Payload::number(start.amount),
-        };
-        return Ok(Some(CalcResult::phrase(query, payload, "Future Value")));
+        return Ok(Some(CalcResult::phrase(
+            query,
+            money_or_number_payload(&start),
+            "Future Value",
+        )));
     }
     Ok(None)
 }
@@ -94,7 +92,7 @@ fn time_to_reach(
     let Some(Token::Ident(lead)) = tokens.first() else {
         return Ok(None);
     };
-    if tokens.len() <= 1 || tokens[1] != word("from") {
+    if !tokens.get(1).is_some_and(|t| t.is_ident("from")) {
         return Ok(None);
     }
     let unit = duration::time_unit(lead, catalog);
@@ -138,20 +136,11 @@ fn time_to_reach(
 
 /// The number of periods it takes to reach a value, and the period itself.
 fn compounded_periods(tokens: &[Token], catalog: &dyn Catalog) -> Option<(f64, Vec<Token>)> {
-    for modifier in modifiers() {
-        let mut pattern: Vec<Option<Token>> = vec![
-            None,
-            Some(word("to")),
-            None,
-            Some(word("at")),
-            None,
-            Some(percent()),
-        ];
-        pattern.extend(modifier.iter().cloned().map(Some));
-        pattern.push(Some(word("every")));
-        pattern.push(None);
-        let parts = operands_of(tokens, &pattern)?;
-        let per_period = rate(&parts[2], &modifier, catalog)?;
+    for &(dir, pat) in PERIOD_PATS {
+        let Some(mut parts) = operands_of_pat(tokens, pat) else {
+            continue;
+        };
+        let per_period = rate(&parts[2], dir, catalog)?;
         if per_period <= -1.0 || per_period == 0.0 {
             continue;
         }
@@ -159,32 +148,21 @@ fn compounded_periods(tokens: &[Token], catalog: &dyn Catalog) -> Option<(f64, V
         if growth <= 0.0 {
             continue;
         }
-        return Some(((growth.ln() / (1.0 + per_period).ln()), parts[3].clone()));
+        return Some((growth.ln() / (1.0 + per_period).ln(), parts.pop()?));
     }
     None
 }
 
 /// The number of steps it takes to reach a value at a steady amount.
 fn linear_periods(tokens: &[Token], catalog: &dyn Catalog) -> Option<(f64, Vec<Token>)> {
-    let parts = operands_of(
-        tokens,
-        &[
-            None,
-            Some(word("to")),
-            None,
-            Some(word("at")),
-            None,
-            Some(word("every")),
-            None,
-        ],
-    )?;
+    let mut parts = operands_of_pat(tokens, pat![_ "to" _ "at" _ "every" _])?;
     let start = scalar_of(&parts[0], catalog)?;
     let end = scalar_of(&parts[1], catalog)?;
     let step = scalar_of(&parts[2], catalog)?;
     if step == 0.0 {
         return None;
     }
-    Some((((end - start) / step), parts[3].clone()))
+    Some(((end - start) / step, parts.pop()?))
 }
 
 /// The card of the rate that explains a change.
@@ -196,24 +174,13 @@ fn rate_over(
     let Some(Token::Ident(lead)) = tokens.first() else {
         return Ok(None);
     };
-    if lead != "growth" && lead != "decay" {
-        return Ok(None);
-    }
-    let parts = operands_of(
-        tokens,
-        &[
-            Some(word(lead)),
-            Some(word("every")),
-            None,
-            Some(word("from")),
-            None,
-            Some(word("to")),
-            None,
-            Some(word("over")),
-            None,
-        ],
-    );
-    let Some(parts) = parts else {
+    let is_decay = match lead.as_str() {
+        "growth" => false,
+        "decay" => true,
+        _ => return Ok(None),
+    };
+    let Some(parts) = operands_of_pat(&tokens[1..], pat!["every" _ "from" _ "to" _ "over" _])
+    else {
         return Ok(None);
     };
     let Some(change) = scalar_ratio(&parts[2], &parts[1], catalog) else {
@@ -229,11 +196,7 @@ fn rate_over(
         return Ok(None);
     }
     let per_period = change.powf(1.0 / periods) - 1.0;
-    let value = if lead == "decay" {
-        -per_period
-    } else {
-        per_period
-    } * 100.0;
+    let value = if is_decay { -per_period } else { per_period } * 100.0;
     if !value.is_finite() {
         return Ok(None);
     }
@@ -248,13 +211,12 @@ fn rate_over(
 ///
 /// `growth` makes it positive and `decay` makes it negative, so a rate written
 /// the other way round still tells the right story.
-fn rate(tokens: &[Token], trailing: &[Token], catalog: &dyn Catalog) -> Option<f64> {
-    let value = scalar_of(tokens, catalog)?;
-    let fraction = value / 100.0;
-    match trailing {
-        [] => Some(fraction),
-        [Token::Ident(name)] if name == "growth" => Some(fraction.abs()),
-        [Token::Ident(name)] if name == "decay" => Some(-fraction.abs()),
+fn rate(tokens: &[Token], dir: i8, catalog: &dyn Catalog) -> Option<f64> {
+    let fraction = scalar_of(tokens, catalog)? / 100.0;
+    match dir {
+        0 => Some(fraction),
+        1 => Some(fraction.abs()),
+        -1 => Some(-fraction.abs()),
         _ => None,
     }
 }
@@ -278,44 +240,4 @@ fn scalar_ratio(numerator: &[Token], denominator: &[Token], catalog: &dyn Catalo
         return None;
     }
     Some(numerator / denominator)
-}
-
-/// The number of a run of tokens.
-fn scalar_of(tokens: &[Token], catalog: &dyn Catalog) -> Option<f64> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if value.is_scalar() => Some(value.effective()),
-        _ => None,
-    }
-}
-
-/// The value of a run of tokens.
-fn value_of(
-    tokens: &[Token],
-    catalog: &dyn Catalog,
-) -> Result<Option<crate::value::Value>, UnsupportedArea> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if !value.is_boolean => Ok(Some(value)),
-        Ok(_) => Ok(None),
-        Err(ParseError::NotACalculation) => Ok(None),
-        Err(ParseError::Unsupported(area)) => Err(area),
-    }
-}
-
-/// Whether the tokens hold a word.
-fn contains(tokens: &[Token], word_text: &str) -> bool {
-    tokens
-        .iter()
-        .any(|token| token == &Token::Ident(word_text.to_string()))
-}
-
-/// A word token.
-fn word(text: &str) -> Token {
-    Token::Ident(text.to_string())
-}
-
-/// The `%` token.
-fn percent() -> Token {
-    Token::Op(Operator::Percent)
 }

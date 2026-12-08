@@ -1,45 +1,32 @@
 //! Direct2D & DirectWrite chrome, glass cards, machined keycaps, and floating dock renderer.
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::{
-    Common::{
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
-        D2D_SIZE_U,
-    },
+    Common::{D2D_RECT_F, D2D_SIZE_U},
     ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::paint::{
-    build_launch_ring_geometry_scaled, dwrite_format, dwrite_format_wrapped, measure_height,
-    measure_width, shortcut_keycap_tokens, to_d2d, FONT_FAMILY,
+use crate::d2d_shared::{
+    apply_ellipsis_trimming, build_launch_ring_geometry_scaled, create_hwnd_render_target,
+    create_round_stroke_style, create_text_layout, draw_line_d2d, draw_text_d2d, dwrite_format,
+    dwrite_format_wrapped, end_draw_ok, fill_ellipse_d2d, fill_rounded_d2d, linear_gradient_brush,
+    measure_height, measure_width, radial_gradient_brush, shared_d2d_factory,
+    shared_dwrite_factory, shortcut_keycap_tokens, stroke_ellipse_d2d, stroke_rounded_d2d, to_d2d,
+    FONT_FAMILY,
 };
 use crate::theme::{Appearance, Color, Theme};
 
 use super::{
-    ConfettiBurst, DipRect, HitTarget, OnboardingState, OnboardingStep, BACK_BTN_RECT,
-    D2DERR_RECREATE_TARGET_HRESULT, DOCK_RECT, PRIMARY_BTN_RECT, SKIP_BTN_RECT, WIZARD_HEIGHT_DIP,
-    WIZARD_WIDTH_DIP,
+    ConfettiBurst, DipRect, HitTarget, OnboardingState, OnboardingStep, BACK_BTN_RECT, DOCK_RECT,
+    PRIMARY_BTN_RECT, SKIP_BTN_RECT, WIZARD_HEIGHT_DIP, WIZARD_WIDTH_DIP,
 };
-
-// ============================================================================
-// Direct2D + DirectWrite Wizard Renderer
-// ============================================================================
 
 pub(super) struct WizardRenderer {
     pub(super) target: ID2D1HwndRenderTarget,
@@ -67,179 +54,86 @@ pub(super) struct WizardRenderer {
 
 impl WizardRenderer {
     pub(super) fn new(hwnd: HWND, dpi: f32) -> Result<Self, String> {
-        let factory = crate::d2d_shared::shared_d2d_factory()?;
-        let dwrite = crate::d2d_shared::shared_dwrite_factory()?;
+        let factory = shared_d2d_factory()?;
+        let dwrite = shared_dwrite_factory()?;
+        let (target, solid_brush, _) =
+            create_hwnd_render_target(&factory, hwnd, dpi.max(96.0), true)?;
 
-        let dpi = dpi.max(96.0);
-        let mut client = RECT::default();
-        let _ = unsafe { GetClientRect(hwnd, &mut client) };
-        let px_w = (client.right - client.left).max(1) as u32;
-        let px_h = (client.bottom - client.top).max(1) as u32;
+        let fmt = |w, sz, al| dwrite_format(&dwrite, FONT_FAMILY, w, sz, al);
+        let fmt_wrap = |w, sz, al| dwrite_format_wrapped(&dwrite, FONT_FAMILY, w, sz, al);
 
-        let properties = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: dpi,
-            dpiY: dpi,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        let hwnd_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd,
-            pixelSize: D2D_SIZE_U {
-                width: px_w,
-                height: px_h,
-            },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-        };
-        let target = unsafe {
-            factory
-                .CreateHwndRenderTarget(&properties, &hwnd_properties)
-                .map_err(|error| format!("onboarding render target failed: {error}"))?
-        };
-
-        let hero_title_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
-            DWRITE_FONT_WEIGHT_BOLD,
-            38.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        )?;
-        let step_title_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let hero_title_format = fmt(DWRITE_FONT_WEIGHT_BOLD, 38.0, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        let step_title_format = fmt(
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             32.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let editorial_title_format = dwrite_format_wrapped(
-            &dwrite,
-            FONT_FAMILY,
-            DWRITE_FONT_WEIGHT_BOLD,
-            32.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        )?;
-        let editorial_body_format = dwrite_format_wrapped(
-            &dwrite,
-            FONT_FAMILY,
+        let editorial_title_format =
+            fmt_wrap(DWRITE_FONT_WEIGHT_BOLD, 32.0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let editorial_body_format = fmt_wrap(
             DWRITE_FONT_WEIGHT_NORMAL,
             14.5,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let subtitle_format = dwrite_format_wrapped(
-            &dwrite,
-            FONT_FAMILY,
+        let subtitle_format = fmt_wrap(
             DWRITE_FONT_WEIGHT_NORMAL,
             15.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let section_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let section_format = fmt(
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             11.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let card_title_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let card_title_format = fmt(
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             14.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let card_sub_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let card_sub_format = fmt(
             DWRITE_FONT_WEIGHT_NORMAL,
             11.5,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let card_sub_wrap_format = dwrite_format_wrapped(
-            &dwrite,
-            FONT_FAMILY,
+        let card_sub_wrap_format = fmt_wrap(
             DWRITE_FONT_WEIGHT_NORMAL,
             12.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let button_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let button_format = fmt(
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             13.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let pill_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let pill_format = fmt(
             DWRITE_FONT_WEIGHT_MEDIUM,
             12.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let keycap_sm_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let keycap_sm_format = fmt(
             DWRITE_FONT_WEIGHT_MEDIUM,
             10.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
-        let hw_key_legend_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let hw_key_legend_format = fmt(
             DWRITE_FONT_WEIGHT_NORMAL,
             18.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let hw_key_symbol_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let hw_key_symbol_format = fmt(
             DWRITE_FONT_WEIGHT_NORMAL,
             16.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let caption_center_format = dwrite_format(
-            &dwrite,
-            FONT_FAMILY,
+        let caption_center_format = fmt(
             DWRITE_FONT_WEIGHT_NORMAL,
             13.0,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
 
-        let trimming = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            delimiter: 0,
-            delimiterCount: 0,
-        };
-        for fmt in [&card_title_format, &card_sub_format] {
-            unsafe {
-                if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(fmt) {
-                    let _ = fmt.SetTrimming(&trimming, &sign);
-                }
-            }
-        }
-
-        let round_stroke = unsafe {
-            let props = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                dashCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                miterLimit: 10.0,
-                ..Default::default()
-            };
-            factory.CreateStrokeStyle(&props, None).ok()
-        };
-
+        let _ = apply_ellipsis_trimming(&dwrite, &[&card_title_format, &card_sub_format]);
+        let round_stroke = create_round_stroke_style(&factory);
         let (hero_ring, hero_arrow) = build_launch_ring_geometry_scaled(&factory, 4.2);
-
-        let transparent = to_d2d(Color::rgba(0, 0, 0, 0));
-        let solid_brush = unsafe {
-            target
-                .CreateSolidColorBrush(&transparent, None)
-                .map_err(|error| format!("onboarding solid brush failed: {error}"))?
-        };
 
         Ok(Self {
             target,
@@ -283,7 +177,6 @@ impl WizardRenderer {
         }
     }
 
-    /// O(1) reusable solid color brush (updates color in place, zero heap/GPU churn).
     pub(super) fn brush(&mut self, color: Color) -> Option<ID2D1SolidColorBrush> {
         unsafe {
             self.solid_brush.SetColor(&to_d2d(color));
@@ -298,15 +191,7 @@ impl WizardRenderer {
         width: f32,
         height: f32,
     ) -> Option<IDWriteTextLayout> {
-        if text.is_empty() || width <= 0.0 || height <= 0.0 {
-            return None;
-        }
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            self.dwrite
-                .CreateTextLayout(&wide, format, width, height)
-                .ok()
-        }
+        create_text_layout(&self.dwrite, format, text, width, height)
     }
 
     pub(super) fn draw_text_in_rect(
@@ -321,32 +206,45 @@ impl WizardRenderer {
             return;
         };
         let y = if vertical_center {
-            let text_h = measure_height(&layout);
-            rect.top + ((rect.height() - text_h) * 0.5).max(0.0)
+            rect.top + ((rect.height() - measure_height(&layout)) * 0.5).max(0.0)
         } else {
             rect.top
         };
-        let Some(brush) = self.brush(color) else {
-            return;
-        };
-        unsafe {
-            self.target.DrawTextLayout(
-                Vector2 { X: rect.left, Y: y },
-                &layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
-        }
+        draw_text_d2d(
+            &self.target,
+            &self.solid_brush,
+            &layout,
+            (rect.left, y),
+            color,
+            true,
+        );
+    }
+
+    #[inline]
+    pub(super) fn text_box(
+        &mut self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        b: [f32; 4],
+        color: Color,
+        vcenter: bool,
+    ) {
+        self.draw_text_in_rect(
+            text,
+            format,
+            DipRect::new(b[0], b[1], b[2], b[3]),
+            color,
+            vcenter,
+        );
     }
 
     pub(super) fn fill_rounded(&mut self, rect: DipRect, radius: f32, color: Color) {
-        let Some(brush) = self.brush(color) else {
-            return;
-        };
-        let rr = rect.to_rounded(radius);
-        unsafe {
-            self.target.FillRoundedRectangle(&rr, &brush);
-        }
+        fill_rounded_d2d(&self.target, &self.solid_brush, rect, radius, color);
+    }
+
+    #[inline]
+    pub(super) fn fill_box(&mut self, b: [f32; 4], radius: f32, color: Color) {
+        self.fill_rounded(DipRect::new(b[0], b[1], b[2], b[3]), radius, color);
     }
 
     pub(super) fn stroke_rounded(
@@ -356,29 +254,30 @@ impl WizardRenderer {
         stroke_width: f32,
         color: Color,
     ) {
-        let Some(brush) = self.brush(color) else {
-            return;
-        };
-        let rr = rect.to_rounded(radius);
-        let stroke = self.round_stroke.clone();
-        unsafe {
-            self.target
-                .DrawRoundedRectangle(&rr, &brush, stroke_width, stroke.as_ref());
-        }
+        stroke_rounded_d2d(
+            &self.target,
+            &self.solid_brush,
+            rect,
+            radius,
+            stroke_width,
+            color,
+            self.round_stroke.as_ref(),
+        );
+    }
+
+    #[inline]
+    pub(super) fn stroke_box(&mut self, b: [f32; 4], radius: f32, width: f32, color: Color) {
+        self.stroke_rounded(DipRect::new(b[0], b[1], b[2], b[3]), radius, width, color);
     }
 
     pub(super) fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
-        let Some(brush) = self.brush(color) else {
-            return;
-        };
-        let ellipse = D2D1_ELLIPSE {
-            point: Vector2 { X: cx, Y: cy },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        unsafe {
-            self.target.FillEllipse(&ellipse, &brush);
-        }
+        fill_ellipse_d2d(
+            &self.target,
+            &self.solid_brush,
+            (cx, cy),
+            (radius, radius),
+            color,
+        );
     }
 
     pub(super) fn stroke_circle(
@@ -389,19 +288,15 @@ impl WizardRenderer {
         stroke_width: f32,
         color: Color,
     ) {
-        let Some(brush) = self.brush(color) else {
-            return;
-        };
-        let ellipse = D2D1_ELLIPSE {
-            point: Vector2 { X: cx, Y: cy },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        let stroke = self.round_stroke.clone();
-        unsafe {
-            self.target
-                .DrawEllipse(&ellipse, &brush, stroke_width, stroke.as_ref());
-        }
+        stroke_ellipse_d2d(
+            &self.target,
+            &self.solid_brush,
+            (cx, cy),
+            (radius, radius),
+            stroke_width,
+            color,
+            self.round_stroke.as_ref(),
+        );
     }
 
     pub(super) fn draw_line(
@@ -413,34 +308,26 @@ impl WizardRenderer {
         stroke_width: f32,
         color: Color,
     ) {
-        let Some(brush) = self.brush(color) else {
-            return;
-        };
-        let stroke = self.round_stroke.clone();
-        unsafe {
-            self.target.DrawLine(
-                Vector2 { X: x0, Y: y0 },
-                Vector2 { X: x1, Y: y1 },
-                &brush,
-                stroke_width,
-                stroke.as_ref(),
-            );
-        }
+        draw_line_d2d(
+            &self.target,
+            &self.solid_brush,
+            (x0, y0),
+            (x1, y1),
+            stroke_width,
+            color,
+            self.round_stroke.as_ref(),
+        );
     }
 
-    // ------------------------------------------------------------------------
-    // Brand Palette & Direct2D Gradient Helpers (Raycast-meets-YAL Obsidian)
-    // ------------------------------------------------------------------------
-
-    pub(super) fn brand_indigo() -> Color {
+    pub(super) const fn brand_indigo() -> Color {
         Color::rgb(0x63, 0x66, 0xF1)
     }
 
-    pub(super) fn brand_periwinkle() -> Color {
+    pub(super) const fn brand_periwinkle() -> Color {
         Color::rgb(0x81, 0x8C, 0xF8)
     }
 
-    pub(super) fn brand_cyan() -> Color {
+    pub(super) const fn brand_cyan() -> Color {
         Color::rgb(0x38, 0xBD, 0xF8)
     }
 
@@ -478,29 +365,7 @@ impl WizardRenderer {
         end: (f32, f32),
         stops: &[(f32, Color)],
     ) -> Option<ID2D1LinearGradientBrush> {
-        let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
-            .iter()
-            .map(|&(pos, col)| D2D1_GRADIENT_STOP {
-                position: pos,
-                color: to_d2d(col),
-            })
-            .collect();
-        unsafe {
-            let collection = self
-                .target
-                .CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                .ok()?;
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 {
-                    X: start.0,
-                    Y: start.1,
-                },
-                endPoint: Vector2 { X: end.0, Y: end.1 },
-            };
-            self.target
-                .CreateLinearGradientBrush(&props, None, &collection)
-                .ok()
-        }
+        linear_gradient_brush(&self.target, start, end, stops)
     }
 
     pub(super) fn radial_gradient(
@@ -509,31 +374,7 @@ impl WizardRenderer {
         radius: (f32, f32),
         stops: &[(f32, Color)],
     ) -> Option<ID2D1RadialGradientBrush> {
-        let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
-            .iter()
-            .map(|&(pos, col)| D2D1_GRADIENT_STOP {
-                position: pos,
-                color: to_d2d(col),
-            })
-            .collect();
-        unsafe {
-            let collection = self
-                .target
-                .CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                .ok()?;
-            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                center: Vector2 {
-                    X: center.0,
-                    Y: center.1,
-                },
-                gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
-                radiusX: radius.0,
-                radiusY: radius.1,
-            };
-            self.target
-                .CreateRadialGradientBrush(&props, None, &collection)
-                .ok()
-        }
+        radial_gradient_brush(&self.target, center, radius, stops)
     }
 
     pub(super) fn fill_rounded_linear(
@@ -545,9 +386,9 @@ impl WizardRenderer {
         stops: &[(f32, Color)],
     ) {
         if let Some(brush) = self.linear_gradient(start, end, stops) {
-            let rr = rect.to_rounded(radius);
             unsafe {
-                self.target.FillRoundedRectangle(&rr, &brush);
+                self.target
+                    .FillRoundedRectangle(&rect.to_rounded(radius), &brush);
             }
         }
     }
@@ -562,11 +403,13 @@ impl WizardRenderer {
         stops: &[(f32, Color)],
     ) {
         if let Some(brush) = self.linear_gradient(start, end, stops) {
-            let rr = rect.to_rounded(radius);
-            let stroke = self.round_stroke.clone();
             unsafe {
-                self.target
-                    .DrawRoundedRectangle(&rr, &brush, stroke_width, stroke.as_ref());
+                self.target.DrawRoundedRectangle(
+                    &rect.to_rounded(radius),
+                    &brush,
+                    stroke_width,
+                    self.round_stroke.as_ref(),
+                );
             }
         }
     }
@@ -597,21 +440,16 @@ impl WizardRenderer {
     }
 
     pub(super) fn draw_top_specular_line(&self, rect: DipRect, inset: f32, alpha: f32) {
-        let x0 = rect.left + inset;
-        let x1 = rect.right - inset;
-        let y = rect.top + 0.75;
+        let (x0, x1, y) = (rect.left + inset, rect.right - inset, rect.top + 0.75);
         if x1 <= x0 {
             return;
         }
+        let hi = Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(alpha);
+        let lo = Color::rgba(0xFF, 0xFF, 0xFF, 0x00);
         if let Some(brush) = self.linear_gradient(
             (x0, y),
             (x1, y),
-            &[
-                (0.0, Color::rgba(0xFF, 0xFF, 0xFF, 0x00)),
-                (0.25, Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(alpha)),
-                (0.75, Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(alpha)),
-                (1.0, Color::rgba(0xFF, 0xFF, 0xFF, 0x00)),
-            ],
+            &[(0.0, lo), (0.25, hi), (0.75, hi), (1.0, lo)],
         ) {
             unsafe {
                 self.target.DrawLine(
@@ -627,16 +465,12 @@ impl WizardRenderer {
 
     fn draw_backdrop(&mut self, state: &OnboardingState, theme: &Theme) {
         let is_dark = theme.appearance == Appearance::Dark;
-        let bg = Self::canvas_bg(theme);
         unsafe {
-            self.target.Clear(Some(&to_d2d(bg)));
+            self.target.Clear(Some(&to_d2d(Self::canvas_bg(theme))));
         }
 
-        // Raycast-style cinema studio lighting: soft neutral volumetric key light positioned
-        // per-composition (top-center on Welcome, dead-center on Hotkey/Ready, right-stage on Split views).
         match state.step {
             OnboardingStep::Welcome => {
-                // Soft silver-white volumetric top-stage glow (`top: 33%, left: 50%`) + subtle YAL indigo core.
                 self.fill_radial_glow(
                     (520.0, 215.0),
                     (520.0, 340.0),
@@ -651,26 +485,26 @@ impl WizardRenderer {
                 } else {
                     Color::rgb(0x6E, 0x72, 0x80)
                 };
+                let inner_a = if state.recording {
+                    if is_dark {
+                        0.22
+                    } else {
+                        0.14
+                    }
+                } else if is_dark {
+                    0.20
+                } else {
+                    0.09
+                };
                 self.fill_radial_glow(
                     (520.0, 290.0),
                     (490.0, 280.0),
-                    studio_col.with_alpha(if state.recording {
-                        if is_dark {
-                            0.22
-                        } else {
-                            0.14
-                        }
-                    } else if is_dark {
-                        0.20
-                    } else {
-                        0.09
-                    }),
+                    studio_col.with_alpha(inner_a),
                     studio_col.with_alpha(if is_dark { 0.06 } else { 0.03 }),
                     studio_col.with_alpha(0.0),
                 );
             }
             OnboardingStep::Appearance | OnboardingStep::Tour => {
-                // Asymmetric split glow centered over the right 60% visual stage (`left: 62%, top: 50%`).
                 self.fill_radial_glow(
                     (660.0, 310.0),
                     (520.0, 390.0),
@@ -701,7 +535,6 @@ impl WizardRenderer {
             }
         }
 
-        // Whisper-thin outer window frame specular catch at the top edge.
         let full = DipRect::new(0.0, 0.0, WIZARD_WIDTH_DIP, WIZARD_HEIGHT_DIP);
         self.draw_top_specular_line(full, 28.0, if is_dark { 0.13 } else { 0.70 });
     }
@@ -728,30 +561,24 @@ impl WizardRenderer {
         theme: &Theme,
     ) {
         let is_dark = theme.appearance == Appearance::Dark;
-        if is_dark {
-            let shadow = DipRect::new(rect.left, rect.top + 2.0, rect.right, rect.bottom + 3.0);
-            self.fill_rounded(shadow, radius, Color::rgba(0x00, 0x00, 0x00, 0x45));
+        let (dy_t, dy_b, sh_col) = if is_dark {
+            (2.0, 3.0, Color::rgba(0x00, 0x00, 0x00, 0x45))
         } else {
-            let shadow = DipRect::new(rect.left, rect.top + 1.5, rect.right, rect.bottom + 2.5);
-            self.fill_rounded(shadow, radius, Color::rgba(0x0F, 0x17, 0x2A, 0x0C));
-        }
+            (1.5, 2.5, Color::rgba(0x0F, 0x17, 0x2A, 0x0C))
+        };
+        self.fill_rounded(
+            DipRect::new(rect.left, rect.top + dy_t, rect.right, rect.bottom + dy_b),
+            radius,
+            sh_col,
+        );
 
-        let (top_col, bot_col) = if selected {
-            if is_dark {
-                (Color::rgb(0x1C, 0x20, 0x34), Color::rgb(0x13, 0x16, 0x24))
-            } else {
-                (Color::rgb(0xF3, 0xF6, 0xFF), Color::rgb(0xE8, 0xEE, 0xFF))
-            }
-        } else if hovered {
-            if is_dark {
-                (Color::rgb(0x19, 0x1B, 0x24), Color::rgb(0x13, 0x15, 0x1C))
-            } else {
-                (Color::rgb(0xFF, 0xFF, 0xFF), Color::rgb(0xF8, 0xFA, 0xFC))
-            }
-        } else if is_dark {
-            (Color::rgb(0x14, 0x16, 0x1E), Color::rgb(0x10, 0x12, 0x18))
-        } else {
-            (Color::rgb(0xFF, 0xFF, 0xFF), Color::rgb(0xFA, 0xFB, 0xFE))
+        let (top_col, bot_col) = match (selected, hovered, is_dark) {
+            (true, _, true) => (Color::rgb(0x1C, 0x20, 0x34), Color::rgb(0x13, 0x16, 0x24)),
+            (true, _, false) => (Color::rgb(0xF3, 0xF6, 0xFF), Color::rgb(0xE8, 0xEE, 0xFF)),
+            (false, true, true) => (Color::rgb(0x19, 0x1B, 0x24), Color::rgb(0x13, 0x15, 0x1C)),
+            (false, true, false) => (Color::rgb(0xFF, 0xFF, 0xFF), Color::rgb(0xF8, 0xFA, 0xFC)),
+            (false, false, true) => (Color::rgb(0x14, 0x16, 0x1E), Color::rgb(0x10, 0x12, 0x18)),
+            (false, false, false) => (Color::rgb(0xFF, 0xFF, 0xFF), Color::rgb(0xFA, 0xFB, 0xFE)),
         };
 
         self.fill_rounded_linear(
@@ -797,9 +624,8 @@ impl WizardRenderer {
         _theme: &Theme,
     ) {
         if state.keyboard_focus_visible && state.focused == target {
-            let ring_rect = rect.expand(3.0);
             self.stroke_rounded(
-                ring_rect,
+                rect.expand(3.0),
                 radius + 3.0,
                 1.6,
                 Self::brand_cyan().with_alpha(0.85),
@@ -848,9 +674,6 @@ impl WizardRenderer {
         );
     }
 
-    /// Renders a single machined anodized-aluminum hardware keycap (`96×96` standard key
-    /// or `360×96` physical Spacebar) with bottom-up concave key dish catchlight, razor-thin
-    /// top anodized bevel highlight, deep hardware key-well border, and bottom-left legend.
     pub(super) fn draw_machined_keycap(
         &mut self,
         rect: DipRect,
@@ -864,7 +687,6 @@ impl WizardRenderer {
         let dy = if pressed { 2.0_f32 } else { 0.0_f32 };
         let key = DipRect::new(rect.left, rect.top + dy, rect.right, rect.bottom + dy);
 
-        // Ambient subtle halo underneath keycap when active/amber.
         if amber_accent {
             self.fill_rounded(
                 key.expand(4.0),
@@ -873,23 +695,20 @@ impl WizardRenderer {
             );
         }
 
-        // Deep deck drop shadow + crisp 1px pitch-black key-well housing gap.
         if !pressed {
-            let shadow = DipRect::new(
-                key.left - 1.0,
-                key.top + 3.0,
-                key.right + 1.0,
-                key.bottom + 8.0,
-            );
             self.fill_rounded(
-                shadow,
+                DipRect::new(
+                    key.left - 1.0,
+                    key.top + 3.0,
+                    key.right + 1.0,
+                    key.bottom + 8.0,
+                ),
                 radius + 2.0,
                 Color::rgb(0x00, 0x00, 0x00).with_alpha(if is_dark { 0.62 } else { 0.16 }),
             );
         }
-        let well = key.expand(1.2);
         self.fill_rounded(
-            well,
+            key.expand(1.2),
             radius + 1.2,
             if is_dark {
                 Color::rgb(0x00, 0x00, 0x00)
@@ -898,17 +717,11 @@ impl WizardRenderer {
             },
         );
 
-        // Machined anodized key face base gradient.
-        let (face_top, face_bot) = if is_dark {
-            if pressed {
-                (Color::rgb(0x0D, 0x0E, 0x11), Color::rgb(0x0A, 0x0A, 0x0D))
-            } else {
-                (Color::rgb(0x19, 0x1A, 0x1E), Color::rgb(0x11, 0x12, 0x16))
-            }
-        } else if pressed {
-            (Color::rgb(0xEA, 0xED, 0xF4), Color::rgb(0xE2, 0xE6, 0xEF))
-        } else {
-            (Color::rgb(0xFF, 0xFF, 0xFF), Color::rgb(0xF1, 0xF3, 0xF8))
+        let (face_top, face_bot) = match (is_dark, pressed) {
+            (true, true) => (Color::rgb(0x0D, 0x0E, 0x11), Color::rgb(0x0A, 0x0A, 0x0D)),
+            (true, false) => (Color::rgb(0x19, 0x1A, 0x1E), Color::rgb(0x11, 0x12, 0x16)),
+            (false, true) => (Color::rgb(0xEA, 0xED, 0xF4), Color::rgb(0xE2, 0xE6, 0xEF)),
+            (false, false) => (Color::rgb(0xFF, 0xFF, 0xFF), Color::rgb(0xF1, 0xF3, 0xF8)),
         };
         self.fill_rounded_linear(
             key,
@@ -918,31 +731,24 @@ impl WizardRenderer {
             &[(0.0, face_top), (1.0, face_bot)],
         );
 
-        // Signature concave key-dish radial catchlight from bottom edge (`45% 100%`).
+        let dish_col = if amber_accent {
+            Color::rgb(0xF5, 0x9E, 0x0B).with_alpha(if is_dark { 0.22 } else { 0.16 })
+        } else if is_dark {
+            Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(if pressed { 0.08 } else { 0.15 })
+        } else {
+            Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.65)
+        };
         if let Some(dish) = self.radial_gradient(
             (key.left + key.width() * 0.45, key.bottom),
             (key.width() * 0.62, key.height() * 0.72),
-            &[
-                (
-                    0.0,
-                    if amber_accent {
-                        Color::rgb(0xF5, 0x9E, 0x0B).with_alpha(if is_dark { 0.22 } else { 0.16 })
-                    } else if is_dark {
-                        Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(if pressed { 0.08 } else { 0.15 })
-                    } else {
-                        Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.65)
-                    },
-                ),
-                (1.0, Color::rgba(0xFF, 0xFF, 0xFF, 0x00)),
-            ],
+            &[(0.0, dish_col), (1.0, Color::rgba(0xFF, 0xFF, 0xFF, 0x00))],
         ) {
-            let rr = key.to_rounded(radius);
             unsafe {
-                self.target.FillRoundedRectangle(&rr, &dish);
+                self.target
+                    .FillRoundedRectangle(&key.to_rounded(radius), &dish);
             }
         }
 
-        // Crisp top anodized rim + subtle inner shadow lip.
         let rim = if amber_accent {
             Color::rgb(0xF5, 0x9E, 0x0B).with_alpha(0.70)
         } else if is_dark {
@@ -965,7 +771,6 @@ impl WizardRenderer {
             },
         );
 
-        // Hardware key legends: subtle modifier glyph top-left + primary legend bottom-left (`12px` inset).
         let fg = if amber_accent {
             if is_dark {
                 Color::rgb(0xFD, 0xBA, 0x74)
@@ -1016,9 +821,6 @@ impl WizardRenderer {
         );
     }
 
-    /// Renders monumental floating hardware keys (`96×96` standard key, `360×96` Spacebar)
-    /// centered at `(center_x, center_y)`, automatically scaling smoothly if a wide custom chord
-    /// exceeds `max_total_width`.
     pub(super) fn draw_machined_hardware_keys(
         &mut self,
         shortcut: &str,
@@ -1035,8 +837,7 @@ impl WizardRenderer {
             tokens.push("Space".to_string());
         }
 
-        let base_h = 96.0_f32;
-        let plus_gap = 34.0_f32;
+        let (base_h, plus_gap) = (96.0_f32, 34.0_f32);
         let leg_fmt = self.hw_key_legend_format.clone();
 
         let mut raw_widths: Vec<f32> = tokens
@@ -1086,7 +887,6 @@ impl WizardRenderer {
         }
     }
 
-    /// Renders compact sculpted keycap pills right-aligned inside a Step 4 Bento card header.
     pub(super) fn draw_mini_keycaps_right(
         &mut self,
         shortcut: &str,
@@ -1125,25 +925,20 @@ impl WizardRenderer {
             widths.iter().sum::<f32>() + (widths.len().saturating_sub(1) as f32) * gap;
         let mut cursor = right - total_w;
 
-        let bg_top = if is_dark {
-            Color::rgb(0x20, 0x22, 0x2A)
+        let (bg_top, bg_bot, border, text_col) = if is_dark {
+            (
+                Color::rgb(0x20, 0x22, 0x2A),
+                Color::rgb(0x16, 0x17, 0x1D),
+                Color::rgba(0xFF, 0xFF, 0xFF, 0x1C),
+                Color::rgb(0xCE, 0xD3, 0xE0),
+            )
         } else {
-            Color::rgb(0xFF, 0xFF, 0xFF)
-        };
-        let bg_bot = if is_dark {
-            Color::rgb(0x16, 0x17, 0x1D)
-        } else {
-            Color::rgb(0xEE, 0xF1, 0xF7)
-        };
-        let border = if is_dark {
-            Color::rgba(0xFF, 0xFF, 0xFF, 0x1C)
-        } else {
-            Color::rgba(0x0F, 0x17, 0x2A, 0x1C)
-        };
-        let text_col = if is_dark {
-            Color::rgb(0xCE, 0xD3, 0xE0)
-        } else {
-            Color::rgb(0x33, 0x41, 0x55)
+            (
+                Color::rgb(0xFF, 0xFF, 0xFF),
+                Color::rgb(0xEE, 0xF1, 0xF7),
+                Color::rgba(0x0F, 0x17, 0x2A, 0x1C),
+                Color::rgb(0x33, 0x41, 0x55),
+            )
         };
 
         for (i, (tok, &w)) in tokens.iter().zip(widths.iter()).enumerate() {
@@ -1164,15 +959,16 @@ impl WizardRenderer {
         }
     }
 
-    /// Draws custom crisp Direct2D geometric icons for the 6 Step-4 feature tour cards.
     pub(super) fn draw_tour_vector_icon(&mut self, idx: usize, badge: DipRect, accent: Color) {
-        let cx = badge.center_x();
-        let cy = badge.center_y();
+        let (cx, cy) = (badge.center_x(), badge.center_y());
         match idx {
             0 => {
-                // Clipboard History: layered overlapping document cards
-                let back = DipRect::new(cx - 4.0, cy - 6.5, cx + 6.5, cy + 4.5);
-                self.stroke_rounded(back, 2.0, 1.5, accent.with_alpha(0.55));
+                self.stroke_rounded(
+                    DipRect::new(cx - 4.0, cy - 6.5, cx + 6.5, cy + 4.5),
+                    2.0,
+                    1.5,
+                    accent.with_alpha(0.55),
+                );
                 let front = DipRect::new(cx - 6.5, cy - 4.0, cx + 4.0, cy + 6.5);
                 self.fill_rounded(front, 2.0, accent.with_alpha(0.22));
                 self.stroke_rounded(front, 2.0, 1.6, accent);
@@ -1180,32 +976,20 @@ impl WizardRenderer {
                 self.draw_line(cx - 3.5, cy + 3.0, cx + 0.2, cy + 3.0, 1.4, accent);
             }
             1 => {
-                // Screen OCR & QR: four crisp viewfinder corner brackets + scan beam
-                let r = 6.5_f32;
-                let arm = 3.6_f32;
-                // Top-left
-                self.draw_line(cx - r, cy - r + arm, cx - r, cy - r, 1.7, accent);
-                self.draw_line(cx - r, cy - r, cx - r + arm, cy - r, 1.7, accent);
-                // Top-right
-                self.draw_line(cx + r - arm, cy - r, cx + r, cy - r, 1.7, accent);
-                self.draw_line(cx + r, cy - r, cx + r, cy - r + arm, 1.7, accent);
-                // Bottom-left
-                self.draw_line(cx - r, cy + r - arm, cx - r, cy + r, 1.7, accent);
-                self.draw_line(cx - r, cy + r, cx - r + arm, cy + r, 1.7, accent);
-                // Bottom-right
-                self.draw_line(cx + r - arm, cy + r, cx + r, cy + r, 1.7, accent);
-                self.draw_line(cx + r, cy + r, cx + r, cy + r - arm, 1.7, accent);
-                // Center scan beam
+                let (r, arm) = (6.5_f32, 3.6_f32);
+                for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let (px, py) = (cx + sx * r, cy + sy * r);
+                    self.draw_line(px, py - sy * arm, px, py, 1.7, accent);
+                    self.draw_line(px, py, px - sx * arm, py, 1.7, accent);
+                }
                 self.draw_line(cx - 4.2, cy, cx + 4.2, cy, 1.6, accent);
             }
             2 => {
-                // Color Picker: concentric optical loupe reticle + vibrant core dot
                 self.stroke_circle(cx, cy, 6.4, 1.6, accent);
                 self.fill_circle(cx, cy, 2.6, accent);
                 self.draw_line(cx + 4.5, cy + 4.5, cx + 7.2, cy + 7.2, 1.8, accent);
             }
             3 => {
-                // Calculator & Units: crisp mini plus & equals math bars
                 self.draw_line(cx - 5.5, cy - 3.0, cx - 1.5, cy - 3.0, 1.7, accent);
                 self.draw_line(cx - 3.5, cy - 5.0, cx - 3.5, cy - 1.0, 1.7, accent);
                 self.draw_line(
@@ -1220,34 +1004,30 @@ impl WizardRenderer {
                 self.draw_line(cx - 5.0, cy + 5.3, cx + 5.0, cy + 5.3, 1.8, accent);
             }
             4 => {
-                // Files & Snippets: clean rounded folder with tab
                 let body = DipRect::new(cx - 6.8, cy - 3.5, cx + 6.8, cy + 6.0);
                 self.fill_rounded(body, 2.2, accent.with_alpha(0.20));
                 self.stroke_rounded(body, 2.2, 1.6, accent);
                 self.draw_line(cx - 6.0, cy - 4.8, cx - 1.2, cy - 4.8, 1.8, accent);
             }
             _ => {
-                // Window Manager: crisp split-pane tiling layout
-                let frame = DipRect::new(cx - 6.8, cy - 5.6, cx + 6.8, cy + 5.6);
-                self.stroke_rounded(frame, 2.2, 1.6, accent);
+                self.stroke_rounded(
+                    DipRect::new(cx - 6.8, cy - 5.6, cx + 6.8, cy + 5.6),
+                    2.2,
+                    1.6,
+                    accent,
+                );
                 self.draw_line(cx - 0.5, cy - 5.0, cx - 0.5, cy + 5.0, 1.5, accent);
                 self.draw_line(cx - 0.5, cy, cx + 6.2, cy, 1.5, accent.with_alpha(0.72));
             }
         }
     }
 
-    /// Paints the complete `700.0 × 520.0` DIP onboarding wizard frame.
-    /// Returns `false` if `EndDraw` returned `D2DERR_RECREATE_TARGET`.
     pub(super) fn draw(
         &mut self,
         state: &OnboardingState,
         theme: &Theme,
         confetti: Option<&ConfettiBurst>,
     ) -> bool {
-        unsafe {
-            self.target.BeginDraw();
-        }
-
         let clip = D2D_RECT_F {
             left: 0.0,
             top: 0.0,
@@ -1255,6 +1035,7 @@ impl WizardRenderer {
             bottom: WIZARD_HEIGHT_DIP,
         };
         unsafe {
+            self.target.BeginDraw();
             self.target
                 .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
@@ -1271,51 +1052,40 @@ impl WizardRenderer {
 
         if !(state.step == OnboardingStep::Ready && state.celebrating) {
             self.draw_floating_dock(state, theme);
-        }
-
-        if state.step == OnboardingStep::Ready && state.celebrating {
-            if let Some(burst) = confetti {
-                self.draw_confetti(burst);
-            }
+        } else if let Some(burst) = confetti {
+            self.draw_confetti(burst);
         }
 
         unsafe {
             self.target.PopAxisAlignedClip();
-            match self.target.EndDraw(None, None) {
-                Ok(()) => true,
-                Err(err) if err.code() == D2DERR_RECREATE_TARGET_HRESULT => false,
-                Err(_) => true,
-            }
         }
+        end_draw_ok(&self.target)
     }
 
-    /// Floating Raycast-style bottom translucent glass navigation dock (`44 DIP` tall,
-    /// inset `8 DIP` from edges): glowing `4px` segmented step bars on the left, subtle
-    /// ghost `Skip` in the center, and ghost `Back` + tactile primary CTA on the right.
     fn draw_floating_dock(&mut self, state: &OnboardingState, theme: &Theme) {
         let is_dark = theme.appearance == Appearance::Dark;
 
-        let shadow = DipRect::new(
-            DOCK_RECT.left,
-            DOCK_RECT.top + 3.0,
-            DOCK_RECT.right,
-            DOCK_RECT.bottom + 5.0,
-        );
         self.fill_rounded(
-            shadow,
+            DipRect::new(
+                DOCK_RECT.left,
+                DOCK_RECT.top + 3.0,
+                DOCK_RECT.right,
+                DOCK_RECT.bottom + 5.0,
+            ),
             10.0,
             Color::rgb(0x00, 0x00, 0x00).with_alpha(if is_dark { 0.48 } else { 0.12 }),
         );
 
-        let dock_bg = if is_dark {
-            Color::rgb(0xD9, 0xD9, 0xD9).with_alpha(0.055)
+        let (dock_bg, dock_rim) = if is_dark {
+            (
+                Color::rgb(0xD9, 0xD9, 0xD9).with_alpha(0.055),
+                Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.10),
+            )
         } else {
-            Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.88)
-        };
-        let dock_rim = if is_dark {
-            Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.10)
-        } else {
-            Color::rgb(0x0F, 0x17, 0x2A).with_alpha(0.11)
+            (
+                Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.88),
+                Color::rgb(0x0F, 0x17, 0x2A).with_alpha(0.11),
+            )
         };
         self.fill_rounded(DOCK_RECT, 10.0, dock_bg);
         self.stroke_rounded(DOCK_RECT, 10.0, 0.9, dock_rim);
@@ -1323,11 +1093,8 @@ impl WizardRenderer {
             self.draw_top_specular_line(DOCK_RECT, 14.0, 0.12);
         }
 
-        // Left: 5 horizontal `4px`-tall glowing segmented progress bars.
         let active_idx = state.step.index();
-        let seg_w = 30.0_f32;
-        let seg_h = 4.0_f32;
-        let seg_gap = 6.0_f32;
+        let (seg_w, seg_h, seg_gap) = (30.0_f32, 4.0_f32, 6.0_f32);
         let seg_top = DOCK_RECT.center_y() - seg_h * 0.5;
         let mut cursor_x = DOCK_RECT.left + 16.0;
 
@@ -1347,31 +1114,23 @@ impl WizardRenderer {
                     (rect.right, rect.top),
                     &[(0.0, Self::brand_periwinkle()), (1.0, Self::brand_cyan())],
                 );
-            } else if idx < active_idx {
-                self.fill_rounded(
-                    rect,
-                    2.0,
+            } else {
+                let col = if idx < active_idx {
                     if is_dark {
                         Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.38)
                     } else {
                         Self::brand_indigo().with_alpha(0.45)
-                    },
-                );
-            } else {
-                self.fill_rounded(
-                    rect,
-                    2.0,
-                    if is_dark {
-                        Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.14)
-                    } else {
-                        Color::rgb(0x0F, 0x17, 0x2A).with_alpha(0.14)
-                    },
-                );
+                    }
+                } else if is_dark {
+                    Color::rgb(0xFF, 0xFF, 0xFF).with_alpha(0.14)
+                } else {
+                    Color::rgb(0x0F, 0x17, 0x2A).with_alpha(0.14)
+                };
+                self.fill_rounded(rect, 2.0, col);
             }
             cursor_x += seg_w + seg_gap;
         }
 
-        // Center: borderless ghost `Skip` action.
         let skip_hovered = state.hovered == Some(HitTarget::Skip);
         if skip_hovered {
             self.fill_rounded(
@@ -1384,16 +1143,21 @@ impl WizardRenderer {
                 },
             );
         }
-        let skip_fg = if skip_hovered {
-            Self::primary_text(theme)
-        } else {
-            Self::muted_text(theme)
-        };
         let pill_fmt = self.pill_format.clone();
-        self.draw_text_in_rect("Skip", &pill_fmt, SKIP_BTN_RECT, skip_fg, true);
+        self.draw_text_in_rect(
+            "Skip",
+            &pill_fmt,
+            SKIP_BTN_RECT,
+            if skip_hovered {
+                Self::primary_text(theme)
+            } else {
+                Self::muted_text(theme)
+            },
+            true,
+        );
         self.draw_focus_ring_if_focused(state, HitTarget::Skip, SKIP_BTN_RECT, 7.0, theme);
 
-        // Right cluster: ghost `Back` (Steps 2..=5) + crisp tactile primary CTA button.
+        let btn_fmt = self.button_format.clone();
         if state.step != OnboardingStep::Welcome {
             let back_hovered = state.hovered == Some(HitTarget::Back);
             if back_hovered {
@@ -1407,43 +1171,42 @@ impl WizardRenderer {
                     },
                 );
             }
-            let btn_fmt = self.button_format.clone();
-            let fg = if back_hovered {
-                Self::primary_text(theme)
-            } else {
-                Self::muted_text(theme)
-            };
-            self.draw_text_in_rect("Back", &btn_fmt, BACK_BTN_RECT, fg, true);
+            self.draw_text_in_rect(
+                "Back",
+                &btn_fmt,
+                BACK_BTN_RECT,
+                if back_hovered {
+                    Self::primary_text(theme)
+                } else {
+                    Self::muted_text(theme)
+                },
+                true,
+            );
             self.draw_focus_ring_if_focused(state, HitTarget::Back, BACK_BTN_RECT, 7.0, theme);
         }
 
         let cta_hovered = state.hovered == Some(HitTarget::PrimaryCta);
-        let (cta_top, cta_bot, cta_fg) = if is_dark {
-            if cta_hovered {
-                (
-                    Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0xEE, 0xF1, 0xF7),
-                    Color::rgb(0x05, 0x05, 0x05),
-                )
-            } else {
-                (
-                    Color::rgb(0xF2, 0xF4, 0xF8),
-                    Color::rgb(0xE0, 0xE4, 0xEE),
-                    Color::rgb(0x05, 0x05, 0x05),
-                )
-            }
-        } else if cta_hovered {
-            (
+        let (cta_top, cta_bot, cta_fg) = match (is_dark, cta_hovered) {
+            (true, true) => (
+                Color::rgb(0xFF, 0xFF, 0xFF),
+                Color::rgb(0xEE, 0xF1, 0xF7),
+                Color::rgb(0x05, 0x05, 0x05),
+            ),
+            (true, false) => (
+                Color::rgb(0xF2, 0xF4, 0xF8),
+                Color::rgb(0xE0, 0xE4, 0xEE),
+                Color::rgb(0x05, 0x05, 0x05),
+            ),
+            (false, true) => (
                 Color::rgb(0x1E, 0x22, 0x2E),
                 Color::rgb(0x11, 0x13, 0x1A),
                 Color::rgb(0xFF, 0xFF, 0xFF),
-            )
-        } else {
-            (
+            ),
+            (false, false) => (
                 Color::rgb(0x14, 0x16, 0x1F),
                 Color::rgb(0x0A, 0x0B, 0x10),
                 Color::rgb(0xFF, 0xFF, 0xFF),
-            )
+            ),
         };
         self.fill_rounded_linear(
             PRIMARY_BTN_RECT,
@@ -1455,7 +1218,6 @@ impl WizardRenderer {
         if is_dark {
             self.draw_top_specular_line(PRIMARY_BTN_RECT, 6.0, 0.90);
         }
-        let btn_fmt = self.button_format.clone();
         self.draw_text_in_rect(
             state.primary_cta_label(),
             &btn_fmt,
@@ -1466,14 +1228,12 @@ impl WizardRenderer {
         self.draw_focus_ring_if_focused(state, HitTarget::PrimaryCta, PRIMARY_BTN_RECT, 7.0, theme);
     }
 
-    /// Renders YAL's sculpted `assets/yal.svg` squircle jewel icon centered at `(cx, cy)`.
     pub(super) fn draw_yal_squircle_hero(&mut self, cx: f32, cy: f32, size: f32, theme: &Theme) {
         let is_dark = theme.appearance == Appearance::Dark;
         let half = size * 0.5;
         let rect = DipRect::new(cx - half, cy - half, cx + half, cy + half);
         let radius = size * (54.0 / 224.0);
 
-        // Wide atmospheric indigo-cyan halo behind the squircle jewel.
         self.fill_radial_glow(
             (cx, cy),
             (size * 1.15, size * 0.95),
@@ -1482,26 +1242,22 @@ impl WizardRenderer {
             Self::brand_indigo().with_alpha(0.0),
         );
 
-        // Deep layered elevation shadow under squircle.
-        let shadow_far = DipRect::new(
-            rect.left - 2.0,
-            rect.top + 8.0,
-            rect.right + 2.0,
-            rect.bottom + 14.0,
-        );
         self.fill_rounded(
-            shadow_far,
+            DipRect::new(
+                rect.left - 2.0,
+                rect.top + 8.0,
+                rect.right + 2.0,
+                rect.bottom + 14.0,
+            ),
             radius + 2.0,
             Color::rgb(0x00, 0x00, 0x00).with_alpha(if is_dark { 0.55 } else { 0.22 }),
         );
-        let shadow_near = DipRect::new(rect.left, rect.top + 3.0, rect.right, rect.bottom + 5.0);
         self.fill_rounded(
-            shadow_near,
+            DipRect::new(rect.left, rect.top + 3.0, rect.right, rect.bottom + 5.0),
             radius,
             Color::rgb(0x00, 0x00, 0x00).with_alpha(if is_dark { 0.45 } else { 0.16 }),
         );
 
-        // Squircle diagonal deep-space gradient (`#20253E -> #111322`).
         self.fill_rounded_linear(
             rect,
             radius,
@@ -1513,24 +1269,20 @@ impl WizardRenderer {
             ],
         );
 
-        // Internal top-right radial indigo bloom (`glow5` in assets/yal.svg).
-        let glow_cx = rect.left + size * 0.68;
-        let glow_cy = rect.top + size * 0.32;
         if let Some(brush) = self.radial_gradient(
-            (glow_cx, glow_cy),
+            (rect.left + size * 0.68, rect.top + size * 0.32),
             (size * 0.56, size * 0.56),
             &[
                 (0.0, Self::brand_indigo().with_alpha(0.32)),
                 (1.0, Self::brand_indigo().with_alpha(0.0)),
             ],
         ) {
-            let rr = rect.to_rounded(radius);
             unsafe {
-                self.target.FillRoundedRectangle(&rr, &brush);
+                self.target
+                    .FillRoundedRectangle(&rect.to_rounded(radius), &brush);
             }
         }
 
-        // Specular bevel rim (`rim5` in assets/yal.svg).
         self.stroke_rounded_linear(
             rect.expand(-0.8),
             (radius - 0.8).max(4.0),
@@ -1544,7 +1296,6 @@ impl WizardRenderer {
             ],
         );
 
-        // Crisp `#F1F5F9` open ring + `#818CF8 -> #38BDF8` gradient launch bolt.
         let stroke = self.round_stroke.clone();
         let ring_geo = self.hero_ring.clone();
         let arrow_geo = self.hero_arrow.clone();

@@ -12,7 +12,7 @@ use tc_platform::Settings;
 use tc_platform_win::window_control::WindowInfo;
 use tc_platform_win::{HotkeyTrigger, WindowsSettings};
 use tc_snippets::StoredSnippet;
-use tc_ui::{GridCell, IconBitmap, PaletteHandle};
+use tc_ui::{GridCell, IconBitmap, Model, PaletteHandle, PaletteReply, ToastKind, ToastModel};
 
 use crate::features::{
     CalcHistoryEntry, ClipboardViewFilter, ColorHistoryEntry, FeatureStores, NoteItem, Quicklink,
@@ -27,57 +27,34 @@ use crate::screens::{
 };
 use crate::tools::{OcrPreviewState, ToolsBridge};
 
-/// Virtual Settings key for editing the DPAPI-encrypted translation API key.
-pub(super) const KEY_TRANSLATE_API_KEY_EDIT: &str = "translate.apiKey.edit";
+pub(super) use crate::lock_or_recover;
 
-/// Cross-thread command code asking the native palette to open Settings.
+pub(super) const KEY_TRANSLATE_API_KEY_EDIT: &str = "translate.apiKey.edit";
 pub const COMMAND_OPEN_SETTINGS: u32 = 1;
-/// Cross-thread command code asking the palette to re-show with a pending status banner.
 pub(super) const COMMAND_SHOW_STATUS: u32 = 2;
-/// Cross-thread command code fired when live hotkey capture finishes.
 pub const COMMAND_HOTKEY_CAPTURED: u32 = 3;
-/// Cross-thread command code fired when a per-command global hotkey opens a palette screen.
 pub const COMMAND_DISPATCH_HOTKEY: u32 = 4;
 
-/// Setting key storing the launcher's legacy global hotkey in `settings.json`.
 pub(super) const KEY_LAUNCHER_HOTKEY: &str = hotkeys::KEY_LEGACY_LAUNCHER_HOTKEY;
-/// Virtual action key in Settings for launching live hotkey recording.
 pub(super) const KEY_RECORD_LAUNCHER_HOTKEY: &str = "hotkey.launcher.record";
-/// Prefix for virtual action keys in Settings that record a built-in command hotkey.
 pub(super) const KEY_RECORD_CMD_HOTKEY_PREFIX: &str = "hotkey.record.cmd.";
-/// Persisted custom dragged palette X coordinate (physical screen pixels).
 pub(super) const KEY_POSITION_X: &str = "palette.positionX";
-/// Persisted custom dragged palette Y coordinate (physical screen pixels).
 pub(super) const KEY_POSITION_Y: &str = "palette.positionY";
-/// Virtual action key in Settings to reset custom dragged position back to center.
 pub(super) const KEY_RESET_WINDOW_POSITION: &str = "palette.resetPosition";
-/// Setting key toggling Window Management commands in the launcher (default: ON).
 pub(super) const KEY_WINDOW_MANAGEMENT_ENABLED: &str = "windowManagement.enabled";
-/// Setting key storing the Pop-to-Root timer policy (`0`, `30`, `60`, `300`, `never`).
 pub(super) const KEY_POP_TO_ROOT_SECS: &str = "palette.popToRootSecs";
-
-/// Header badge displayed while recording a global hotkey.
 pub(super) const RECORDING_HOTKEY_BADGE: &str = "● Recording…";
-
-/// Maximum number of decoded clipboard image thumbnails cached in memory.
 pub(super) const CLIPBOARD_THUMB_CACHE_CAPACITY: usize = 48;
 
-/// Prefix for an inline or root-search snippet row.
 pub const INLINE_SNIPPET_PREFIX: &str = "snippet-inline:";
 pub(super) const SNIPPET_SECTION: &str = "Snippets";
-
-/// Prefix for a root-search quicklink row.
 pub const ROOT_QUICKLINK_PREFIX: &str = "quicklink:";
 pub(super) const QUICKLINK_SECTION: &str = "Quicklinks";
-
-/// Built-in hotkey presets cycled in the native Settings pane.
 pub(super) const HOTKEY_PRESETS: [&str; 4] =
     ["Alt+Space", "Ctrl+Space", "Double Ctrl", "Double Alt"];
-
-/// The section an application belongs to.
 pub(super) const APPLICATIONS: &str = "Applications";
+pub(super) const MAX_ICON_CACHE_ENTRIES: usize = 256;
 
-/// Pop-to-Root reset timeout policy cycled in Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopToRootPolicy {
     Immediately,
@@ -86,60 +63,51 @@ pub enum PopToRootPolicy {
 }
 
 impl PopToRootPolicy {
-    /// Default reset timeout: return immediately to Root Search when reopened after closing.
-    pub const DEFAULT: PopToRootPolicy = PopToRootPolicy::Immediately;
+    pub const DEFAULT: Self = Self::Immediately;
 
-    /// Parse stored value from `settings.json` (defaults to 1 minute).
     pub fn parse(raw: Option<&str>) -> Self {
         let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
             return Self::DEFAULT;
         };
-        let lower = value.to_ascii_lowercase();
-        match lower.as_str() {
+        match value.to_ascii_lowercase().as_str() {
             "0" | "immediately" | "immediately (0s)" => Self::Immediately,
             "30" | "30 seconds" => Self::AfterSecs(30),
             "60" | "1 minute" | "60 seconds" => Self::AfterSecs(60),
             "300" | "5 minutes" => Self::AfterSecs(300),
             "never" => Self::Never,
-            other => {
-                let digits = other
-                    .strip_suffix(" seconds")
-                    .or_else(|| other.strip_suffix(" second"))
-                    .unwrap_or(other);
-                match digits.parse::<u64>() {
-                    Ok(0) => Self::Immediately,
-                    Ok(secs) => Self::AfterSecs(secs),
-                    Err(_) => Self::DEFAULT,
-                }
-            }
+            other => match other
+                .strip_suffix(" seconds")
+                .or_else(|| other.strip_suffix(" second"))
+                .unwrap_or(other)
+                .parse::<u64>()
+            {
+                Ok(0) => Self::Immediately,
+                Ok(secs) => Self::AfterSecs(secs),
+                Err(_) => Self::DEFAULT,
+            },
         }
     }
 
-    /// Human-readable label shown in the Settings screen.
     pub fn label(self) -> &'static str {
         match self {
             Self::Immediately => "Immediately (0s)",
             Self::AfterSecs(30) => "30 seconds",
-            Self::AfterSecs(60) => "1 minute",
             Self::AfterSecs(300) => "5 minutes",
             Self::AfterSecs(_) => "1 minute",
             Self::Never => "Never",
         }
     }
 
-    /// Canonical value written to `settings.json`.
     pub fn stored_value(self) -> &'static str {
         match self {
             Self::Immediately => "0",
             Self::AfterSecs(30) => "30",
-            Self::AfterSecs(60) => "60",
             Self::AfterSecs(300) => "300",
             Self::AfterSecs(_) => "60",
             Self::Never => "never",
         }
     }
 
-    /// Cycle cleanly through all five presets.
     pub fn next(self) -> Self {
         match self {
             Self::Immediately => Self::AfterSecs(30),
@@ -151,7 +119,6 @@ impl PopToRootPolicy {
         }
     }
 
-    /// Whether the palette should automatically pop back to Root Search on `Shown`.
     pub fn should_reset(self, last_dismissed_at: Option<Instant>, now: Instant) -> bool {
         match self {
             Self::Immediately => true,
@@ -162,7 +129,6 @@ impl PopToRootPolicy {
     }
 }
 
-/// Application context shared with the native Direct2D palette.
 pub struct NativeContext {
     pub palette: Arc<PaletteState>,
     pub settings: Arc<WindowsSettings>,
@@ -232,12 +198,6 @@ pub(super) enum Mode {
     Settings,
 }
 
-/// Upper bound for decoded app/shell icon RGBA bitmaps kept resident in RAM.
-pub(super) const MAX_ICON_CACHE_ENTRIES: usize = 256;
-
-/// Unified bounded cache for asynchronously decoded Windows app/file icons.
-/// Keeping `entries` and `queued` under the same lock guarantees eviction clears
-/// both atomically so neither structure can grow unboundedly over long sessions.
 #[derive(Default)]
 pub(super) struct IconCache {
     pub(super) entries: HashMap<String, Option<Arc<IconBitmap>>>,
@@ -328,8 +288,20 @@ impl Shown {
         }
     }
 
-    /// Filter the active File Search view (indexed search or drilled folder)
-    /// without re-reading `std::fs::read_dir` on every keystroke.
+    pub(super) fn reset_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.query.clear();
+        self.selected = 0;
+        self.action_menu_open = false;
+    }
+
+    pub(super) fn dismiss(&mut self) {
+        self.visible = false;
+        self.last_dismissed_at = Some(Instant::now());
+        self.action_menu_open = false;
+        self.compact_expanded = false;
+    }
+
     pub(super) fn filtered_file_rows(
         &mut self,
         launcher: &LauncherState,
@@ -338,12 +310,10 @@ impl Shown {
         let filter = self.file_filter;
         let show_hidden = self.show_hidden_files;
         if let Some(dir) = self.file_dir.as_deref() {
-            let cache_hit =
-                self.file_dir_cache
-                    .as_ref()
-                    .is_some_and(|(cached_dir, cached_hidden, _, _)| {
-                        cached_dir == dir && *cached_hidden == show_hidden
-                    });
+            let cache_hit = self
+                .file_dir_cache
+                .as_ref()
+                .is_some_and(|(d, h, _, _)| d == dir && *h == show_hidden);
             if !cache_hit {
                 let entries = tc_files::list_directory(dir, show_hidden);
                 self.file_dir_cache =
@@ -352,8 +322,7 @@ impl Shown {
             let entries = self
                 .file_dir_cache
                 .as_ref()
-                .map(|(_, _, _, e)| e.as_slice())
-                .unwrap_or(&[]);
+                .map_or(&[][..], |(_, _, _, e)| e.as_slice());
             return filter_directory_entries(entries, query, filter);
         }
         let mut rows = launcher.file_screen_rows(query, filter);
@@ -363,23 +332,35 @@ impl Shown {
         rows
     }
 
-    /// Drop the cached directory listing if it is older than `ttl`, avoiding
-    /// repeated `read_dir` calls when background icon loads trigger `Refresh`.
     pub(super) fn invalidate_file_dir_cache_if_stale(&mut self, ttl: Duration) {
-        if let Some((_, _, loaded_at, _)) = self.file_dir_cache.as_ref() {
-            if loaded_at.elapsed() >= ttl {
-                self.file_dir_cache = None;
-            }
+        if self
+            .file_dir_cache
+            .as_ref()
+            .is_some_and(|(_, _, loaded_at, _)| loaded_at.elapsed() >= ttl)
+        {
+            self.file_dir_cache = None;
         }
     }
 
-    /// Non-blocking O(1) cache lookup. If an icon is not yet decoded, queues it
-    /// to the background `yal-icons` worker so the UI thread never stalls.
-    /// Takes `&self` (interior-mutable `IconCache`) so callers can borrow other
-    /// `Shown` slices (`rows`, `file_rows`, `clipboard_items`) without cloning.
     pub(super) fn lookup_or_queue_icon(&self, target: &str) -> Option<Arc<IconBitmap>> {
         lookup_or_queue_icon_in(&self.icons, self.icon_tx.as_ref(), target)
     }
+}
+
+pub(super) fn toast(kind: ToastKind, message: impl Into<String>) -> ToastModel {
+    ToastModel {
+        kind,
+        message: message.into(),
+    }
+}
+
+pub(super) fn update_with_toast(
+    mut model: Model,
+    kind: ToastKind,
+    message: impl Into<String>,
+) -> PaletteReply {
+    model.toast = Some(toast(kind, message));
+    PaletteReply::Update(model)
 }
 
 pub(super) fn lookup_or_queue_icon_in(
@@ -438,12 +419,8 @@ pub(super) fn lookup_clipboard_thumb_in(
     Some(entry)
 }
 
-pub(super) fn lock_or_recover<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    lock.lock().unwrap_or_else(|err| err.into_inner())
-}
-
 pub(super) fn lock_shown(lock: &Arc<Mutex<Shown>>) -> std::sync::MutexGuard<'_, Shown> {
-    lock.lock().unwrap_or_else(|err| err.into_inner())
+    lock_or_recover(lock)
 }
 
 pub(super) fn spawn_icon_worker(
@@ -464,11 +441,7 @@ pub(super) fn spawn_icon_worker(
                 }
                 let mut decoded_any = false;
                 for target in batch {
-                    let already = icons
-                        .lock()
-                        .ok()
-                        .is_some_and(|cache| cache.entries.contains_key(&target));
-                    if already {
+                    if lock_or_recover(&icons).entries.contains_key(&target) {
                         continue;
                     }
                     let extracted = tc_platform_win::extract_icon(&target).map(|img| {
@@ -478,19 +451,14 @@ pub(super) fn spawn_icon_worker(
                             premultiplied_rgba: img.premultiplied_rgba,
                         })
                     });
-                    if extracted.is_some() {
-                        decoded_any = true;
-                    }
-                    if let Ok(mut cache) = icons.lock() {
-                        cache.clear_if_full();
-                        cache.entries.insert(target, extracted);
-                    }
+                    decoded_any |= extracted.is_some();
+                    let mut cache = lock_or_recover(&icons);
+                    cache.clear_if_full();
+                    cache.entries.insert(target, extracted);
                 }
                 if decoded_any {
-                    if let Ok(guard) = handle_slot.lock() {
-                        if let Some(handle) = *guard {
-                            tc_ui::post_refresh(handle);
-                        }
+                    if let Some(handle) = *lock_or_recover(&handle_slot) {
+                        tc_ui::post_refresh(handle);
                     }
                 }
             }

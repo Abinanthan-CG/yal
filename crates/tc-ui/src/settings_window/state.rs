@@ -4,6 +4,7 @@
 //! Both Direct2D painting (`renderer.rs`) and Win32 mouse/keyboard hit-testing (`mod.rs`)
 //! consume the exact `ContentLayout` built here so visuals and interactions stay 1:1 aligned.
 
+pub use crate::d2d_shared::DipRect;
 use crate::model::ToastKind;
 use crate::theme::{Theme, ThemePreset};
 
@@ -16,56 +17,6 @@ pub const SIDEBAR_WIDTH_DIP: f32 = 218.0;
 pub const TITLEBAR_HEIGHT_DIP: f32 = 42.0;
 /// Width of the top-right native close button (`×`).
 pub const CLOSE_BTN_WIDTH_DIP: f32 = 46.0;
-
-/// Simple DIP rectangle shared by layout, paint, and hit-testing.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DipRect {
-    pub left: f32,
-    pub top: f32,
-    pub right: f32,
-    pub bottom: f32,
-}
-
-impl DipRect {
-    pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
-        Self {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-
-    pub const fn xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        }
-    }
-
-    pub fn width(self) -> f32 {
-        (self.right - self.left).max(0.0)
-    }
-
-    pub fn height(self) -> f32 {
-        (self.bottom - self.top).max(0.0)
-    }
-
-    pub fn contains(self, x: f32, y: f32) -> bool {
-        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
-    }
-
-    pub fn translated_y(self, dy: f32) -> Self {
-        Self {
-            left: self.left,
-            top: self.top + dy,
-            right: self.right,
-            bottom: self.bottom + dy,
-        }
-    }
-}
 
 /// Top-level categories shown in the left Settings sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -123,7 +74,6 @@ pub struct ActionHotkeyEntry {
 /// Complete snapshot of all YAL settings rendered inside `SettingsWindow`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsSnapshot {
-    // General
     pub system_dark: bool,
     pub theme_preset: ThemePreset,
     pub appearance: String,
@@ -132,33 +82,23 @@ pub struct SettingsSnapshot {
     pub escape_behaviour: String,
     pub animations: bool,
     pub has_custom_position: bool,
-
-    // Hotkeys
     pub launcher_hotkey: String,
     pub hyperkey_enabled: bool,
     pub action_hotkeys: Vec<ActionHotkeyEntry>,
-
-    // Features
     pub snippets_auto_expand: bool,
     pub window_management: bool,
     pub file_search_enabled: bool,
     pub file_search_show: bool,
-
-    // OCR & Color
     pub ocr_engine_neural: bool,
     pub ocr_engine_status: String,
     pub ocr_language: String,
     pub ocr_mode_smart: bool,
     pub color_format: String,
-
-    // Screen Translate
     pub translate_target: String,
     pub translate_provider: String,
     pub translate_api_key_configured: bool,
     pub translate_openai_url: String,
     pub translate_openai_model: String,
-
-    // About
     pub version: String,
 }
 
@@ -212,29 +152,24 @@ pub enum SettingsEvent {
     CycleEscapeBehaviour,
     ToggleAnimations,
     ResetWindowPosition,
-
     SetLauncherPreset(String),
     StartHotkeyCapture(SettingsRecordingTarget),
     CancelHotkeyCapture,
     ClearCommandHotkey(String),
     ToggleHyperkey,
-
     ToggleSnippetsAutoExpand,
     ToggleWindowManagement,
     ToggleFileSearchEnabled,
     ToggleFileSearchShow,
-
     SetOcrEngineNeural(bool),
     CycleOcrLanguage,
     SetOcrModeSmart(bool),
     SetColorFormat(String),
-
     CycleTranslateTarget,
     SetTranslateProvider(String),
     SaveTranslateApiKey(String),
     ClearTranslateApiKey,
     SaveTranslateOpenAi { url: String, model: String },
-
     ExportBackup,
     ImportBackup,
     ReplayWelcomeGuide,
@@ -267,9 +202,7 @@ pub enum SettingsHitTarget {
     ThemeCard(ThemePreset),
     WindowModeCard(bool),
     Action(SettingsEvent),
-    /// Save button next to the inline DPAPI API key input (reads `EDIT` control text).
     SaveApiKeyButton,
-    /// Save button next to the inline OpenAI Endpoint/Model inputs (reads `EDIT` text).
     SaveOpenAiButton,
 }
 
@@ -462,7 +395,7 @@ impl SettingsViewState {
         let vp = Self::viewport_rect();
         let pad_x = 24.0_f32;
         let content_x = vp.left + pad_x;
-        let content_w = vp.width() - pad_x * 2.0 - 8.0; // leave 8px breathing room for overlay scrollbar
+        let content_w = vp.width() - pad_x * 2.0 - 8.0;
         let trimmed = self.search_query.trim();
         let q: std::borrow::Cow<'_, str> = if trimmed.is_empty()
             || (trimmed.is_ascii() && !trimmed.bytes().any(|b| b.is_ascii_uppercase()))
@@ -494,43 +427,46 @@ impl SettingsViewState {
 
         let show_cat = |cat: SettingsCategory| -> bool { q_ref.is_empty() && self.category == cat };
         let searching = !q_ref.is_empty();
+        let show_row = |cat: SettingsCategory, kw: &str| -> bool {
+            show_cat(cat) || (searching && matches_query(kw))
+        };
 
         // ---------------- 1. GENERAL ----------------
-        if show_cat(SettingsCategory::General)
-            || (searching && matches_query("theme preset obsidian porcelain nordic ember midnight rose mist glacier amber dusk color palette dark light appearance"))
-        {
+        if show_row(
+            SettingsCategory::General,
+            "theme preset obsidian porcelain nordic ember midnight rose mist glacier amber dusk color palette dark light appearance",
+        ) {
             push_section(&mut out, content_x, content_w, &mut y, "Theme Preset");
             let cols = 3usize;
-            let gap = 10.0_f32;
-            let inner_pad = 12.0_f32;
+            let (gap, inner_pad, card_h) = (10.0_f32, 12.0_f32, 68.0_f32);
             let card_w = (content_w - inner_pad * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32;
-            let card_h = 68.0_f32;
             let rows_n = ThemePreset::ALL.len().div_ceil(cols);
             let grid_h = inner_pad * 2.0 + rows_n as f32 * card_h + (rows_n - 1) as f32 * gap;
             let card_rect = DipRect::xywh(content_x, y, content_w, grid_h);
             let mut cards = Vec::with_capacity(ThemePreset::ALL.len());
             for (idx, &preset) in ThemePreset::ALL.iter().enumerate() {
-                let r = idx / cols;
-                let c = idx % cols;
-                let cx = content_x + inner_pad + c as f32 * (card_w + gap);
-                let cy = y + inner_pad + r as f32 * (card_h + gap);
-                let cr = DipRect::xywh(cx, cy, card_w, card_h);
-                let active = self.snapshot.theme_preset == preset;
-                cards.push((preset, cr, active));
+                let (r, c) = (idx / cols, idx % cols);
+                let cr = DipRect::xywh(
+                    content_x + inner_pad + c as f32 * (card_w + gap),
+                    y + inner_pad + r as f32 * (card_h + gap),
+                    card_w,
+                    card_h,
+                );
+                cards.push((preset, cr, self.snapshot.theme_preset == preset));
                 out.hits.push((cr, SettingsHitTarget::ThemeCard(preset)));
             }
             out.blocks.push(SettingsBlock::ThemeSwatchGrid { card_rect, cards });
             y += grid_h + 16.0;
         }
 
-        if show_cat(SettingsCategory::General)
-            || (searching && matches_query("window mode compact expanded search bar list"))
-        {
+        if show_row(
+            SettingsCategory::General,
+            "window mode compact expanded search bar list",
+        ) {
             push_section(&mut out, content_x, content_w, &mut y, "Window Mode");
             let card_h = 118.0_f32;
             let card_rect = DipRect::xywh(content_x, y, content_w, card_h);
-            let tile_w = 160.0_f32;
-            let tile_h = 92.0_f32;
+            let (tile_w, tile_h) = (160.0_f32, 92.0_f32);
             let compact_rect = DipRect::xywh(content_x + 16.0, y + 13.0, tile_w, tile_h);
             let expanded_rect =
                 DipRect::xywh(content_x + 16.0 + tile_w + 16.0, y + 13.0, tile_w, tile_h);
@@ -547,156 +483,152 @@ impl SettingsViewState {
             y += card_h + 16.0;
         }
 
-        // General behavior grouped card
         {
             let mut rows = Vec::new();
-            if show_cat(SettingsCategory::General)
-                || (searching && matches_query("appearance system dark light color mode"))
-            {
-                rows.push(RowSpec::Segmented {
-                    title: "Appearance".to_string(),
-                    subtitle: "Used when Theme Preset is set to Auto (System)".to_string(),
-                    options: vec![
-                        (
-                            "System".into(),
-                            SettingsEvent::SetAppearance("System".into()),
-                        ),
-                        ("Dark".into(), SettingsEvent::SetAppearance("Dark".into())),
-                        ("Light".into(), SettingsEvent::SetAppearance("Light".into())),
+            if show_row(
+                SettingsCategory::General,
+                "appearance system dark light color mode",
+            ) {
+                rows.push(RowSpec::segmented(
+                    "Appearance",
+                    "Used when Theme Preset is set to Auto (System)",
+                    &self.snapshot.appearance,
+                    &[
+                        ("System", SettingsEvent::SetAppearance("System".into())),
+                        ("Dark", SettingsEvent::SetAppearance("Dark".into())),
+                        ("Light", SettingsEvent::SetAppearance("Light".into())),
                     ],
-                    selected: self.snapshot.appearance.clone(),
-                });
+                ));
             }
-            if show_cat(SettingsCategory::General)
-                || (searching && matches_query("pop to root search reset timeout immediately"))
-            {
-                let cur = pop_to_root_short(&self.snapshot.pop_to_root);
-                rows.push(RowSpec::Segmented {
-                    title: "Pop to Root Search".to_string(),
-                    subtitle: "Reset back to Root Search after hiding YAL".to_string(),
-                    options: vec![
-                        ("Now".into(), SettingsEvent::SetPopToRoot("0".into())),
-                        ("30s".into(), SettingsEvent::SetPopToRoot("30".into())),
-                        ("1m".into(), SettingsEvent::SetPopToRoot("60".into())),
-                        ("5m".into(), SettingsEvent::SetPopToRoot("300".into())),
-                        ("Never".into(), SettingsEvent::SetPopToRoot("never".into())),
+            if show_row(
+                SettingsCategory::General,
+                "pop to root search reset timeout immediately",
+            ) {
+                rows.push(RowSpec::segmented(
+                    "Pop to Root Search",
+                    "Reset back to Root Search after hiding YAL",
+                    pop_to_root_short(&self.snapshot.pop_to_root),
+                    &[
+                        ("Now", SettingsEvent::SetPopToRoot("0".into())),
+                        ("30s", SettingsEvent::SetPopToRoot("30".into())),
+                        ("1m", SettingsEvent::SetPopToRoot("60".into())),
+                        ("5m", SettingsEvent::SetPopToRoot("300".into())),
+                        ("Never", SettingsEvent::SetPopToRoot("never".into())),
                     ],
-                    selected: cur.to_string(),
-                });
+                ));
             }
-            if show_cat(SettingsCategory::General)
-                || (searching && matches_query("escape key behaviour esc hide clear"))
-            {
-                rows.push(RowSpec::Pill {
-                    title: "Escape Key".to_string(),
-                    subtitle: "Action taken when pressing Esc inside the palette".to_string(),
-                    label: self.snapshot.escape_behaviour.clone(),
-                    primary: false,
-                    destructive: false,
-                    event: SettingsEvent::CycleEscapeBehaviour,
-                });
+            if show_row(
+                SettingsCategory::General,
+                "escape key behaviour esc hide clear",
+            ) {
+                rows.push(RowSpec::pill(
+                    "Escape Key",
+                    "Action taken when pressing Esc inside the palette",
+                    &self.snapshot.escape_behaviour,
+                    false,
+                    SettingsEvent::CycleEscapeBehaviour,
+                ));
             }
-            if show_cat(SettingsCategory::General)
-                || (searching && matches_query("animations motion transitions"))
-            {
-                rows.push(RowSpec::Toggle {
-                    title: "Animations".to_string(),
-                    subtitle: "Smooth motion and subtle visual transitions".to_string(),
-                    on: self.snapshot.animations,
-                    event: SettingsEvent::ToggleAnimations,
-                });
+            if show_row(SettingsCategory::General, "animations motion transitions") {
+                rows.push(RowSpec::toggle(
+                    "Animations",
+                    "Smooth motion and subtle visual transitions",
+                    self.snapshot.animations,
+                    SettingsEvent::ToggleAnimations,
+                ));
             }
-            if show_cat(SettingsCategory::General)
-                || (searching && matches_query("window position reset center drag"))
-            {
-                rows.push(RowSpec::Pill {
-                    title: "Window Position".to_string(),
-                    subtitle: if self.snapshot.has_custom_position {
-                        "Custom dragged position saved — click to re-center".to_string()
+            if show_row(
+                SettingsCategory::General,
+                "window position reset center drag",
+            ) {
+                let custom = self.snapshot.has_custom_position;
+                rows.push(RowSpec::pill(
+                    "Window Position",
+                    if custom {
+                        "Custom dragged position saved — click to re-center"
                     } else {
-                        "Centered on the active monitor".to_string()
+                        "Centered on the active monitor"
                     },
-                    label: if self.snapshot.has_custom_position {
-                        "Reset to Center".to_string()
+                    if custom {
+                        "Reset to Center"
                     } else {
-                        "Centered".to_string()
+                        "Centered"
                     },
-                    primary: self.snapshot.has_custom_position,
-                    destructive: false,
-                    event: SettingsEvent::ResetWindowPosition,
-                });
+                    custom,
+                    SettingsEvent::ResetWindowPosition,
+                ));
             }
-            if !rows.is_empty() {
-                push_section(&mut out, content_x, content_w, &mut y, "Behavior & Window");
-                push_card(&mut out, content_x, content_w, &mut y, rows);
-            }
+            push_section_card_if_nonempty(
+                &mut out,
+                content_x,
+                content_w,
+                &mut y,
+                "Behavior & Window",
+                rows,
+            );
         }
 
         // ---------------- 2. HOTKEYS ----------------
         {
             let mut rows = Vec::new();
-            if show_cat(SettingsCategory::Hotkeys)
-                || (searching
-                    && matches_query("launcher hotkey shortcut record global alt+space ctrl+space"))
-            {
+            if show_row(
+                SettingsCategory::Hotkeys,
+                "launcher hotkey shortcut record global alt+space ctrl+space",
+            ) {
                 let is_rec = matches!(self.recording, Some(SettingsRecordingTarget::Launcher));
-                rows.push(RowSpec::Hotkey {
-                    title: "Launcher Hotkey".to_string(),
-                    subtitle: "Click to record any key chord or double-tap modifier".to_string(),
-                    shortcut: self.snapshot.launcher_hotkey.clone(),
-                    recording: is_rec,
-                    record_target: SettingsRecordingTarget::Launcher,
-                    clear_entry_id: None,
-                });
-                rows.push(RowSpec::Segmented {
-                    title: "Quick Presets".to_string(),
-                    subtitle: "One-click built-in launcher activation shortcuts".to_string(),
-                    options: vec![
+                rows.push(RowSpec::hotkey(
+                    "Launcher Hotkey",
+                    "Click to record any key chord or double-tap modifier",
+                    &self.snapshot.launcher_hotkey,
+                    is_rec,
+                    SettingsRecordingTarget::Launcher,
+                    None,
+                ));
+                let sel_preset = match self.snapshot.launcher_hotkey.as_str() {
+                    "Double Ctrl" => "2× Ctrl",
+                    "Double Alt" => "2× Alt",
+                    other => other,
+                };
+                rows.push(RowSpec::segmented(
+                    "Quick Presets",
+                    "One-click built-in launcher activation shortcuts",
+                    sel_preset,
+                    &[
                         (
-                            "Alt+Space".into(),
+                            "Alt+Space",
                             SettingsEvent::SetLauncherPreset("Alt+Space".into()),
                         ),
                         (
-                            "Ctrl+Space".into(),
+                            "Ctrl+Space",
                             SettingsEvent::SetLauncherPreset("Ctrl+Space".into()),
                         ),
                         (
-                            "2× Ctrl".into(),
+                            "2× Ctrl",
                             SettingsEvent::SetLauncherPreset("Double Ctrl".into()),
                         ),
                         (
-                            "2× Alt".into(),
+                            "2× Alt",
                             SettingsEvent::SetLauncherPreset("Double Alt".into()),
                         ),
                     ],
-                    selected: match self.snapshot.launcher_hotkey.as_str() {
-                        "Double Ctrl" => "2× Ctrl".to_string(),
-                        "Double Alt" => "2× Alt".to_string(),
-                        other => other.to_string(),
-                    },
-                });
+                ));
             }
-            if show_cat(SettingsCategory::Hotkeys)
-                || (searching && matches_query("capslock hyperkey modifier"))
-            {
-                rows.push(RowSpec::Toggle {
-                    title: "CapsLock Hyperkey".to_string(),
-                    subtitle: "Hold CapsLock as Ctrl+Alt+Shift+Win for conflict-free shortcuts"
-                        .to_string(),
-                    on: self.snapshot.hyperkey_enabled,
-                    event: SettingsEvent::ToggleHyperkey,
-                });
+            if show_row(SettingsCategory::Hotkeys, "capslock hyperkey modifier") {
+                rows.push(RowSpec::toggle(
+                    "CapsLock Hyperkey",
+                    "Hold CapsLock as Ctrl+Alt+Shift+Win for conflict-free shortcuts",
+                    self.snapshot.hyperkey_enabled,
+                    SettingsEvent::ToggleHyperkey,
+                ));
             }
-            if !rows.is_empty() {
-                push_section(
-                    &mut out,
-                    content_x,
-                    content_w,
-                    &mut y,
-                    "Global Launcher Hotkey",
-                );
-                push_card(&mut out, content_x, content_w, &mut y, rows);
-            }
+            push_section_card_if_nonempty(
+                &mut out,
+                content_x,
+                content_w,
+                &mut y,
+                "Global Launcher Hotkey",
+                rows,
+            );
         }
 
         {
@@ -726,233 +658,217 @@ impl SettingsViewState {
                             if entry_id == &entry.entry_id
                     );
                     let has_key = !entry.shortcut.is_empty() && entry.shortcut != "Not Set";
-                    rows.push(RowSpec::Hotkey {
-                        title: entry.label.clone(),
-                        subtitle: "Click shortcut badge to record · click × to clear".to_string(),
-                        shortcut: entry.shortcut.clone(),
-                        recording: is_rec,
-                        record_target: SettingsRecordingTarget::Command {
+                    rows.push(RowSpec::hotkey(
+                        &entry.label,
+                        "Click shortcut badge to record · click × to clear",
+                        &entry.shortcut,
+                        is_rec,
+                        SettingsRecordingTarget::Command {
                             entry_id: entry.entry_id.clone(),
                             label: entry.label.clone(),
                         },
-                        clear_entry_id: if has_key {
-                            Some(entry.entry_id.clone())
-                        } else {
-                            None
-                        },
-                    });
+                        has_key.then(|| entry.entry_id.clone()),
+                    ));
                 }
             }
-            if !rows.is_empty() {
-                push_section(&mut out, content_x, content_w, &mut y, "Action Hotkeys");
-                push_card(&mut out, content_x, content_w, &mut y, rows);
-            }
+            push_section_card_if_nonempty(
+                &mut out,
+                content_x,
+                content_w,
+                &mut y,
+                "Action Hotkeys",
+                rows,
+            );
         }
 
         // ---------------- 3. FEATURES ----------------
         {
             let mut rows = Vec::new();
-            if show_cat(SettingsCategory::Features)
-                || (searching && matches_query("auto-expand snippets keyword text expansion"))
-            {
-                rows.push(RowSpec::Toggle {
-                    title: "Auto-Expand Snippets".to_string(),
-                    subtitle: "Expand saved snippet keywords automatically as you type".to_string(),
-                    on: self.snapshot.snippets_auto_expand,
-                    event: SettingsEvent::ToggleSnippetsAutoExpand,
-                });
+            for (kw, title, sub, on, ev) in [
+                (
+                    "auto-expand snippets keyword text expansion",
+                    "Auto-Expand Snippets",
+                    "Expand saved snippet keywords automatically as you type",
+                    self.snapshot.snippets_auto_expand,
+                    SettingsEvent::ToggleSnippetsAutoExpand,
+                ),
+                (
+                    "window management snap halves quarters maximize",
+                    "Window Management",
+                    "Include window snapping and display layout commands in Launcher",
+                    self.snapshot.window_management,
+                    SettingsEvent::ToggleWindowManagement,
+                ),
+                (
+                    "file search indexing background watcher folders",
+                    "File Search Indexing",
+                    "Index user project & document folders live in the background",
+                    self.snapshot.file_search_enabled,
+                    SettingsEvent::ToggleFileSearchEnabled,
+                ),
+                (
+                    "show files in launcher root search",
+                    "Show Files in Launcher",
+                    "Include indexed local files directly inside Root Search results",
+                    self.snapshot.file_search_show,
+                    SettingsEvent::ToggleFileSearchShow,
+                ),
+            ] {
+                if show_row(SettingsCategory::Features, kw) {
+                    rows.push(RowSpec::toggle(title, sub, on, ev));
+                }
             }
-            if show_cat(SettingsCategory::Features)
-                || (searching && matches_query("window management snap halves quarters maximize"))
-            {
-                rows.push(RowSpec::Toggle {
-                    title: "Window Management".to_string(),
-                    subtitle: "Include window snapping and display layout commands in Launcher"
-                        .to_string(),
-                    on: self.snapshot.window_management,
-                    event: SettingsEvent::ToggleWindowManagement,
-                });
-            }
-            if show_cat(SettingsCategory::Features)
-                || (searching && matches_query("file search indexing background watcher folders"))
-            {
-                rows.push(RowSpec::Toggle {
-                    title: "File Search Indexing".to_string(),
-                    subtitle: "Index user project & document folders live in the background"
-                        .to_string(),
-                    on: self.snapshot.file_search_enabled,
-                    event: SettingsEvent::ToggleFileSearchEnabled,
-                });
-            }
-            if show_cat(SettingsCategory::Features)
-                || (searching && matches_query("show files in launcher root search"))
-            {
-                rows.push(RowSpec::Toggle {
-                    title: "Show Files in Launcher".to_string(),
-                    subtitle: "Include indexed local files directly inside Root Search results"
-                        .to_string(),
-                    on: self.snapshot.file_search_show,
-                    event: SettingsEvent::ToggleFileSearchShow,
-                });
-            }
-            if !rows.is_empty() {
-                push_section(&mut out, content_x, content_w, &mut y, "Core Modules");
-                push_card(&mut out, content_x, content_w, &mut y, rows);
-            }
+            push_section_card_if_nonempty(
+                &mut out,
+                content_x,
+                content_w,
+                &mut y,
+                "Core Modules",
+                rows,
+            );
         }
 
         // ---------------- 4. OCR & COLOR PICKER ----------------
         {
             let mut rows = Vec::new();
-            if show_cat(SettingsCategory::OcrColor)
-                || (searching
-                    && matches_query("ocr engine pp-ocrv6 neural windows winrt text recognition"))
-            {
-                rows.push(RowSpec::Segmented {
-                    title: "OCR Engine".to_string(),
-                    subtitle: format!(
+            if show_row(
+                SettingsCategory::OcrColor,
+                "ocr engine pp-ocrv6 neural windows winrt text recognition",
+            ) {
+                rows.push(RowSpec::segmented(
+                    "OCR Engine",
+                    &format!(
                         "Active: {} · Pure-Rust PP-OCRv6 Small (50 langs) or Windows WinRT",
                         self.snapshot.ocr_engine_status
                     ),
-                    options: vec![
-                        ("PP-OCRv6".into(), SettingsEvent::SetOcrEngineNeural(true)),
-                        ("Windows".into(), SettingsEvent::SetOcrEngineNeural(false)),
-                    ],
-                    selected: if self.snapshot.ocr_engine_neural {
-                        "PP-OCRv6".to_string()
+                    if self.snapshot.ocr_engine_neural {
+                        "PP-OCRv6"
                     } else {
-                        "Windows".to_string()
+                        "Windows"
                     },
-                });
-            }
-            if show_cat(SettingsCategory::OcrColor)
-                || (searching && matches_query("ocr formatting mode smart normcap raw line breaks"))
-            {
-                rows.push(RowSpec::Segmented {
-                    title: "OCR Formatting Mode".to_string(),
-                    subtitle: "Smart reflows wrapped paragraphs; Raw keeps exact line breaks"
-                        .to_string(),
-                    options: vec![
-                        ("Smart".into(), SettingsEvent::SetOcrModeSmart(true)),
-                        ("Raw".into(), SettingsEvent::SetOcrModeSmart(false)),
+                    &[
+                        ("PP-OCRv6", SettingsEvent::SetOcrEngineNeural(true)),
+                        ("Windows", SettingsEvent::SetOcrEngineNeural(false)),
                     ],
-                    selected: if self.snapshot.ocr_mode_smart {
-                        "Smart".to_string()
+                ));
+            }
+            if show_row(
+                SettingsCategory::OcrColor,
+                "ocr formatting mode smart normcap raw line breaks",
+            ) {
+                rows.push(RowSpec::segmented(
+                    "OCR Formatting Mode",
+                    "Smart reflows wrapped paragraphs; Raw keeps exact line breaks",
+                    if self.snapshot.ocr_mode_smart {
+                        "Smart"
                     } else {
-                        "Raw".to_string()
+                        "Raw"
                     },
-                });
+                    &[
+                        ("Smart", SettingsEvent::SetOcrModeSmart(true)),
+                        ("Raw", SettingsEvent::SetOcrModeSmart(false)),
+                    ],
+                ));
             }
-            if show_cat(SettingsCategory::OcrColor)
-                || (searching && matches_query("ocr language pack winrt auto system"))
-            {
-                rows.push(RowSpec::Pill {
-                    title: "Windows OCR Language".to_string(),
-                    subtitle: "Installed Windows OCR language pack used for WinRT fallback"
-                        .to_string(),
-                    label: self.snapshot.ocr_language.clone(),
-                    primary: false,
-                    destructive: false,
-                    event: SettingsEvent::CycleOcrLanguage,
-                });
+            if show_row(
+                SettingsCategory::OcrColor,
+                "ocr language pack winrt auto system",
+            ) {
+                rows.push(RowSpec::pill(
+                    "Windows OCR Language",
+                    "Installed Windows OCR language pack used for WinRT fallback",
+                    &self.snapshot.ocr_language,
+                    false,
+                    SettingsEvent::CycleOcrLanguage,
+                ));
             }
-            if !rows.is_empty() {
-                push_section(
-                    &mut out,
-                    content_x,
-                    content_w,
-                    &mut y,
-                    "Text Recognition (OCR)",
-                );
-                push_card(&mut out, content_x, content_w, &mut y, rows);
-            }
+            push_section_card_if_nonempty(
+                &mut out,
+                content_x,
+                content_w,
+                &mut y,
+                "Text Recognition (OCR)",
+                rows,
+            );
         }
 
-        {
-            let mut rows = Vec::new();
-            if show_cat(SettingsCategory::OcrColor)
-                || (searching && matches_query("color picker format hex rgb hsl oklch"))
-            {
-                rows.push(RowSpec::Segmented {
-                    title: "Default Color Format".to_string(),
-                    subtitle: "Notation copied automatically when picking colors from screen"
-                        .to_string(),
-                    options: vec![
-                        ("HEX".into(), SettingsEvent::SetColorFormat("HEX".into())),
-                        ("RGB".into(), SettingsEvent::SetColorFormat("RGB".into())),
-                        ("HSL".into(), SettingsEvent::SetColorFormat("HSL".into())),
-                        (
-                            "OKLCH".into(),
-                            SettingsEvent::SetColorFormat("OKLCH".into()),
-                        ),
+        if show_row(
+            SettingsCategory::OcrColor,
+            "color picker format hex rgb hsl oklch",
+        ) {
+            push_section(&mut out, content_x, content_w, &mut y, "Color Picker");
+            push_card(
+                &mut out,
+                content_x,
+                content_w,
+                &mut y,
+                vec![RowSpec::segmented(
+                    "Default Color Format",
+                    "Notation copied automatically when picking colors from screen",
+                    &self.snapshot.color_format,
+                    &[
+                        ("HEX", SettingsEvent::SetColorFormat("HEX".into())),
+                        ("RGB", SettingsEvent::SetColorFormat("RGB".into())),
+                        ("HSL", SettingsEvent::SetColorFormat("HSL".into())),
+                        ("OKLCH", SettingsEvent::SetColorFormat("OKLCH".into())),
                     ],
-                    selected: self.snapshot.color_format.clone(),
-                });
-            }
-            if !rows.is_empty() {
-                push_section(&mut out, content_x, content_w, &mut y, "Color Picker");
-                push_card(&mut out, content_x, content_w, &mut y, rows);
-            }
+                )],
+            );
         }
 
         // ---------------- 5. SCREEN TRANSLATE ----------------
         {
             let mut rows = Vec::new();
-            if show_cat(SettingsCategory::Translate)
-                || (searching && matches_query("translate target language lens screen translation"))
-            {
-                rows.push(RowSpec::Pill {
-                    title: "Target Language".to_string(),
-                    subtitle: "Default Lens translation target (Tab switches live on overlay)"
-                        .to_string(),
-                    label: self.snapshot.translate_target.clone(),
-                    primary: false,
-                    destructive: false,
-                    event: SettingsEvent::CycleTranslateTarget,
-                });
+            if show_row(
+                SettingsCategory::Translate,
+                "translate target language lens screen translation",
+            ) {
+                rows.push(RowSpec::pill(
+                    "Target Language",
+                    "Default Lens translation target (Tab switches live on overlay)",
+                    &self.snapshot.translate_target,
+                    false,
+                    SettingsEvent::CycleTranslateTarget,
+                ));
             }
-            if show_cat(SettingsCategory::Translate)
-                || (searching && matches_query("translate provider google deepl openai ollama"))
-            {
-                let cur_prov = short_provider_label(&self.snapshot.translate_provider);
-                rows.push(RowSpec::Segmented {
-                    title: "Translation Provider".to_string(),
-                    subtitle: "Google works free with zero setup; DeepL & OpenAI support BYOK"
-                        .to_string(),
-                    options: vec![
+            if show_row(
+                SettingsCategory::Translate,
+                "translate provider google deepl openai ollama",
+            ) {
+                rows.push(RowSpec::segmented(
+                    "Translation Provider",
+                    "Google works free with zero setup; DeepL & OpenAI support BYOK",
+                    short_provider_label(&self.snapshot.translate_provider),
+                    &[
                         (
-                            "Google".into(),
+                            "Google",
                             SettingsEvent::SetTranslateProvider("google".into()),
                         ),
+                        ("DeepL", SettingsEvent::SetTranslateProvider("deepl".into())),
                         (
-                            "DeepL".into(),
-                            SettingsEvent::SetTranslateProvider("deepl".into()),
-                        ),
-                        (
-                            "OpenAI".into(),
+                            "OpenAI",
                             SettingsEvent::SetTranslateProvider("openai".into()),
                         ),
                     ],
-                    selected: cur_prov.to_string(),
-                });
+                ));
             }
-            if !rows.is_empty() {
-                push_section(
-                    &mut out,
-                    content_x,
-                    content_w,
-                    &mut y,
-                    "Screen Translate (Lens)",
-                );
-                push_card(&mut out, content_x, content_w, &mut y, rows);
-            }
+            push_section_card_if_nonempty(
+                &mut out,
+                content_x,
+                content_w,
+                &mut y,
+                "Screen Translate (Lens)",
+                rows,
+            );
         }
 
         let is_deepl = self.snapshot.translate_provider.contains("DeepL");
         let is_openai = self.snapshot.translate_provider.contains("OpenAI");
         if (is_deepl || is_openai)
-            && (show_cat(SettingsCategory::Translate)
-                || (searching && matches_query("api key dpapi deepl openai endpoint url model")))
+            && show_row(
+                SettingsCategory::Translate,
+                "api key dpapi deepl openai endpoint url model",
+            )
         {
             push_section(
                 &mut out,
@@ -964,150 +880,78 @@ impl SettingsViewState {
             let mut input_rows = Vec::new();
             let mut card_y = y;
 
-            // Row 1: Masked API Key input + Save + Clear
-            let key_row_h = 84.0_f32;
-            let key_row_rect = DipRect::xywh(content_x, card_y, content_w, key_row_h);
-            let btn_h = 28.0_f32;
-            let input_y = card_y + 44.0;
-            let clear_w = 64.0_f32;
-            let save_w = 78.0_f32;
-            let clear_rect = DipRect::xywh(
-                content_x + content_w - 14.0 - clear_w,
-                input_y,
-                clear_w,
-                btn_h,
-            );
-            let save_rect = DipRect::xywh(clear_rect.left - 8.0 - save_w, input_y, save_w, btn_h);
-            let edit_rect = DipRect::new(
-                content_x + 14.0,
-                input_y,
-                (save_rect.left - 10.0).max(content_x + 120.0),
-                input_y + btn_h,
-            );
-            let slot = InlineEditSlot {
-                kind: InlineEditSlotKind::TranslateApiKey,
-                rect: edit_rect,
-                masked: true,
-            };
-            out.edit_slots.push(slot);
-            out.hits
-                .push((save_rect, SettingsHitTarget::SaveApiKeyButton));
-            out.hits.push((
-                clear_rect,
-                SettingsHitTarget::Action(SettingsEvent::ClearTranslateApiKey),
-            ));
-            input_rows.push(InlineInputRow {
-                rect: key_row_rect,
-                title: if is_deepl {
-                    "DeepL API Key".to_string()
+            let badge = Some((
+                if self.snapshot.translate_api_key_configured {
+                    "Configured (DPAPI)".to_string()
                 } else {
-                    "OpenAI-Compatible API Key".to_string()
+                    "Not Set".to_string()
                 },
-                subtitle: "Encrypted per-user via Windows DPAPI (never written to settings.json or backups)"
-                    .to_string(),
-                status_badge: Some((
-                    if self.snapshot.translate_api_key_configured {
-                        "Configured (DPAPI)".to_string()
-                    } else {
-                        "Not Set".to_string()
-                    },
-                    self.snapshot.translate_api_key_configured,
-                )),
-                edit_slot: slot,
-                buttons: vec![
+                self.snapshot.translate_api_key_configured,
+            ));
+            push_inline_edit_row(
+                &mut out,
+                &mut input_rows,
+                (content_x, content_w, &mut card_y),
+                (84.0, 44.0),
+                if is_deepl {
+                    "DeepL API Key"
+                } else {
+                    "OpenAI-Compatible API Key"
+                },
+                "Encrypted per-user via Windows DPAPI (never written to settings.json or backups)",
+                badge,
+                (InlineEditSlotKind::TranslateApiKey, true),
+                &[
                     (
-                        "Save Key".to_string(),
-                        save_rect,
+                        "Save Key",
+                        78.0,
                         true,
                         false,
                         SettingsHitTarget::SaveApiKeyButton,
                     ),
                     (
-                        "Clear".to_string(),
-                        clear_rect,
+                        "Clear",
+                        64.0,
                         false,
                         true,
                         SettingsHitTarget::Action(SettingsEvent::ClearTranslateApiKey),
                     ),
                 ],
-            });
-            card_y += key_row_h;
+            );
 
             if is_openai {
-                // Row 2: Endpoint URL
-                let url_row_h = 78.0_f32;
-                let url_row_rect = DipRect::xywh(content_x, card_y, content_w, url_row_h);
-                let url_input_y = card_y + 40.0;
-                let url_edit_rect = DipRect::new(
-                    content_x + 14.0,
-                    url_input_y,
-                    content_x + content_w - 14.0,
-                    url_input_y + btn_h,
+                push_inline_edit_row(
+                    &mut out,
+                    &mut input_rows,
+                    (content_x, content_w, &mut card_y),
+                    (78.0, 40.0),
+                    "Endpoint Base URL",
+                    "HTTPS API endpoint or local loopback (e.g. http://127.0.0.1:11434/v1)",
+                    None,
+                    (InlineEditSlotKind::OpenAiUrl, false),
+                    &[],
                 );
-                let url_slot = InlineEditSlot {
-                    kind: InlineEditSlotKind::OpenAiUrl,
-                    rect: url_edit_rect,
-                    masked: false,
-                };
-                out.edit_slots.push(url_slot);
-                input_rows.push(InlineInputRow {
-                    rect: url_row_rect,
-                    title: "Endpoint Base URL".to_string(),
-                    subtitle:
-                        "HTTPS API endpoint or local loopback (e.g. http://127.0.0.1:11434/v1)"
-                            .to_string(),
-                    status_badge: None,
-                    edit_slot: url_slot,
-                    buttons: Vec::new(),
-                });
-                card_y += url_row_h;
-
-                // Row 3: Model + Save Endpoint button
-                let model_row_h = 80.0_f32;
-                let model_row_rect = DipRect::xywh(content_x, card_y, content_w, model_row_h);
-                let model_input_y = card_y + 40.0;
-                let save_ep_w = 116.0_f32;
-                let save_ep_rect = DipRect::xywh(
-                    content_x + content_w - 14.0 - save_ep_w,
-                    model_input_y,
-                    save_ep_w,
-                    btn_h,
-                );
-                let model_edit_rect = DipRect::new(
-                    content_x + 14.0,
-                    model_input_y,
-                    (save_ep_rect.left - 10.0).max(content_x + 120.0),
-                    model_input_y + btn_h,
-                );
-                let model_slot = InlineEditSlot {
-                    kind: InlineEditSlotKind::OpenAiModel,
-                    rect: model_edit_rect,
-                    masked: false,
-                };
-                out.edit_slots.push(model_slot);
-                out.hits
-                    .push((save_ep_rect, SettingsHitTarget::SaveOpenAiButton));
-                input_rows.push(InlineInputRow {
-                    rect: model_row_rect,
-                    title: "Model Name".to_string(),
-                    subtitle: "Chat-completions model identifier (e.g. gpt-4o-mini, llama3.2)"
-                        .to_string(),
-                    status_badge: None,
-                    edit_slot: model_slot,
-                    buttons: vec![(
-                        "Save Endpoint".to_string(),
-                        save_ep_rect,
+                push_inline_edit_row(
+                    &mut out,
+                    &mut input_rows,
+                    (content_x, content_w, &mut card_y),
+                    (80.0, 40.0),
+                    "Model Name",
+                    "Chat-completions model identifier (e.g. gpt-4o-mini, llama3.2)",
+                    None,
+                    (InlineEditSlotKind::OpenAiModel, false),
+                    &[(
+                        "Save Endpoint",
+                        116.0,
                         true,
                         false,
                         SettingsHitTarget::SaveOpenAiButton,
                     )],
-                });
-                card_y += model_row_h;
+                );
             }
 
-            let card_rect = DipRect::new(content_x, y, content_x + content_w, card_y);
             out.blocks.push(SettingsBlock::InlineInputCard {
-                card_rect,
+                card_rect: DipRect::new(content_x, y, content_x + content_w, card_y),
                 rows: input_rows,
             });
             y = card_y + 16.0;
@@ -1116,64 +960,51 @@ impl SettingsViewState {
         // ---------------- 6. DATA & ABOUT ----------------
         {
             let mut rows = Vec::new();
-            if show_cat(SettingsCategory::DataAbout)
-                || (searching && matches_query("export backup settings data archive"))
-            {
-                rows.push(RowSpec::Pill {
-                    title: "Export Backup".to_string(),
-                    subtitle:
-                        "Save settings, snippets, quicklinks, and notes (excludes DPAPI secrets)"
-                            .to_string(),
-                    label: "Export…".to_string(),
-                    primary: false,
-                    destructive: false,
-                    event: SettingsEvent::ExportBackup,
-                });
+            for (kw, title, sub, lbl, ev) in [
+                (
+                    "export backup settings data archive",
+                    "Export Backup",
+                    "Save settings, snippets, quicklinks, and notes (excludes DPAPI secrets)",
+                    "Export…",
+                    SettingsEvent::ExportBackup,
+                ),
+                (
+                    "import backup restore settings data",
+                    "Import Backup",
+                    "Restore a previously exported YAL backup file",
+                    "Import…",
+                    SettingsEvent::ImportBackup,
+                ),
+                (
+                    "welcome guide onboarding tour setup",
+                    "Welcome Guide",
+                    "Replay the 5-step interactive setup and shortcut tour",
+                    "Open Guide",
+                    SettingsEvent::ReplayWelcomeGuide,
+                ),
+            ] {
+                if show_row(SettingsCategory::DataAbout, kw) {
+                    rows.push(RowSpec::pill(title, sub, lbl, false, ev));
+                }
             }
-            if show_cat(SettingsCategory::DataAbout)
-                || (searching && matches_query("import backup restore settings data"))
-            {
-                rows.push(RowSpec::Pill {
-                    title: "Import Backup".to_string(),
-                    subtitle: "Restore a previously exported YAL backup file".to_string(),
-                    label: "Import…".to_string(),
-                    primary: false,
-                    destructive: false,
-                    event: SettingsEvent::ImportBackup,
-                });
-            }
-            if show_cat(SettingsCategory::DataAbout)
-                || (searching && matches_query("welcome guide onboarding tour setup"))
-            {
-                rows.push(RowSpec::Pill {
-                    title: "Welcome Guide".to_string(),
-                    subtitle: "Replay the 5-step interactive setup and shortcut tour".to_string(),
-                    label: "Open Guide".to_string(),
-                    primary: false,
-                    destructive: false,
-                    event: SettingsEvent::ReplayWelcomeGuide,
-                });
-            }
-            if !rows.is_empty() {
-                push_section(
-                    &mut out,
-                    content_x,
-                    content_w,
-                    &mut y,
-                    "Backup & Onboarding",
-                );
-                push_card(&mut out, content_x, content_w, &mut y, rows);
-            }
+            push_section_card_if_nonempty(
+                &mut out,
+                content_x,
+                content_w,
+                &mut y,
+                "Backup & Onboarding",
+                rows,
+            );
         }
 
-        if show_cat(SettingsCategory::DataAbout)
-            || (searching && matches_query("about yal version rust direct2d"))
-        {
+        if show_row(
+            SettingsCategory::DataAbout,
+            "about yal version rust direct2d",
+        ) {
             push_section(&mut out, content_x, content_w, &mut y, "About YAL");
             let card_h = 86.0_f32;
-            let card_rect = DipRect::xywh(content_x, y, content_w, card_h);
             out.blocks.push(SettingsBlock::AboutCard {
-                card_rect,
+                card_rect: DipRect::xywh(content_x, y, content_w, card_h),
                 version: self.snapshot.version.clone(),
             });
             y += card_h + 16.0;
@@ -1266,10 +1097,132 @@ enum RowSpec {
     },
 }
 
+impl RowSpec {
+    fn toggle(title: &str, subtitle: &str, on: bool, event: SettingsEvent) -> Self {
+        Self::Toggle {
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            on,
+            event,
+        }
+    }
+
+    fn pill(title: &str, subtitle: &str, label: &str, primary: bool, event: SettingsEvent) -> Self {
+        Self::Pill {
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            label: label.to_string(),
+            primary,
+            destructive: false,
+            event,
+        }
+    }
+
+    fn segmented(
+        title: &str,
+        subtitle: &str,
+        selected: &str,
+        options: &[(&str, SettingsEvent)],
+    ) -> Self {
+        Self::Segmented {
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            options: options
+                .iter()
+                .map(|(lbl, ev)| ((*lbl).to_string(), ev.clone()))
+                .collect(),
+            selected: selected.to_string(),
+        }
+    }
+
+    fn hotkey(
+        title: &str,
+        subtitle: &str,
+        shortcut: &str,
+        recording: bool,
+        record_target: SettingsRecordingTarget,
+        clear_entry_id: Option<String>,
+    ) -> Self {
+        Self::Hotkey {
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            shortcut: shortcut.to_string(),
+            recording,
+            record_target,
+            clear_entry_id,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_inline_edit_row(
+    out: &mut ContentLayout,
+    rows: &mut Vec<InlineInputRow>,
+    (content_x, content_w, card_y): (f32, f32, &mut f32),
+    (row_h, input_off_y): (f32, f32),
+    title: &str,
+    subtitle: &str,
+    status_badge: Option<(String, bool)>,
+    (kind, masked): (InlineEditSlotKind, bool),
+    btn_specs: &[(&str, f32, bool, bool, SettingsHitTarget)],
+) {
+    let row_rect = DipRect::xywh(content_x, *card_y, content_w, row_h);
+    let input_y = *card_y + input_off_y;
+    let btn_h = 28.0_f32;
+    let mut cur_right = content_x + content_w - 14.0;
+    let mut built_btns = Vec::with_capacity(btn_specs.len());
+    for (lbl, bw, primary, destructive, target) in btn_specs.iter().rev() {
+        let br = DipRect::xywh(cur_right - *bw, input_y, *bw, btn_h);
+        out.hits.push((br, target.clone()));
+        built_btns.push((
+            (*lbl).to_string(),
+            br,
+            *primary,
+            *destructive,
+            target.clone(),
+        ));
+        cur_right = br.left - 8.0;
+    }
+    built_btns.reverse();
+    let edit_right = if btn_specs.is_empty() {
+        content_x + content_w - 14.0
+    } else {
+        (cur_right - 2.0).max(content_x + 120.0)
+    };
+    let edit_slot = InlineEditSlot {
+        kind,
+        rect: DipRect::new(content_x + 14.0, input_y, edit_right, input_y + btn_h),
+        masked,
+    };
+    out.edit_slots.push(edit_slot);
+    rows.push(InlineInputRow {
+        rect: row_rect,
+        title: title.to_string(),
+        subtitle: subtitle.to_string(),
+        status_badge,
+        edit_slot,
+        buttons: built_btns,
+    });
+    *card_y += row_h;
+}
+
+fn push_section_card_if_nonempty(
+    out: &mut ContentLayout,
+    x: f32,
+    w: f32,
+    y: &mut f32,
+    section_title: &str,
+    rows: Vec<RowSpec>,
+) {
+    if !rows.is_empty() {
+        push_section(out, x, w, y, section_title);
+        push_card(out, x, w, y, rows);
+    }
+}
+
 fn push_section(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, title: &str) {
-    let rect = DipRect::xywh(x + 4.0, *y, w - 4.0, 22.0);
     out.blocks.push(SettingsBlock::SectionHeader {
-        rect,
+        rect: DipRect::xywh(x + 4.0, *y, w - 4.0, 22.0),
         title: title.to_string(),
     });
     *y += 26.0;
@@ -1286,7 +1239,7 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
         let right_edge = x + w - 14.0;
         let mid_y = ry + row_h * 0.5;
 
-        match spec {
+        let (title, subtitle, ctrl) = match spec {
             RowSpec::Toggle {
                 title,
                 subtitle,
@@ -1294,20 +1247,18 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
                 event,
             } => {
                 let sw_rect = DipRect::xywh(right_edge - 30.0, mid_y - 8.5, 30.0, 17.0);
-                // Make a comfortable 44×28 hit zone around the switch.
                 let hit_rect = DipRect::xywh(right_edge - 42.0, mid_y - 14.0, 44.0, 28.0);
                 let target = SettingsHitTarget::Action(event);
                 out.hits.push((hit_rect, target.clone()));
-                rows.push(SettingsCardRow {
-                    rect: row_rect,
+                (
                     title,
                     subtitle,
-                    controls: vec![ControlVisual::ToggleSwitch {
+                    ControlVisual::ToggleSwitch {
                         rect: sw_rect,
                         on,
                         target,
-                    }],
-                });
+                    },
+                )
             }
             RowSpec::Segmented {
                 title,
@@ -1315,8 +1266,7 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
                 options,
                 selected,
             } => {
-                let seg_h = 26.0_f32;
-                let outer_pad = 3.0_f32;
+                let (seg_h, outer_pad) = (26.0_f32, 3.0_f32);
                 let mut total_w = outer_pad * 2.0 + (options.len().saturating_sub(1) as f32 * 2.0);
                 for (lbl, _) in &options {
                     total_w += (lbl.chars().count() as f32 * 6.8 + 16.0).clamp(44.0, 112.0);
@@ -1338,15 +1288,14 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
                     built.push((lbl, sr, is_sel, target));
                     cx += sw + 2.0;
                 }
-                rows.push(SettingsCardRow {
-                    rect: row_rect,
+                (
                     title,
                     subtitle,
-                    controls: vec![ControlVisual::Segmented {
+                    ControlVisual::Segmented {
                         outer,
                         options: built,
-                    }],
-                });
+                    },
+                )
             }
             RowSpec::Pill {
                 title,
@@ -1361,18 +1310,17 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
                 let pr = DipRect::xywh(right_edge - pill_w, mid_y - pill_h * 0.5, pill_w, pill_h);
                 let target = SettingsHitTarget::Action(event);
                 out.hits.push((pr, target.clone()));
-                rows.push(SettingsCardRow {
-                    rect: row_rect,
+                (
                     title,
                     subtitle,
-                    controls: vec![ControlVisual::PillButton {
+                    ControlVisual::PillButton {
                         rect: pr,
                         label,
                         primary,
                         destructive,
                         target,
-                    }],
-                });
+                    },
+                )
             }
             RowSpec::Hotkey {
                 title,
@@ -1408,21 +1356,26 @@ fn push_card(out: &mut ContentLayout, x: f32, w: f32, y: &mut f32, specs: Vec<Ro
                     SettingsHitTarget::Action(SettingsEvent::StartHotkeyCapture(record_target))
                 };
                 out.hits.push((rec_rect, rec_target.clone()));
-                rows.push(SettingsCardRow {
-                    rect: row_rect,
+                (
                     title,
                     subtitle,
-                    controls: vec![ControlVisual::HotkeyRecorder {
+                    ControlVisual::HotkeyRecorder {
                         keycap_rect: rec_rect,
                         shortcut: display,
                         recording,
                         record_target: rec_target,
                         clear_rect,
                         clear_target,
-                    }],
-                });
+                    },
+                )
             }
-        }
+        };
+        rows.push(SettingsCardRow {
+            rect: row_rect,
+            title,
+            subtitle,
+            controls: vec![ctrl],
+        });
     }
 
     let card_h = rows.len() as f32 * row_h;

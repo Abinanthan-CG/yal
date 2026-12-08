@@ -96,23 +96,17 @@ fn evaluate_conversion(
     // Form A: `<source...> (to|in|as|->) <target_currency>`
     if let Some((source_tokens, target_curr)) = split_currency_target(tokens) {
         if let Some((amount, from_curr)) = eval_currency_source(source_tokens, catalog, rates) {
+            let expr = format!("{} {}", Formatter::display(amount), from_curr.code);
             // Never steal if the target word is a known unit AND from is not a currency.
             let Some(converted) = rates.convert(amount, from_curr.code, target_curr.code) else {
                 return Some(CalcResult::new(
-                    format!("{} {}", Formatter::display(amount), from_curr.code),
+                    expr,
                     Payload::Error {
                         message: format!("No exchange rate for {}.", target_curr.code),
                     },
                 ));
             };
-            let mut card = CalcResult::with_badges(
-                format!("{} {}", Formatter::display(amount), from_curr.code),
-                from_curr.name,
-                target_curr.name,
-                money_payload(converted, target_curr.code),
-            );
-            card.is_currency = true;
-            return Some(card);
+            return Some(fx_card(expr, from_curr, target_curr, converted));
         }
     }
 
@@ -133,20 +127,21 @@ fn evaluate_conversion(
             if let Some((amount, from_curr)) = eval_currency_source(prefix, catalog, rates) {
                 if from_curr.code != last_curr.code {
                     let converted = rates.convert(amount, from_curr.code, last_curr.code)?;
-                    let mut card = CalcResult::with_badges(
-                        format!("{} {}", Formatter::display(amount), from_curr.code),
-                        from_curr.name,
-                        last_curr.name,
-                        money_payload(converted, last_curr.code),
-                    );
-                    card.is_currency = true;
-                    return Some(card);
+                    let expr = format!("{} {}", Formatter::display(amount), from_curr.code);
+                    return Some(fx_card(expr, from_curr, last_curr, converted));
                 }
             }
         }
     }
 
     None
+}
+
+fn fx_card(expr: String, from: CurrencyDef, to: CurrencyDef, converted: f64) -> CalcResult {
+    let mut card =
+        CalcResult::with_badges(expr, from.name, to.name, money_payload(converted, to.code));
+    card.is_currency = true;
+    card
 }
 
 /// Evaluate mixed-currency addition/subtraction (`100 usd + 50 eur` answers in
@@ -291,13 +286,13 @@ fn split_currency_target(tokens: &[Token]) -> Option<(&[Token], CurrencyDef)> {
         return None;
     }
     // Check 1-word target currency after connector (`to`, `in`, `as`, `->`).
-    if is_connector(&tokens[n - 2]) {
+    if tokens[n - 2].is_connector() {
         if let Some(curr) = token_as_currency(&tokens[n - 1]) {
             return Some((&tokens[..n - 2], curr));
         }
     }
     // Check 2-word currency name after connector (e.g., `us dollar`, `indian rupee`).
-    if n >= 4 && is_connector(&tokens[n - 3]) {
+    if n >= 4 && tokens[n - 3].is_connector() {
         if let (Token::Ident(a), Token::Ident(b)) = (&tokens[n - 2], &tokens[n - 1]) {
             let phrase = format!("{a} {b}");
             if let Some(curr) = currency::by_name(&phrase) {
@@ -312,32 +307,22 @@ fn token_as_currency(token: &Token) -> Option<CurrencyDef> {
     let Token::Ident(name) = token else {
         return None;
     };
-    if name.eq_ignore_ascii_case("lb") || name.eq_ignore_ascii_case("lbs") {
+    let lower = crate::helpers::stack_lower::<8>(name);
+    let key = lower.as_ref().map_or(name.as_str(), |s| s.as_str());
+    if matches_words!(key; "lb" "lbs") {
         return None;
     }
     // Keep unit collisions owned by units (e.g., `cup` is volume, not Cuban peso).
     if crate::units::by_name(name).is_some()
-        && !(name.eq_ignore_ascii_case("pound")
-            || name.eq_ignore_ascii_case("pounds")
-            || name.eq_ignore_ascii_case("sol")
-            || name.eq_ignore_ascii_case("btc")
-            || name.eq_ignore_ascii_case("eth"))
+        && !matches_words!(key; "pound" "pounds" "sol" "btc" "eth")
     {
         return None;
     }
     currency::by_name(name)
 }
 
-fn is_connector(token: &Token) -> bool {
-    match token {
-        Token::Arrow => true,
-        Token::Ident(s) => matches!(s.as_str(), "to" | "in" | "as" | "into"),
-        _ => false,
-    }
-}
-
 fn ends_with_connector(tokens: &[Token]) -> bool {
-    tokens.last().is_some_and(is_connector)
+    tokens.last().is_some_and(Token::is_connector)
 }
 
 /// Parse the JSON payload from `https://open.er-api.com/v6/latest/USD`.
@@ -368,30 +353,14 @@ pub fn parse_open_er_api_json(json: &str) -> Option<(HashMap<String, f64>, Strin
 
 /// Parse the JSON payload from CoinGecko `/simple/price` into `TICKER -> USD price`.
 pub fn parse_coingecko_simple_json(json: &str) -> Option<HashMap<String, f64>> {
-    const ID_TO_CODE: &[(&str, &str)] = &[
-        ("bitcoin", "BTC"),
-        ("ethereum", "ETH"),
-        ("solana", "SOL"),
-        ("binancecoin", "BNB"),
-        ("ripple", "XRP"),
-        ("cardano", "ADA"),
-        ("dogecoin", "DOGE"),
-        ("avalanche-2", "AVAX"),
-        ("polkadot", "DOT"),
-        ("matic-network", "POL"),
-        ("litecoin", "LTC"),
-        ("bitcoin-cash", "BCH"),
-        ("stellar", "XLM"),
-        ("monero", "XMR"),
-        ("tron", "TRX"),
-        ("shiba-inu", "SHIB"),
-        ("tether", "USDT"),
-        ("usd-coin", "USDC"),
-        ("dash", "DASH"),
-        ("eos", "EOS"),
-        ("ethereum-classic", "ETC"),
-        ("neo", "NEO"),
-    ];
+    const ID_TO_CODE: &[(&str, &str)] = pairs!(
+        "bitcoin" => "BTC", "ethereum" => "ETH", "solana" => "SOL", "binancecoin" => "BNB",
+        "ripple" => "XRP", "cardano" => "ADA", "dogecoin" => "DOGE", "avalanche-2" => "AVAX",
+        "polkadot" => "DOT", "matic-network" => "POL", "litecoin" => "LTC", "bitcoin-cash" => "BCH",
+        "stellar" => "XLM", "monero" => "XMR", "tron" => "TRX", "shiba-inu" => "SHIB",
+        "tether" => "USDT", "usd-coin" => "USDC", "dash" => "DASH", "eos" => "EOS",
+        "ethereum-classic" => "ETC", "neo" => "NEO",
+    );
 
     let val: serde_json::Value = serde_json::from_str(json).ok()?;
     let obj = val.as_object()?;

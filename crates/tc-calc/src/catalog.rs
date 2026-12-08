@@ -173,42 +173,11 @@ impl NameCatalog {
         self
     }
 
-    /// Files a temperature unit under `id`.
-    ///
-    /// The core keeps a `k` a Kelvin when the rest of the query converts into a
-    /// temperature, and that check needs the category.
-    #[must_use]
-    pub fn temperature_unit(mut self, id: &str, symbol: &str, name: &str) -> Self {
-        self.units.insert(
-            id.to_string(),
-            UnitInfo {
-                id: id.to_string(),
-                symbol: symbol.to_string(),
-                name: name.to_string(),
-                is_temperature: true,
-            },
-        );
-        self
-    }
-
     /// Files a currency under its ISO `code`.
     #[must_use]
     pub fn currency(mut self, code: &str, name: &str) -> Self {
         self.currencies.insert(
             code.to_string(),
-            CurrencyInfo {
-                code: code.to_string(),
-                name: name.to_string(),
-            },
-        );
-        self
-    }
-
-    /// Files a currency under an `alias` that stands for the same currency.
-    #[must_use]
-    pub fn currency_alias(mut self, alias: &str, code: &str, name: &str) -> Self {
-        self.currencies.insert(
-            alias.to_string(),
             CurrencyInfo {
                 code: code.to_string(),
                 name: name.to_string(),

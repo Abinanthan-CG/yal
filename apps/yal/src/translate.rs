@@ -1,41 +1,24 @@
 //! Pure-Rust batched screen translation engine backed by WinHTTP (`tc-platform-win`).
-//!
-//! Supports three providers with zero external HTTP/TLS crates:
-//! - **Google Translate (Free, default):** Zero-config via public `gtx` HTTPS endpoint with
-//!   indexed sentinel batching and per-block recovery if any delimiter is altered.
-//! - **DeepL API (BYOK):** Official `/v2/translate` JSON array API (auto-selects Free vs. Pro host).
-//! - **OpenAI-Compatible (BYOK / Local LLM):** Official `/chat/completions` JSON endpoint
-//!   (works with OpenAI, Gemini OpenAI-compat, OpenRouter, and keyless local Ollama/LM Studio).
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use tc_platform::Settings;
 
-/// Settings key for the active translation provider (`"google"`, `"deepl"`, `"openai"`).
 pub const KEY_TRANSLATE_PROVIDER: &str = "translate.provider";
-/// Settings key for the target language ISO code (`"en"`, `"ja"`, `"ta"`, etc.).
 pub const KEY_TRANSLATE_TARGET: &str = "translate.targetLanguage";
-/// Settings key for the OpenAI-compatible base URL (default `"https://api.openai.com/v1"`).
 pub const KEY_TRANSLATE_OPENAI_URL: &str = "translate.openai.baseUrl";
-/// Settings key for the OpenAI-compatible model ID (default `"gpt-4o-mini"`).
 pub const KEY_TRANSLATE_OPENAI_MODEL: &str = "translate.openai.model";
 
-/// DPAPI secret key for DeepL API key (stored encrypted in `%LOCALAPPDATA%\yal\secrets.dpapi`).
 pub const SECRET_DEEPL_API_KEY: &str = "translate.deepl.apiKey";
-/// DPAPI secret key for OpenAI-compatible API key (optional for local Ollama/LM Studio).
 pub const SECRET_OPENAI_API_KEY: &str = "translate.openai.apiKey";
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 
 const TRANSLATE_TIMEOUT_MS: i32 = 20_000;
-/// Maximum percent-encoded query length per Google `gtx` GET request (well under URL limits
-/// even for CJK/Indic scripts where each UTF-8 character expands up to 9× when encoded).
 const GOOGLE_BATCH_MAX_ENCODED_CHARS: usize = 1_600;
-/// Official DeepL `/v2/translate` maximum number of text items per request.
 const DEEPL_MAX_TEXTS_PER_BATCH: usize = 50;
 
-/// Supported translation backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TranslateProvider {
     #[default]
@@ -99,7 +82,6 @@ impl TranslateProvider {
     }
 }
 
-/// Curated target language entry shared by Settings and the Lens overlay switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetLanguage {
     pub code: &'static str,
@@ -107,68 +89,18 @@ pub struct TargetLanguage {
     pub deepl_code: &'static str,
 }
 
-pub const TARGET_LANGUAGES: &[TargetLanguage] = &[
-    TargetLanguage {
-        code: "en",
-        label: "English",
-        deepl_code: "EN-US",
-    },
-    TargetLanguage {
-        code: "es",
-        label: "Spanish",
-        deepl_code: "ES",
-    },
-    TargetLanguage {
-        code: "fr",
-        label: "French",
-        deepl_code: "FR",
-    },
-    TargetLanguage {
-        code: "de",
-        label: "German",
-        deepl_code: "DE",
-    },
-    TargetLanguage {
-        code: "ja",
-        label: "Japanese",
-        deepl_code: "JA",
-    },
-    TargetLanguage {
-        code: "zh-CN",
-        label: "Chinese",
-        deepl_code: "ZH-HANS",
-    },
-    TargetLanguage {
-        code: "ta",
-        label: "Tamil",
-        deepl_code: "TA",
-    },
-    TargetLanguage {
-        code: "hi",
-        label: "Hindi",
-        deepl_code: "HI",
-    },
-    TargetLanguage {
-        code: "ko",
-        label: "Korean",
-        deepl_code: "KO",
-    },
-    TargetLanguage {
-        code: "ar",
-        label: "Arabic",
-        deepl_code: "AR",
-    },
-    TargetLanguage {
-        code: "pt",
-        label: "Portuguese",
-        deepl_code: "PT-BR",
-    },
-    TargetLanguage {
-        code: "ru",
-        label: "Russian",
-        deepl_code: "RU",
-    },
-];
+macro_rules! target_langs {
+    ($($code:literal => $label:literal, $deepl:literal;)*) => {
+        &[$(TargetLanguage { code: $code, label: $label, deepl_code: $deepl }),*]
+    };
+}
+
+pub const TARGET_LANGUAGES: &[TargetLanguage] = target_langs! {
+    "en" => "English", "EN-US"; "es" => "Spanish", "ES"; "fr" => "French", "FR";
+    "de" => "German", "DE"; "ja" => "Japanese", "JA"; "zh-CN" => "Chinese", "ZH-HANS";
+    "ta" => "Tamil", "TA"; "hi" => "Hindi", "HI"; "ko" => "Korean", "KO";
+    "ar" => "Arabic", "AR"; "pt" => "Portuguese", "PT-BR"; "ru" => "Russian", "RU";
+};
 
 pub fn find_target_language(code: &str) -> &'static TargetLanguage {
     let trimmed = code.trim();
@@ -214,8 +146,7 @@ pub fn set_target_language(settings: &impl Settings, code: &str) -> &'static Tar
 
 pub fn cycle_target_language(settings: &impl Settings) -> &'static TargetLanguage {
     let cur = configured_target_language(settings);
-    let next_idx = (target_language_index(cur.code) + 1) % TARGET_LANGUAGES.len();
-    let next = &TARGET_LANGUAGES[next_idx];
+    let next = &TARGET_LANGUAGES[(target_language_index(cur.code) + 1) % TARGET_LANGUAGES.len()];
     let _ = settings.set(KEY_TRANSLATE_TARGET, next.code);
     next
 }
@@ -236,7 +167,6 @@ pub fn configured_openai_model(settings: &impl Settings) -> String {
         .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string())
 }
 
-/// Snapshot of translation configuration passed to the background Lens worker.
 #[derive(Clone)]
 pub struct TranslateConfig {
     pub provider: TranslateProvider,
@@ -287,7 +217,6 @@ impl TranslateConfig {
     }
 }
 
-/// Translate `blocks` into `target` preserving exact 1:1 ordering and length.
 pub fn translate_blocks(
     blocks: &[String],
     target: &TargetLanguage,
@@ -303,10 +232,6 @@ pub fn translate_blocks(
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Google Translate Free (`gtx` public HTTPS endpoint)
-// ---------------------------------------------------------------------------
-
 fn google_sentinel(idx: usize) -> String {
     format!("[[YAL_{idx}]]")
 }
@@ -316,10 +241,8 @@ fn translate_google_free_blocks(
     target_code: &str,
 ) -> Result<Vec<String>, String> {
     if blocks.len() == 1 {
-        let one = google_gtx_single(&blocks[0], target_code)?;
-        return Ok(vec![one]);
+        return Ok(vec![google_gtx_single(&blocks[0], target_code)?]);
     }
-
     let mut out = vec![String::new(); blocks.len()];
     let mut start = 0usize;
 
@@ -343,38 +266,27 @@ fn translate_google_free_blocks(
         let batch_len = end - start;
         if batch_len == 1 {
             out[start] = google_gtx_single(&blocks[start], target_code)?;
+        } else if let Ok(raw_translated) = google_gtx_single(&payload, target_code) {
+            let parsed = split_google_sentinel_batch(&raw_translated, batch_len);
+            for offset in 0..batch_len {
+                out[start + offset] = match parsed.get(offset).and_then(|v| v.as_ref()) {
+                    Some(piece) => piece.clone(),
+                    None => google_gtx_single(&blocks[start + offset], target_code)?,
+                };
+            }
         } else {
-            match google_gtx_single(&payload, target_code) {
-                Ok(raw_translated) => {
-                    let parsed = split_google_sentinel_batch(&raw_translated, batch_len);
-                    for offset in 0..batch_len {
-                        if let Some(piece) = parsed.get(offset).and_then(|v| v.as_ref()) {
-                            out[start + offset] = piece.clone();
-                        } else {
-                            // Fallback per-block recovery guarantees 1:1 coordinate alignment
-                            // even if Google mutates or drops a sentinel token.
-                            out[start + offset] =
-                                google_gtx_single(&blocks[start + offset], target_code)?;
-                        }
-                    }
-                }
-                Err(_) => {
-                    for offset in 0..batch_len {
-                        out[start + offset] =
-                            google_gtx_single(&blocks[start + offset], target_code)?;
-                    }
-                }
+            for offset in 0..batch_len {
+                out[start + offset] = google_gtx_single(&blocks[start + offset], target_code)?;
             }
         }
         start = end;
     }
-
     Ok(out)
 }
 
 fn google_gtx_single(text: &str, target_code: &str) -> Result<String, String> {
-    let encoded_q = utf8_percent_encode(text, NON_ALPHANUMERIC).to_string();
-    let encoded_tl = utf8_percent_encode(target_code, NON_ALPHANUMERIC).to_string();
+    let encoded_q = utf8_percent_encode(text, NON_ALPHANUMERIC);
+    let encoded_tl = utf8_percent_encode(target_code, NON_ALPHANUMERIC);
     let url = format!(
         "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={encoded_tl}&dt=t&q={encoded_q}"
     );
@@ -388,7 +300,7 @@ fn parse_google_gtx_response(body: &str) -> Result<String, String> {
     let segments = root
         .as_array()
         .and_then(|arr| arr.first())
-        .and_then(|v| v.as_array())
+        .and_then(Value::as_array)
         .ok_or_else(|| "unexpected Google Translate response shape".to_string())?;
     let mut joined = String::new();
     for seg in segments {
@@ -403,11 +315,9 @@ fn parse_google_gtx_response(body: &str) -> Result<String, String> {
     Ok(joined)
 }
 
-/// Locate sentinel `idx` starting at or after byte offset `from`, tolerating ASCII/full-width
-/// brackets (`[[`, `【【`, `［［`) and stray spaces Google Translate sometimes inserts in CJK text.
 fn find_sentinel_from(haystack: &str, idx: usize, from: usize) -> Option<(usize, usize)> {
     let slice = haystack.get(from..)?;
-    let candidates = [
+    [
         format!("[[YAL_{idx}]]"),
         format!("[[ YAL_{idx} ]]"),
         format!("[[YAL {idx}]]"),
@@ -415,23 +325,16 @@ fn find_sentinel_from(haystack: &str, idx: usize, from: usize) -> Option<(usize,
         format!("【【 YAL_{idx} 】】"),
         format!("［［YAL_{idx}］］"),
         format!("［［ YAL_{idx} ］］"),
-    ];
-    let mut best: Option<(usize, usize)> = None;
-    for cand in &candidates {
-        if let Some(rel) = slice.find(cand.as_str()) {
-            let start = from + rel;
-            let end = start + cand.len();
-            if best.is_none_or(|(b_start, _)| start < b_start) {
-                best = Some((start, end));
-            }
-        }
-    }
-    best
+    ]
+    .into_iter()
+    .filter_map(|cand| {
+        slice
+            .find(&cand)
+            .map(|rel| (from + rel, from + rel + cand.len()))
+    })
+    .min_by_key(|&(start, _)| start)
 }
 
-/// Extract indexed sentinel segments monotonically. If sentinel `idx + 1` is missing/mutated,
-/// block `idx` is also marked `None` (triggering per-block recovery) so it can never swallow
-/// block `idx + 1`'s text.
 fn split_google_sentinel_batch(translated: &str, count: usize) -> Vec<Option<String>> {
     let mut positions: Vec<Option<(usize, usize)>> = vec![None; count];
     let mut cursor = 0usize;
@@ -448,7 +351,6 @@ fn split_google_sentinel_batch(translated: &str, count: usize) -> Vec<Option<Str
             continue;
         };
         let next_start = if idx + 1 < count {
-            // Require the immediate next sentinel to exist so block `idx` never swallows `idx + 1`.
             let Some((ns, _)) = positions[idx + 1] else {
                 continue;
             };
@@ -465,10 +367,6 @@ fn split_google_sentinel_batch(translated: &str, count: usize) -> Vec<Option<Str
     }
     result
 }
-
-// ---------------------------------------------------------------------------
-// 2. DeepL API (BYOK)
-// ---------------------------------------------------------------------------
 
 fn deepl_endpoint_for_key(api_key: &str) -> &'static str {
     if api_key.trim().ends_with(":fx") {
@@ -494,12 +392,7 @@ fn translate_deepl_blocks(
     let auth_header = format!("DeepL-Auth-Key {}", api_key.trim());
     let mut all_out = Vec::with_capacity(blocks.len());
     for chunk in blocks.chunks(DEEPL_MAX_TEXTS_PER_BATCH) {
-        let payload = json!({
-            "text": chunk,
-            "target_lang": target.deepl_code,
-        })
-        .to_string();
-
+        let payload = json!({ "text": chunk, "target_lang": target.deepl_code }).to_string();
         let body = tc_platform_win::https_post_json(
             endpoint,
             &[("Authorization", &auth_header)],
@@ -523,20 +416,16 @@ fn parse_deepl_response(body: &str, expected: usize) -> Result<Vec<String>, Stri
             items.len()
         ));
     }
-    let mut out = Vec::with_capacity(expected);
-    for item in items {
-        let text = item
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "DeepL translation entry missing `text`".to_string())?;
-        out.push(text.to_string());
-    }
-    Ok(out)
+    items
+        .iter()
+        .map(|item| {
+            item.get("text")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| "DeepL translation entry missing `text`".to_string())
+        })
+        .collect()
 }
-
-// ---------------------------------------------------------------------------
-// 3. OpenAI-Compatible Endpoint (BYOK / Local Ollama / LM Studio)
-// ---------------------------------------------------------------------------
 
 fn translate_openai_blocks(
     blocks: &[String],
@@ -554,14 +443,13 @@ fn translate_openai_blocks(
         "You are a precise screen translator. Translate every string in the input JSON array `blocks` into {}. Return ONLY a valid JSON object of the exact form {{\"translations\": [\"...\"]}} with the exact same number of elements and in the exact same order. Preserve code identifiers, numbers, and URLs faithfully.",
         target.label
     );
-    let user_payload = json!({ "blocks": blocks }).to_string();
     let req_body = json!({
         "model": config.openai_model,
         "temperature": 0.1,
         "response_format": { "type": "json_object" },
         "messages": [
             { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_payload },
+            { "role": "user", "content": json!({ "blocks": blocks }).to_string() },
         ],
     })
     .to_string();
@@ -572,8 +460,7 @@ fn translate_openai_blocks(
         .map(str::trim)
         .filter(|k| !k.is_empty())
         .map(|k| format!("Bearer {k}"));
-    let is_local_http = endpoint.starts_with("http://");
-    if auth_owned.is_none() && !is_local_http {
+    if auth_owned.is_none() && !endpoint.starts_with("http://") {
         return Err(
             "OpenAI-compatible API key not set (configure in Settings → Screen Translate)"
                 .to_string(),
@@ -583,7 +470,6 @@ fn translate_openai_blocks(
     if let Some(ref auth) = auth_owned {
         headers.push(("Authorization", auth.as_str()));
     }
-
     let body =
         tc_platform_win::https_post_json(&endpoint, &headers, &req_body, TRANSLATE_TIMEOUT_MS)?;
     parse_openai_response(&body, blocks.len())
@@ -601,8 +487,7 @@ fn parse_openai_response(body: &str, expected: usize) -> Result<Vec<String>, Str
         .and_then(Value::as_str)
         .ok_or_else(|| "missing choices[0].message.content in response".to_string())?;
 
-    let cleaned = strip_json_code_fence(content);
-    let inner: Value = serde_json::from_str(cleaned)
+    let inner: Value = serde_json::from_str(strip_json_code_fence(content))
         .map_err(|e| format!("model output was not valid JSON: {e}"))?;
     let items = inner
         .get("translations")
@@ -615,14 +500,14 @@ fn parse_openai_response(body: &str, expected: usize) -> Result<Vec<String>, Str
             items.len()
         ));
     }
-    let mut out = Vec::with_capacity(expected);
-    for item in items {
-        let s = item
-            .as_str()
-            .ok_or_else(|| "translation array element was not a string".to_string())?;
-        out.push(s.to_string());
-    }
-    Ok(out)
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "translation array element was not a string".to_string())
+        })
+        .collect()
 }
 
 fn strip_json_code_fence(raw: &str) -> &str {
@@ -661,13 +546,10 @@ mod tests {
             ]
         );
 
-        // Missing middle sentinel yields None for BOTH idx 0 (could have swallowed block 1)
-        // and idx 1 (missing), while idx 2 stays clean.
         let partial =
             split_google_sentinel_batch("[[YAL_0]]\nAlpha\nCorrupted\n[[YAL_2]]\nGamma", 3);
         assert_eq!(partial, vec![None, None, Some("Gamma".to_string())]);
 
-        // Full-width CJK brackets are also recognized cleanly.
         let fullwidth =
             split_google_sentinel_batch("【【YAL_0】】\nこんにちは\n【【YAL_1】】\n設定", 2);
         assert_eq!(

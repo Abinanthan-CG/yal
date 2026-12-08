@@ -26,6 +26,9 @@
 //! assert!(matches!(outcome, CalcOutcome::Card(_)));
 //! ```
 
+#[macro_use]
+mod helpers;
+
 pub mod catalog;
 pub mod color;
 pub mod context;

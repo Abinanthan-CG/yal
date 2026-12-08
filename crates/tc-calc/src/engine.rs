@@ -18,6 +18,7 @@ use crate::finance;
 use crate::formatter::Formatter;
 use crate::fx;
 use crate::growth;
+use crate::helpers::{exact_integer, parse_finite_f64, stack_lower, value_of, MAX_EXACT_INTEGER};
 use crate::math::Math;
 use crate::measure::Measurement;
 use crate::parser::Parser;
@@ -33,9 +34,6 @@ use crate::token::{NumberBase, Operator, Token};
 use crate::tokenizer::tokenize;
 use crate::units;
 use crate::value::{ParseError, UnsupportedArea};
-
-/// Every integer up to 2^53 is exactly representable as a double.
-const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
 
 /// The longest query the calculator answers.
 const MAX_QUERY_LENGTH: usize = 256;
@@ -143,17 +141,7 @@ pub fn evaluate_with_context(query: &str, catalog: &dyn Catalog, ctx: &CalcConte
         if let Some(card) = try_fast_pure_arithmetic(trimmed) {
             return CalcOutcome::Card(card);
         }
-        let Some(tokens) = tokenize(trimmed, catalog) else {
-            return CalcOutcome::NoCard;
-        };
-        if tokens.is_empty() {
-            return CalcOutcome::NoCard;
-        }
-        return match evaluate_tokens(&tokens, trimmed, catalog, ctx) {
-            Ok(Some(result)) => CalcOutcome::Card(result),
-            Ok(None) => CalcOutcome::NoCard,
-            Err(area) => CalcOutcome::Unsupported(area),
-        };
+        return eval_tokenized(trimmed, catalog, ctx);
     }
 
     // 0. Inline variable assignments (`x = 42; x * 2`, `price = 120; tax = 1.18; price * tax`)
@@ -208,6 +196,11 @@ pub fn evaluate_with_context(query: &str, catalog: &dyn Catalog, ctx: &CalcConte
     }
 
     // 6. Tokenized arithmetic, units, live FX currency/crypto, percentages, finance, growth, stats.
+    eval_tokenized(trimmed, catalog, ctx)
+}
+
+#[inline]
+fn eval_tokenized(trimmed: &str, catalog: &dyn Catalog, ctx: &CalcContext) -> CalcOutcome {
     let Some(tokens) = tokenize(trimmed, catalog) else {
         return CalcOutcome::NoCard;
     };
@@ -219,6 +212,11 @@ pub fn evaluate_with_context(query: &str, catalog: &dyn Catalog, ctx: &CalcConte
         Ok(None) => CalcOutcome::NoCard,
         Err(area) => CalcOutcome::Unsupported(area),
     }
+}
+
+#[inline]
+fn expr_card(expression: impl Into<String>, payload: Payload) -> CalcResult {
+    CalcResult::with_badges(expression.into(), "Expression", "Result", payload)
 }
 
 /// Zero-allocation fast path for `<num>% of <num>` queries (e.g., `15% of 2400`).
@@ -245,18 +243,12 @@ fn try_fast_percent_of(trimmed: &str, ctx: &CalcContext) -> Option<CalcResult> {
     {
         return None;
     }
-    let pct: f64 = pct_num_str.parse().ok()?;
-    let amt: f64 = amt_tok.parse().ok()?;
+    let pct = parse_finite_f64(pct_num_str)?;
+    let amt = parse_finite_f64(amt_tok)?;
     let result = (pct / 100.0) * amt;
-    if !result.is_finite() {
-        return None;
-    }
-    Some(CalcResult::with_badges(
-        Formatter::expression(trimmed),
-        "Expression",
-        "Result",
-        Payload::number(result),
-    ))
+    result
+        .is_finite()
+        .then(|| expr_card(Formatter::expression(trimmed), Payload::number(result)))
 }
 
 /// Zero-allocation stack evaluator for plain binary arithmetic (`2 + 2 * 10`) containing
@@ -388,10 +380,8 @@ fn try_fast_pure_arithmetic(trimmed: &str) -> Option<CalcResult> {
         return None;
     }
 
-    Some(CalcResult::with_badges(
+    Some(expr_card(
         Formatter::expression(trimmed),
-        "Expression",
-        "Result",
         Payload::number(total),
     ))
 }
@@ -450,45 +440,25 @@ fn try_fast_simple_conversion(
         return None;
     }
 
-    let mut from_low_buf = [0u8; 24];
-    let mut to_low_buf = [0u8; 24];
-    if from_str.len() > 24 || to_str.len() > 24 {
-        return None;
-    }
-    for (i, &b) in from_str.as_bytes().iter().enumerate() {
-        from_low_buf[i] = b.to_ascii_lowercase();
-    }
-    for (i, &b) in to_str.as_bytes().iter().enumerate() {
-        to_low_buf[i] = b.to_ascii_lowercase();
-    }
-    let from_low = std::str::from_utf8(&from_low_buf[..from_str.len()]).ok()?;
-    let to_low = std::str::from_utf8(&to_low_buf[..to_str.len()]).ok()?;
+    let from_low_buf = stack_lower::<24>(from_str)?;
+    let to_low_buf = stack_lower::<24>(to_str)?;
+    let (from_low, to_low) = (from_low_buf.as_str(), to_low_buf.as_str());
 
     // Exclude words handled by specialty, datetime, or base conversion layers.
     if is_excluded_fast_conv_word(from_low) || is_excluded_fast_conv_word(to_low) {
         return None;
     }
 
-    let input: f64 = num_str.parse().ok()?;
-    if !input.is_finite() {
-        return None;
-    }
+    let input = parse_finite_f64(num_str)?;
 
     // 1. Check standard unit conversion (`42 km to miles`).
-    let from_unit = catalog.unit_ref(from_str).or_else(|| {
-        if from_str != from_low {
-            catalog.unit_ref(from_low)
-        } else {
-            None
-        }
-    });
-    let to_unit = catalog.unit_ref(to_str).or_else(|| {
-        if to_str != to_low {
-            catalog.unit_ref(to_low)
-        } else {
-            None
-        }
-    });
+    let resolve_unit = |raw: &str, low: &str| {
+        catalog
+            .unit_ref(raw)
+            .or_else(|| (raw != low).then(|| catalog.unit_ref(low)).flatten())
+    };
+    let from_unit = resolve_unit(from_str, from_low);
+    let to_unit = resolve_unit(to_str, to_low);
     if let (Some(from_u), Some(to_u)) = (from_unit, to_unit) {
         return units::make_conversion_card(input, from_u, to_u, trimmed);
     }
@@ -519,59 +489,14 @@ fn try_fast_simple_conversion(
 
 #[inline]
 fn is_excluded_fast_conv_word(w: &str) -> bool {
-    matches!(
-        w,
-        "rem"
-            | "em"
-            | "px"
-            | "pixel"
-            | "pixels"
-            | "ppi"
-            | "dpi"
-            | "dbm"
-            | "r"
-            | "rankine"
-            | "chain"
-            | "chains"
-            | "furlong"
-            | "furlongs"
-            | "fortnight"
-            | "fortnights"
-            | "workday"
-            | "workdays"
-            | "workweek"
-            | "workweeks"
-            | "nibble"
-            | "nibbles"
-            | "gpm"
-            | "cfm"
-            | "cent"
-            | "cents"
-            | "pence"
-            | "penny"
-            | "paise"
-            | "paisa"
-            | "hz"
-            | "hertz"
-            | "note"
-            | "pitch"
-            | "improper"
-            | "mixed"
-            | "fraction"
-            | "frac"
-            | "timespan"
-            | "duration"
-            | "human"
-            | "date"
-            | "datetime"
-            | "hex"
-            | "hexadecimal"
-            | "oct"
-            | "octal"
-            | "bin"
-            | "binary"
-            | "dec"
-            | "decimal"
+    matches_words!(
+        w;
+        "rem" "em" "px" "pixel" "pixels" "ppi" "dpi" "dbm" "r" "rankine"
+        "chain" "chains" "furlong" "furlongs" "fortnight" "fortnights"
+        "workday" "workdays" "workweek" "workweeks" "nibble" "nibbles" "gpm" "cfm"
+        "cent" "cents" "pence" "penny" "paise" "paisa" "hz" "hertz" "note" "pitch"
+        "improper" "mixed" "fraction" "frac" "timespan" "duration" "human"
+        "date" "datetime" "hex" "hexadecimal" "oct" "octal" "bin" "binary" "dec" "decimal"
     )
 }
 
@@ -629,335 +554,42 @@ fn calc_trigger_words() -> &'static HashSet<Box<str>> {
             insert_word(key);
         }
 
-        const EXTRA_TRIGGERS: &[&str] = &[
-            // Variables & question leads
-            "ans",
-            "what",
-            "whats",
-            "how",
-            "convert",
-            "calculate",
-            "compute",
-            "find",
-            // Connectors
-            "to",
-            "in",
-            "as",
-            "into",
-            // Color targets & functions
-            "hex",
-            "hexa",
-            "hex8",
-            "alpha",
-            "rgb",
-            "rgba",
-            "hsl",
-            "hsla",
-            "hwb",
-            "hsv",
-            "hsb",
-            "lab",
-            "cielab",
-            "lch",
-            "cielch",
-            "oklab",
-            "oklch",
-            "cmyk",
-            "lighten",
-            "darken",
-            "saturate",
-            "desaturate",
-            "invert",
-            "mix",
-            // Datetime & timezone triggers
-            "now",
-            "time",
-            "today",
-            "tomorrow",
-            "yesterday",
-            "end",
-            "start",
-            "next",
-            "last",
-            "this",
-            "month",
-            "months",
-            "mos",
-            "year",
-            "years",
-            "yr",
-            "yrs",
-            "week",
-            "weeks",
-            "wk",
-            "wks",
-            "day",
-            "days",
-            "hour",
-            "hours",
-            "hr",
-            "hrs",
-            "minute",
-            "minutes",
-            "min",
-            "mins",
-            "second",
-            "seconds",
-            "sec",
-            "secs",
-            "workday",
-            "workdays",
-            "workweek",
-            "workweeks",
-            "workhours",
-            "business",
-            "moon",
-            "lunar",
-            "phase",
-            "unix",
-            "timestamp",
-            "iso",
-            "until",
-            "till",
-            "til",
-            "before",
-            "since",
-            "between",
-            "from",
-            "ago",
-            "when",
-            "weekday",
-            "weekdays",
-            "monday",
-            "mon",
-            "tuesday",
-            "tue",
-            "tues",
-            "wednesday",
-            "wed",
-            "weds",
-            "thursday",
-            "thu",
-            "thur",
-            "thurs",
-            "friday",
-            "fri",
-            "saturday",
-            "sat",
-            "sunday",
-            "sun",
-            "jan",
-            "january",
-            "feb",
-            "february",
-            "mar",
-            "march",
-            "apr",
-            "april",
-            "may",
-            "jun",
-            "june",
-            "jul",
-            "july",
-            "aug",
-            "august",
-            "sep",
-            "sept",
-            "september",
-            "oct",
-            "october",
-            "nov",
-            "november",
-            "dec",
-            "december",
-            "christmas",
-            "xmas",
-            "thanksgiving",
-            "easter",
-            "halloween",
-            "valentine",
-            "valentines",
-            "nye",
-            "independence",
-            "patricks",
-            "fools",
-            "timespan",
-            "duration",
-            "mixed",
-            "human",
-            "diff",
-            "difference",
-            "utc",
-            "gmt",
-            "zulu",
-            // Specialty domains
-            "distance",
-            "molar",
-            "molecular",
-            "transfer",
-            "download",
-            "upload",
-            "speed",
-            "light",
-            "astronomical",
-            "planck",
-            "plancks",
-            "avogadro",
-            "gravity",
-            "golden",
-            "ratio",
-            "aspect",
-            "improper",
-            "fraction",
-            "frac",
-            "rankine",
-            "fortnight",
-            "fortnights",
-            "nibble",
-            "nibbles",
-            "chain",
-            "chains",
-            "furlong",
-            "furlongs",
-            "dbm",
-            "gpm",
-            "cfm",
-            // Math constants, functions, bases, spoken/stat/rounding/percent/finance/growth/split
-            "pi",
-            "e",
-            "tau",
-            "phi",
-            "half",
-            "third",
-            "quarter",
-            "ten",
-            "hundred",
-            "thousand",
-            "million",
-            "billion",
-            "trillion",
-            "quadrillion",
-            "tenth",
-            "hundredth",
-            "thousandth",
-            "sqrt",
-            "cbrt",
-            "root",
-            "square",
-            "squared",
-            "cube",
-            "cubed",
-            "log",
-            "log2",
-            "log10",
-            "ln",
-            "sin",
-            "cos",
-            "tan",
-            "cot",
-            "sec",
-            "csc",
-            "asin",
-            "acos",
-            "atan",
-            "arcsin",
-            "arccos",
-            "arctan",
-            "sinh",
-            "cosh",
-            "tanh",
-            "asinh",
-            "acosh",
-            "atanh",
-            "abs",
-            "floor",
-            "ceil",
-            "round",
-            "rounded",
-            "nearest",
-            "trunc",
-            "sign",
-            "exp",
-            "hypot",
-            "gcd",
-            "gcf",
-            "lcm",
-            "atan2",
-            "pow",
-            "fmod",
-            "min",
-            "max",
-            "sum",
-            "avg",
-            "mean",
-            "average",
-            "median",
-            "count",
-            "stddev",
-            "stdev",
-            "mod",
-            "power",
-            "xor",
-            "plus",
-            "minus",
-            "times",
-            "divided",
-            "multiplied",
-            "per",
-            "percent",
-            "percentage",
-            "exponent",
-            "raised",
-            "remainder",
-            "prime",
-            "clamp",
-            "choose",
-            "combination",
-            "combinations",
-            "permutation",
-            "permutations",
-            "logarithm",
-            "multiplier",
-            "tip",
-            "tax",
-            "vat",
-            "gst",
-            "discount",
-            "increase",
-            "decrease",
-            "change",
-            "split",
-            "people",
-            "person",
-            "persons",
-            "guests",
-            "friends",
-            "diners",
-            "interest",
-            "present",
-            "payment",
-            "payments",
-            "repayment",
-            "repayments",
-            "invested",
-            "returned",
-            "grew",
-            "investment",
-            "growth",
-            "decay",
-            "midpoint",
-            "halfway",
-            "binary",
-            "bin",
-            "octal",
-            "oct",
-            "decimal",
-            "dec",
-            "hexadecimal",
-            "base",
-            "dp",
-        ];
-        for &w in EXTRA_TRIGGERS {
+        // 320 trigger words across variables, connectors, color, datetime/timezone, specialty, and math.
+        const EXTRA_TRIGGERS: &str = "\
+            ans what whats how convert calculate compute find \
+            to in as into \
+            hex hexa hex8 alpha rgb rgba hsl hsla hwb hsv hsb lab cielab lch cielch oklab oklch \
+            cmyk lighten darken saturate desaturate invert mix \
+            now time today tomorrow yesterday end start next last this \
+            month months mos year years yr yrs week weeks wk wks day days \
+            hour hours hr hrs minute minutes min mins second seconds sec secs \
+            workday workdays workweek workweeks workhours business moon lunar phase \
+            unix timestamp iso until till til before since between from ago when \
+            weekday weekdays monday mon tuesday tue tues wednesday wed weds \
+            thursday thu thur thurs friday fri saturday sat sunday sun \
+            jan january feb february mar march apr april may jun june jul july \
+            aug august sep sept september oct october nov november dec december \
+            christmas xmas thanksgiving easter halloween valentine valentines nye \
+            independence patricks fools timespan duration mixed human diff difference utc gmt zulu \
+            distance molar molecular transfer download upload speed light astronomical \
+            planck plancks avogadro gravity golden ratio aspect improper fraction frac \
+            rankine fortnight fortnights nibble nibbles chain chains furlong furlongs dbm gpm cfm \
+            pi e tau phi half third quarter ten hundred thousand million billion trillion \
+            quadrillion tenth hundredth thousandth \
+            sqrt cbrt root square squared cube cubed log log2 log10 ln \
+            sin cos tan cot sec csc asin acos atan arcsin arccos arctan \
+            sinh cosh tanh asinh acosh atanh \
+            abs floor ceil round rounded nearest trunc sign exp hypot \
+            gcd gcf lcm atan2 pow fmod min max sum avg mean average median count stddev stdev \
+            mod power xor plus minus times divided multiplied per percent percentage \
+            exponent raised remainder prime clamp choose combination combinations \
+            permutation permutations logarithm multiplier \
+            tip tax vat gst discount increase decrease change \
+            split people person persons guests friends diners \
+            interest present payment payments repayment repayments \
+            invested returned grew investment growth decay midpoint halfway \
+            binary bin octal oct decimal dec hexadecimal base dp";
+        for w in EXTRA_TRIGGERS.split_ascii_whitespace() {
             set.insert(w.into());
         }
         set
@@ -1103,12 +735,7 @@ fn lone_literal(tokens: &[Token], query: &str) -> Option<CalcResult> {
                 },
             ))
         }
-        Token::CompactNumber(value) => Some(CalcResult::with_badges(
-            query.to_string(),
-            "Expression",
-            "Result",
-            Payload::number(*value),
-        )),
+        Token::CompactNumber(value) => Some(expr_card(query, Payload::number(*value))),
         _ => None,
     }
 }
@@ -1132,11 +759,9 @@ fn partial_result(
     }
     let prefix_query = token_query(prefix);
     if prefix.len() == 1 {
-        if let Some(value) = decimal_literal(&prefix[0]) {
-            return Ok(Some(CalcResult::with_badges(
+        if let Some(value) = prefix[0].number_value() {
+            return Ok(Some(expr_card(
                 Formatter::expression(query),
-                "Expression",
-                "Result",
                 Payload::number(value),
             )));
         }
@@ -1151,21 +776,14 @@ fn partial_result(
     if let Some(result) = evaluate_tokens(prefix, &prefix_query, catalog, ctx)? {
         return Ok(Some(result.with_expression(Formatter::expression(query))));
     }
-    let mut parser = Parser::new(prefix);
-    match parser.parse(catalog) {
-        Ok(value) if !value.is_boolean => Ok(Some(CalcResult::with_badges(
-            Formatter::expression(query),
-            "Expression",
-            "Result",
-            match value.currency {
-                Some(currency) => Payload::money(value.amount, currency.code),
-                None => Payload::number(value.effective()),
-            },
-        ))),
-        Ok(_) => Ok(None),
-        Err(ParseError::NotACalculation) => Ok(None),
-        Err(ParseError::Unsupported(area)) => Err(area),
-    }
+    let Some(value) = value_of(prefix, catalog)? else {
+        return Ok(None);
+    };
+    let payload = match value.currency {
+        Some(currency) => Payload::money(value.amount, currency.code),
+        None => Payload::number(value.effective()),
+    };
+    Ok(Some(expr_card(Formatter::expression(query), payload)))
 }
 
 /// The text a trailing operator is echoed with, as upstream's
@@ -1204,10 +822,8 @@ pub(crate) fn quantity_result(
             if parser.operation_count() == 0 && (preserve_standalone || tokens.len() <= 1) {
                 return Ok(None);
             }
-            return Ok(Some(CalcResult::with_badges(
+            return Ok(Some(expr_card(
                 Formatter::expression(query),
-                "Expression",
-                "Result",
                 Payload::number(value.effective()),
             )));
         }
@@ -1244,18 +860,12 @@ pub(crate) fn quantity_result(
         }
     }
     let text = if value.amount == 0.0 { "false" } else { "true" };
-    Ok(Some(CalcResult {
-        expression: expression_text(tokens, catalog),
-        source_badge: Some("Expression".to_string()),
-        target_badge: Some("Boolean".to_string()),
-        payload: Payload::Value {
-            display: text.to_string(),
-            copy_text: text.to_string(),
-        },
-        can_chain: false,
-        is_currency: false,
-        color_swatch: None,
-    }))
+    Ok(Some(CalcResult::unchained_badges(
+        expression_text(tokens, catalog),
+        "Expression",
+        "Boolean",
+        Payload::text(text),
+    )))
 }
 
 /// The card of a base conversion, as upstream's `CalcEngine.baseConversion`.
@@ -1272,7 +882,7 @@ fn base_conversion(
 
     let (source, source_badge, source_text) = match value_tokens {
         [Token::IntLiteral(value, base)] => (*value, base.name().to_string(), literal_text),
-        [token] => match decimal_literal(token) {
+        [token] => match token.number_value() {
             Some(value) if is_source_value(value) => {
                 (value as u64, "Decimal".to_string(), literal_text)
             }
@@ -1314,13 +924,10 @@ fn source_expression(
     tokens: &[Token],
     catalog: &dyn Catalog,
 ) -> Result<Option<(u64, String)>, UnsupportedArea> {
-    let mut parser = Parser::new(tokens);
-    let value = match parser.parse(catalog) {
-        Ok(value) if !value.is_boolean => value.effective(),
-        Ok(_) => return Ok(None),
-        Err(ParseError::NotACalculation) => return Ok(None),
-        Err(ParseError::Unsupported(area)) => return Err(area),
+    let Some(value) = value_of(tokens, catalog)? else {
+        return Ok(None);
     };
+    let value = value.effective();
     if !is_source_value(value) {
         return Ok(None);
     }
@@ -1336,7 +943,7 @@ fn is_source_value(value: f64) -> bool {
 /// The base a query converts to, as upstream's `CalcEngine.radixTarget`.
 fn radix_target(tokens: &[Token]) -> Option<(usize, u32, &'static str, String)> {
     let count = tokens.len();
-    if count >= 3 && is_connector(&tokens[count - 2]) {
+    if count >= 3 && tokens[count - 2].is_connector() {
         if let Token::Ident(name) = &tokens[count - 1] {
             if let Some(base) = NumberBase::from_name(name) {
                 return Some((
@@ -1348,11 +955,11 @@ fn radix_target(tokens: &[Token]) -> Option<(usize, u32, &'static str, String)> 
             }
         }
     }
-    if count >= 4
-        && is_connector(&tokens[count - 3])
-        && tokens[count - 2] == Token::Ident("base".to_string())
-    {
-        if let Some(radix) = tokens[count - 1].number_value().and_then(exact_integer) {
+    if count >= 4 && tokens[count - 3].is_connector() && tokens[count - 2].is_ident("base") {
+        if let Some(radix) = tokens[count - 1]
+            .number_value()
+            .and_then(|v| exact_integer(v, 9.2e18))
+        {
             if (2..=36).contains(&radix) {
                 let radix = radix as u32;
                 return Some(match NumberBase::from_radix(radix) {
@@ -1363,31 +970,6 @@ fn radix_target(tokens: &[Token]) -> Option<(usize, u32, &'static str, String)> 
         }
     }
     None
-}
-
-/// Whether a token connects a value to a target, as upstream's `CalcUnits.isConnector`.
-fn is_connector(token: &Token) -> bool {
-    match token {
-        Token::Arrow => true,
-        Token::Ident(name) => matches!(name.as_str(), "to" | "in" | "as" | "into"),
-        _ => false,
-    }
-}
-
-/// A number a token carries, as upstream's `CalcEngine.decimalLiteral`.
-fn decimal_literal(token: &Token) -> Option<f64> {
-    match token {
-        Token::Number(value) | Token::CompactNumber(value) => Some(*value),
-        _ => None,
-    }
-}
-
-/// A double that is an exact integer.
-fn exact_integer(value: f64) -> Option<i64> {
-    if value.round() != value || value.abs() >= 9.2e18 {
-        return None;
-    }
-    Some(value as i64)
 }
 
 /// The query the tokens stand for, as upstream's `CalcEngine.tokenQuery`.
@@ -1410,8 +992,8 @@ fn token_query(tokens: &[Token]) -> String {
 
 /// The number as upstream's `String` spells it.
 fn number_text(value: f64) -> String {
-    if value.round() == value && value.abs() < 9.2e18 {
-        return (value as i64).to_string();
+    if let Some(n) = exact_integer(value, 9.2e18) {
+        return n.to_string();
     }
     Formatter::number_text(value)
 }
@@ -1447,7 +1029,7 @@ fn expression_conversion(
     let Some(index) = tokens.len().checked_sub(2) else {
         return Ok(None);
     };
-    if !is_connector(&tokens[index]) {
+    if !tokens[index].is_connector() {
         return Ok(None);
     }
     let Token::Ident(target_name) = &tokens[index + 1] else {
@@ -1652,22 +1234,20 @@ fn try_eval_variables_or_ans(
             let var_name = lhs.trim();
             if is_valid_var_name(var_name) && !rhs.trim().starts_with('=') {
                 let expr_sub = substitute_identifiers(rhs.trim(), &env);
-                if let Ok(direct_val) = expr_sub.trim().replace(',', "").parse::<f64>() {
-                    if direct_val.is_finite() {
-                        let num_token = Formatter::copy_text(direct_val);
-                        if is_last {
-                            last_outcome = Some(CalcOutcome::Card(CalcResult::new(
-                                trimmed.to_string(),
-                                Payload::Value {
-                                    display: Formatter::grouped(&num_token),
-                                    copy_text: num_token.clone(),
-                                },
-                            )));
-                        }
-                        env.retain(|(k, _)| !k.eq_ignore_ascii_case(var_name));
-                        env.push((var_name.to_ascii_lowercase(), num_token));
-                        continue;
+                if let Some(direct_val) = parse_finite_f64(&expr_sub.replace(',', "")) {
+                    let num_token = Formatter::copy_text(direct_val);
+                    if is_last {
+                        last_outcome = Some(CalcOutcome::Card(CalcResult::new(
+                            trimmed.to_string(),
+                            Payload::Value {
+                                display: Formatter::grouped(&num_token),
+                                copy_text: num_token.clone(),
+                            },
+                        )));
                     }
+                    env.retain(|(k, _)| !k.eq_ignore_ascii_case(var_name));
+                    env.push((var_name.to_ascii_lowercase(), num_token));
+                    continue;
                 }
                 let val_outcome = evaluate_with_context(&expr_sub, catalog, &inner_ctx);
                 if let CalcOutcome::Card(card) = val_outcome {
@@ -1678,7 +1258,7 @@ fn try_eval_variables_or_ans(
                             .next()
                             .unwrap_or(copy_text.as_str())
                             .replace(',', "");
-                        if num_token.parse::<f64>().is_ok_and(|v| v.is_finite()) {
+                        if parse_finite_f64(&num_token).is_some() {
                             env.retain(|(k, _)| !k.eq_ignore_ascii_case(var_name));
                             env.push((var_name.to_ascii_lowercase(), num_token));
                             if is_last {

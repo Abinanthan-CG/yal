@@ -1,7 +1,6 @@
 //! Pure onboarding state machine, public config/event types, and 1040×640 DIP hit-test geometry.
 
-use windows::Win32::Graphics::Direct2D::{Common::D2D_RECT_F, D2D1_ROUNDED_RECT};
-
+pub use crate::d2d_shared::DipRect;
 use crate::theme::{Color, Theme};
 
 // ============================================================================
@@ -156,81 +155,8 @@ pub enum OnboardingReply {
 pub type OnboardingCallback = Box<dyn Fn(OnboardingEvent) -> OnboardingReply>;
 
 // ============================================================================
-// Pure Layout Geometry & Hit-Test Targets (700.0 × 520.0 DIPs)
+// Pure Layout Geometry & Hit-Test Targets (1040.0 × 640.0 DIPs)
 // ============================================================================
-
-/// Axis-aligned rectangle in device-independent pixels (DIPs).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DipRect {
-    pub left: f32,
-    pub top: f32,
-    pub right: f32,
-    pub bottom: f32,
-}
-
-impl DipRect {
-    pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
-        Self {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-
-    pub fn width(self) -> f32 {
-        (self.right - self.left).max(0.0)
-    }
-
-    pub fn height(self) -> f32 {
-        (self.bottom - self.top).max(0.0)
-    }
-
-    pub fn center_x(self) -> f32 {
-        (self.left + self.right) * 0.5
-    }
-
-    pub fn center_y(self) -> f32 {
-        (self.top + self.bottom) * 0.5
-    }
-
-    pub fn contains(self, x: f32, y: f32) -> bool {
-        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
-    }
-
-    pub fn intersects(self, other: Self) -> bool {
-        self.left < other.right
-            && self.right > other.left
-            && self.top < other.bottom
-            && self.bottom > other.top
-    }
-
-    pub fn expand(self, delta: f32) -> Self {
-        Self {
-            left: self.left - delta,
-            top: self.top - delta,
-            right: self.right + delta,
-            bottom: self.bottom + delta,
-        }
-    }
-
-    pub fn to_d2d(self) -> D2D_RECT_F {
-        D2D_RECT_F {
-            left: self.left,
-            top: self.top,
-            right: self.right,
-            bottom: self.bottom,
-        }
-    }
-
-    pub fn to_rounded(self, radius: f32) -> D2D1_ROUNDED_RECT {
-        D2D1_ROUNDED_RECT {
-            rect: self.to_d2d(),
-            radiusX: radius,
-            radiusY: radius,
-        }
-    }
-}
 
 /// Floating bottom glass navigation dock (`44 DIP` tall, inset `8 DIP` from window edges).
 pub const DOCK_RECT: DipRect = DipRect::new(8.0, 588.0, 1032.0, 632.0);
@@ -319,11 +245,7 @@ impl OnboardingState {
         };
         let appearance = config.appearance;
         let window_mode = config.window_mode;
-        let launch_at_login = if config.portable_mode {
-            false
-        } else {
-            config.launch_at_login
-        };
+        let launch_at_login = !config.portable_mode && config.launch_at_login;
         Self {
             config,
             step: OnboardingStep::Welcome,
@@ -343,7 +265,7 @@ impl OnboardingState {
 
     pub fn default_focus_for_step(&self, step: OnboardingStep) -> HitTarget {
         match step {
-            OnboardingStep::Welcome => HitTarget::PrimaryCta,
+            OnboardingStep::Welcome | OnboardingStep::Ready => HitTarget::PrimaryCta,
             OnboardingStep::Hotkey => HitTarget::RecorderBox,
             OnboardingStep::Appearance => HitTarget::AppearanceCard(self.appearance),
             OnboardingStep::Tour => {
@@ -353,7 +275,6 @@ impl OnboardingState {
                     HitTarget::LaunchAtLogin
                 }
             }
-            OnboardingStep::Ready => HitTarget::PrimaryCta,
         }
     }
 
@@ -390,11 +311,7 @@ impl OnboardingState {
             appearance_changed: self.appearance_changed(),
             window_mode: self.window_mode,
             window_mode_changed: self.window_mode_changed(),
-            launch_at_login: if self.config.portable_mode {
-                false
-            } else {
-                self.launch_at_login
-            },
+            launch_at_login: !self.config.portable_mode && self.launch_at_login,
             autostart_changed: self.autostart_changed(),
         }
     }
@@ -500,7 +417,7 @@ impl OnboardingState {
         }
         let mut out = Vec::with_capacity(8);
         match self.step {
-            OnboardingStep::Welcome => {}
+            OnboardingStep::Welcome | OnboardingStep::Ready => {}
             OnboardingStep::Hotkey => {
                 out.push((HitTarget::RecorderBox, RECORDER_BOX_RECT));
                 if self.can_reset_hotkey() {
@@ -508,18 +425,12 @@ impl OnboardingState {
                 }
             }
             OnboardingStep::Appearance => {
-                out.push((
-                    HitTarget::AppearanceCard(OnboardingAppearance::System),
-                    APPEARANCE_CARD_RECTS[0],
-                ));
-                out.push((
-                    HitTarget::AppearanceCard(OnboardingAppearance::Dark),
-                    APPEARANCE_CARD_RECTS[1],
-                ));
-                out.push((
-                    HitTarget::AppearanceCard(OnboardingAppearance::Light),
-                    APPEARANCE_CARD_RECTS[2],
-                ));
+                for (app, rect) in OnboardingAppearance::ALL
+                    .into_iter()
+                    .zip(APPEARANCE_CARD_RECTS)
+                {
+                    out.push((HitTarget::AppearanceCard(app), rect));
+                }
                 out.push((
                     HitTarget::WindowModeCard(OnboardingWindowMode::Compact),
                     WINDOW_MODE_CARD_RECTS[0],
@@ -534,7 +445,6 @@ impl OnboardingState {
                     out.push((HitTarget::LaunchAtLogin, LAUNCH_AT_LOGIN_RECT));
                 }
             }
-            OnboardingStep::Ready => {}
         }
 
         if self.step != OnboardingStep::Welcome {
@@ -549,12 +459,6 @@ impl OnboardingState {
         self.interactive_targets()
             .into_iter()
             .find_map(|(target, rect)| rect.contains(x_dip, y_dip).then_some(target))
-    }
-
-    pub fn rect_for_target(&self, target: HitTarget) -> Option<DipRect> {
-        self.interactive_targets()
-            .into_iter()
-            .find_map(|(t, r)| (t == target).then_some(r))
     }
 
     pub fn cycle_focus(&mut self, forward: bool) {
@@ -590,48 +494,59 @@ impl OnboardingState {
 }
 
 pub fn default_tour_items(hotkey_label: &str) -> Vec<TourFeatureItem> {
-    vec![
-        TourFeatureItem {
-            title: "App & File Search".to_string(),
-            subtitle: "Instant fuzzy launch".to_string(),
-            shortcut: hotkey_label.to_string(),
-            accent: Color::rgb(0x4F, 0xA3, 0xF8),
-            glyph: "⚡".to_string(),
-        },
-        TourFeatureItem {
-            title: "Clipboard History".to_string(),
-            subtitle: "Text, images & pin".to_string(),
-            shortcut: "Ctrl+Shift+V".to_string(),
-            accent: Color::rgb(0xA7, 0x8B, 0xFA),
-            glyph: "📋".to_string(),
-        },
-        TourFeatureItem {
-            title: "Snippets & Macros".to_string(),
-            subtitle: "Dynamic placeholders".to_string(),
-            shortcut: "Ctrl+Shift+S".to_string(),
-            accent: Color::rgb(0x10, 0xB9, 0x81),
-            glyph: "✨".to_string(),
-        },
-        TourFeatureItem {
-            title: "Calculator & Dates".to_string(),
-            subtitle: "Math, units & timezones".to_string(),
-            shortcut: "2 + 2".to_string(),
-            accent: Color::rgb(0xF5, 0x9E, 0x0B),
-            glyph: "∑".to_string(),
-        },
-        TourFeatureItem {
-            title: "Window Snapper".to_string(),
-            subtitle: "Halves, thirds & center".to_string(),
-            shortcut: "Ctrl+Alt+←".to_string(),
-            accent: Color::rgb(0x38, 0xBD, 0xF8),
-            glyph: "⊞".to_string(),
-        },
-        TourFeatureItem {
-            title: "Screen OCR & Color".to_string(),
-            subtitle: "Extract text & HEX".to_string(),
-            shortcut: "Ctrl+Shift+O".to_string(),
-            accent: Color::rgb(0xFF, 0x6B, 0x6B),
-            glyph: "⌖".to_string(),
-        },
+    [
+        (
+            "App & File Search",
+            "Instant fuzzy launch",
+            hotkey_label,
+            Color::rgb(0x4F, 0xA3, 0xF8),
+            "⚡",
+        ),
+        (
+            "Clipboard History",
+            "Text, images & pin",
+            "Ctrl+Shift+V",
+            Color::rgb(0xA7, 0x8B, 0xFA),
+            "📋",
+        ),
+        (
+            "Snippets & Macros",
+            "Dynamic placeholders",
+            "Ctrl+Shift+S",
+            Color::rgb(0x10, 0xB9, 0x81),
+            "✨",
+        ),
+        (
+            "Calculator & Dates",
+            "Math, units & timezones",
+            "2 + 2",
+            Color::rgb(0xF5, 0x9E, 0x0B),
+            "∑",
+        ),
+        (
+            "Window Snapper",
+            "Halves, thirds & center",
+            "Ctrl+Alt+←",
+            Color::rgb(0x38, 0xBD, 0xF8),
+            "⊞",
+        ),
+        (
+            "Screen OCR & Color",
+            "Extract text & HEX",
+            "Ctrl+Shift+O",
+            Color::rgb(0xFF, 0x6B, 0x6B),
+            "⌖",
+        ),
     ]
+    .into_iter()
+    .map(
+        |(title, subtitle, shortcut, accent, glyph)| TourFeatureItem {
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            shortcut: shortcut.to_string(),
+            accent,
+            glyph: glyph.to_string(),
+        },
+    )
+    .collect()
 }

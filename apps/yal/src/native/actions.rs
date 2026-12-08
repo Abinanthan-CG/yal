@@ -7,15 +7,15 @@ use std::time::Instant;
 
 use tc_clipboard::{ItemKind, PickerColorFormat};
 use tc_platform::Clipboard;
-use tc_ui::{ActionKey, ActionMenuModel, PaletteHandle, PaletteReply, ToastKind, ToastModel};
+use tc_ui::{ActionKey, ActionMenuModel, PaletteHandle, PaletteReply, ToastKind};
 
 use crate::actions::{self, LauncherActionMeta};
 use crate::hotkeys;
 use crate::launcher::{parse_numeric_answer, LauncherState, CALCULATOR_SECTION, FILE_SECTION};
 use crate::open::Runner;
 use crate::screens::{
-    calc_history_model, color_history_model, emoji_model, files_model, notes_model,
-    ocr_preview_model, quicklinks_model, set_alias_model, snippets_model,
+    calc_history_model, color_history_model, emoji_model, notes_model, ocr_preview_model,
+    quicklinks_model, set_alias_model, snippets_model,
 };
 use crate::shell::{spawn_rates_refresh, RATES_FILE};
 use crate::tools;
@@ -23,21 +23,22 @@ use crate::tools;
 use super::activate::{
     enter_edit_clipboard, handle_activate, handle_copy_chord, handle_escape_or_back,
     handle_quaternary, handle_tertiary, paste_next_from_queue, restore_launcher_query,
+    restore_settings_view,
 };
 use super::render_model::{
     build_clipboard_screen_model, build_root_search_rows, is_compact_window_mode,
-    model_for_with_icons, rebuild_current_model,
+    model_for_with_icons, rebuild_current_model, rebuild_reply,
 };
 use super::screens_nav::{
-    enter_calc_history, enter_clipboard, enter_create_note, enter_create_quicklink,
-    enter_create_snippet, enter_launcher, enter_quicklink_arg, enter_quicklinks,
-    suggestions_with_favorites,
+    build_files_model, enter_calc_history, enter_clipboard, enter_create_note,
+    enter_create_quicklink, enter_create_snippet, enter_files_directory, enter_launcher,
+    enter_quicklink_arg, enter_quicklinks, suggestions_with_favorites,
 };
 use super::settings::{collect_settings_rows, settings_model_for};
 use super::state::{
-    lock_or_recover, lock_shown, CapturedHotkeyEvent, Mode, NativeContext, RecordingTarget, Shown,
-    APPLICATIONS, COMMAND_HOTKEY_CAPTURED, INLINE_SNIPPET_PREFIX, KEY_RECORD_CMD_HOTKEY_PREFIX,
-    ROOT_QUICKLINK_PREFIX,
+    lock_or_recover, lock_shown, toast, update_with_toast, CapturedHotkeyEvent, Mode,
+    NativeContext, RecordingTarget, Shown, APPLICATIONS, COMMAND_HOTKEY_CAPTURED,
+    INLINE_SNIPPET_PREFIX, KEY_RECORD_CMD_HOTKEY_PREFIX, ROOT_QUICKLINK_PREFIX,
 };
 
 pub(super) fn start_hotkey_capture(
@@ -53,34 +54,46 @@ pub(super) fn start_hotkey_capture(
     let slot = Arc::clone(&shown.captured_hotkey);
     let h_slot = Arc::clone(handle_slot);
     let started = ctx.hotkeys.begin_capture(move |result| {
-        let event = match result {
+        *lock_or_recover(&slot) = Some(match result {
             Some(trigger) => CapturedHotkeyEvent::Trigger(trigger),
             None => CapturedHotkeyEvent::Cancelled,
-        };
-        *lock_or_recover(&slot) = Some(event);
+        });
         if let Some(handle) = *lock_or_recover(&h_slot) {
             tc_ui::post_command(handle, COMMAND_HOTKEY_CAPTURED);
         }
     });
     if !started {
-        let toast = ToastModel {
-            kind: ToastKind::Error,
-            message: "Global hotkey hook is not active".to_string(),
-        };
-        return match rebuild_current_model(Some(ctx), shown, Some(toast)) {
-            Some(model) => PaletteReply::Update(model),
-            None => PaletteReply::Keep,
-        };
+        return rebuild_reply(
+            Some(ctx),
+            shown,
+            Some(toast(ToastKind::Error, "Global hotkey hook is not active")),
+        );
     }
     shown.recording_hotkey = Some(target);
-    let toast = ToastModel {
-        kind: ToastKind::Info,
-        message: format!("Press shortcut for {label} (Esc to cancel)"),
+    rebuild_reply(
+        Some(ctx),
+        shown,
+        Some(toast(
+            ToastKind::Info,
+            format!("Press shortcut for {label} (Esc to cancel)"),
+        )),
+    )
+}
+
+fn take_selected_file_or_launcher_target(
+    shown_lock: &Arc<Mutex<Shown>>,
+    selected: usize,
+) -> Option<String> {
+    let mut shown = lock_shown(shown_lock);
+    let target = match shown.mode {
+        Mode::Launcher => shown.rows.get(selected).map(|r| r.target.clone()),
+        Mode::Files => shown.file_rows.get(selected).map(|r| r.target.clone()),
+        _ => None,
     };
-    match rebuild_current_model(Some(ctx), shown, Some(toast)) {
-        Some(model) => PaletteReply::Update(model),
-        None => PaletteReply::Keep,
+    if target.is_some() {
+        shown.last_dismissed_at = Some(Instant::now());
     }
+    target
 }
 
 pub(super) fn handle_action(
@@ -92,7 +105,6 @@ pub(super) fn handle_action(
     handle_slot: &Arc<Mutex<Option<PaletteHandle>>>,
     close_with_hud: &dyn Fn(String) -> PaletteReply,
 ) -> PaletteReply {
-    // Back chord (`Alt+Left` / `Ctrl+[`) works even without NativeContext.
     if action == ActionKey::Back {
         return handle_escape_or_back(shown_lock, launcher, ctx, false, &|| PaletteReply::Keep);
     }
@@ -104,23 +116,20 @@ pub(super) fn handle_action(
     shown.selected = selected;
 
     if action == ActionKey::CtrlE {
-        if shown.mode == Mode::Clipboard {
-            return enter_edit_clipboard(ctx, &mut shown, selected);
-        }
-        return PaletteReply::Keep;
+        return if shown.mode == Mode::Clipboard {
+            enter_edit_clipboard(ctx, &mut shown, selected)
+        } else {
+            PaletteReply::Keep
+        };
     }
 
-    // 0. `Down` while in Compact Mode: expand the single-bar palette into Suggestions.
     if action == ActionKey::Expand {
         if shown.mode == Mode::Launcher && !shown.compact_expanded {
             shown.compact_expanded = true;
-            let q = shown.query.clone();
-            let rows = shown.rows.clone();
-            let is_suggestions = q.trim().is_empty();
             return PaletteReply::Update(model_for_with_icons(
-                &q,
-                &rows,
-                is_suggestions,
+                &shown.query,
+                &shown.rows,
+                shown.query.trim().is_empty(),
                 0,
                 ctx,
                 &shown,
@@ -129,7 +138,6 @@ pub(super) fn handle_action(
         return PaletteReply::Keep;
     }
 
-    // 1. Floating `Ctrl+K` Action Panel toggle across ALL screens.
     if action == ActionKey::CtrlK {
         if shown.mode == Mode::Launcher
             && shown.query.trim().is_empty()
@@ -140,10 +148,7 @@ pub(super) fn handle_action(
         }
         if shown.action_menu_open {
             shown.action_menu_open = false;
-            return match rebuild_current_model(ctx, &mut shown, None) {
-                Some(model) => PaletteReply::Update(model),
-                None => PaletteReply::Keep,
-            };
+            return rebuild_reply(ctx, &mut shown, None);
         }
         if let Some(menu) = build_action_menu_for_current(ctx, &shown, selected) {
             shown.action_menu_open = true;
@@ -155,7 +160,6 @@ pub(super) fn handle_action(
         return PaletteReply::Keep;
     }
 
-    // 2. `Ctrl+I`: Toggle Master-Detail preview pane on/off cleanly.
     if action == ActionKey::CtrlI {
         shown.show_detail = !shown.show_detail;
         shown.action_menu_open = false;
@@ -164,34 +168,26 @@ pub(super) fn handle_action(
         } else {
             "Preview pane hidden"
         };
-        let toast = ToastModel {
-            kind: ToastKind::Info,
-            message: msg.to_string(),
-        };
-        return match rebuild_current_model(ctx, &mut shown, Some(toast)) {
-            Some(model) => PaletteReply::Update(model),
-            None => PaletteReply::Keep,
-        };
+        return rebuild_reply(ctx, &mut shown, Some(toast(ToastKind::Info, msg)));
     }
 
-    // 3. `Shift+Tab`: step out of Quicklink inline argument mode, alias edit, or drilled folder.
     if action == ActionKey::ShiftTab {
-        match shown.mode.clone() {
+        return match shown.mode.clone() {
             Mode::QuicklinkArg {
                 from_launcher,
                 previous_query,
                 ..
             } => {
                 if from_launcher {
-                    return restore_launcher_query(launcher, ctx, &mut shown, previous_query);
+                    restore_launcher_query(launcher, ctx, &mut shown, previous_query)
+                } else if let Some(ctx) = ctx {
+                    enter_quicklinks(ctx, &mut shown)
+                } else {
+                    enter_launcher(launcher, ctx, &mut shown, true)
                 }
-                if let Some(ctx) = ctx {
-                    return enter_quicklinks(ctx, &mut shown);
-                }
-                return enter_launcher(launcher, ctx, &mut shown, true);
             }
             Mode::SetAlias { previous_query, .. } => {
-                return restore_launcher_query(launcher, ctx, &mut shown, previous_query);
+                restore_launcher_query(launcher, ctx, &mut shown, previous_query)
             }
             Mode::EditSettingValue {
                 previous_query,
@@ -199,18 +195,10 @@ pub(super) fn handle_action(
                 ..
             } => {
                 if let Some(ctx) = ctx {
-                    let rows = collect_settings_rows(ctx, &previous_query);
-                    let sel = previous_selected.min(rows.len().saturating_sub(1));
-                    shown.mode = Mode::Settings;
-                    shown.query = previous_query.clone();
-                    shown.settings_rows = rows.clone();
-                    shown.selected = sel;
-                    return PaletteReply::UpdateWithEdit(
-                        previous_query.clone(),
-                        settings_model_for(&previous_query, &rows, sel),
-                    );
+                    restore_settings_view(ctx, &mut shown, previous_query, previous_selected, None)
+                } else {
+                    enter_launcher(launcher, ctx, &mut shown, true)
                 }
-                return enter_launcher(launcher, ctx, &mut shown, true);
             }
             Mode::Files => {
                 if let Some(dir) = shown.file_dir.clone() {
@@ -218,37 +206,17 @@ pub(super) fn handle_action(
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .map(Path::to_path_buf);
-                    shown.file_dir = next_dir.clone();
-                    shown.file_dir_cache = None;
-                    shown.query.clear();
-                    shown.selected = 0;
-                    let filter = shown.file_filter;
-                    let rows = shown.filtered_file_rows(launcher, "");
-                    let indexing = ctx.is_some_and(|c| c.features.is_file_indexing());
-                    let show_detail = shown.show_detail;
-                    shown.file_rows = rows.clone();
-                    let model = files_model(
-                        "",
-                        &rows,
-                        filter,
-                        next_dir.as_deref(),
-                        indexing,
-                        0,
-                        show_detail,
-                        |target| shown.lookup_or_queue_icon(target),
-                    );
-                    return PaletteReply::UpdateWithEdit(String::new(), model);
+                    enter_files_directory(&mut shown, launcher, ctx, next_dir)
+                } else {
+                    PaletteReply::Keep
                 }
-                return PaletteReply::Keep;
             }
-            _ => return PaletteReply::Keep,
-        }
+            _ => PaletteReply::Keep,
+        };
     }
 
-    // 4. `Tab`: Calculator answer into search bar, Quicklink inline argument pill,
-    //    File Search folder drilling, Clipboard filter cycling, or empty-root flip to Clipboard.
     if action == ActionKey::Tab {
-        match shown.mode.clone() {
+        return match shown.mode.clone() {
             Mode::Launcher => {
                 if let Some(row) = shown.rows.get(selected).cloned() {
                     if row.kind == CALCULATOR_SECTION {
@@ -257,21 +225,21 @@ pub(super) fn handle_action(
                         }
                         return restore_launcher_query(launcher, ctx, &mut shown, row.target);
                     }
-                    if let Some(ql_name) = row.id.strip_prefix(ROOT_QUICKLINK_PREFIX) {
-                        if let Some(ctx) = ctx {
-                            if let Some(link) = ctx
-                                .features
-                                .search_quicklinks("")
-                                .into_iter()
-                                .find(|l| l.name == ql_name && l.needs_query())
-                            {
-                                return enter_quicklink_arg(
-                                    link,
-                                    true,
-                                    shown.query.clone(),
-                                    &mut shown,
-                                );
-                            }
+                    if let (Some(ql_name), Some(ctx)) =
+                        (row.id.strip_prefix(ROOT_QUICKLINK_PREFIX), ctx)
+                    {
+                        if let Some(link) = ctx
+                            .features
+                            .search_quicklinks("")
+                            .into_iter()
+                            .find(|l| l.name == ql_name && l.needs_query())
+                        {
+                            return enter_quicklink_arg(
+                                link,
+                                true,
+                                shown.query.clone(),
+                                &mut shown,
+                            );
                         }
                     }
                 }
@@ -280,43 +248,29 @@ pub(super) fn handle_action(
                         return enter_clipboard(ctx, &mut shown);
                     }
                 }
-                return PaletteReply::Keep;
+                PaletteReply::Keep
             }
             Mode::Files => {
-                if let Some(row) = shown.file_rows.get(selected).cloned() {
-                    if row.is_dir == Some(true) {
-                        let next_dir = PathBuf::from(&row.target);
-                        shown.file_dir = Some(next_dir.clone());
-                        shown.file_dir_cache = None;
-                        shown.query.clear();
-                        shown.selected = 0;
-                        let filter = shown.file_filter;
-                        let rows = shown.filtered_file_rows(launcher, "");
-                        let indexing = ctx.is_some_and(|c| c.features.is_file_indexing());
-                        let show_detail = shown.show_detail;
-                        shown.file_rows = rows.clone();
-                        let model = files_model(
-                            "",
-                            &rows,
-                            filter,
-                            Some(&next_dir),
-                            indexing,
-                            0,
-                            show_detail,
-                            |target| shown.lookup_or_queue_icon(target),
-                        );
-                        return PaletteReply::UpdateWithEdit(String::new(), model);
-                    }
+                if let Some(row) = shown
+                    .file_rows
+                    .get(selected)
+                    .filter(|r| r.is_dir == Some(true))
+                {
+                    let next_dir = Some(PathBuf::from(&row.target));
+                    return enter_files_directory(&mut shown, launcher, ctx, next_dir);
                 }
-                return PaletteReply::Keep;
+                PaletteReply::Keep
             }
             Mode::Quicklinks => {
-                if let Some(link) = shown.quicklinks.get(selected).cloned() {
-                    if link.needs_query() {
-                        return enter_quicklink_arg(link, false, shown.query.clone(), &mut shown);
-                    }
+                if let Some(link) = shown
+                    .quicklinks
+                    .get(selected)
+                    .filter(|l| l.needs_query())
+                    .cloned()
+                {
+                    return enter_quicklink_arg(link, false, shown.query.clone(), &mut shown);
                 }
-                return PaletteReply::Keep;
+                PaletteReply::Keep
             }
             Mode::CalcHistory => {
                 let copy_text = if let Some(live) = shown.calc_live.as_ref() {
@@ -325,7 +279,7 @@ pub(super) fn handle_action(
                     } else {
                         shown
                             .calc_entries
-                            .get(selected.saturating_sub(1))
+                            .get(selected - 1)
                             .map(|e| e.copy_text.clone())
                     }
                 } else {
@@ -338,9 +292,10 @@ pub(super) fn handle_action(
                     if let Some(val) = parse_numeric_answer(&ans_text) {
                         launcher.set_last_calc_answer(Some(val));
                     }
-                    return restore_launcher_query(launcher, ctx, &mut shown, ans_text);
+                    restore_launcher_query(launcher, ctx, &mut shown, ans_text)
+                } else {
+                    PaletteReply::Keep
                 }
-                return PaletteReply::Keep;
             }
             Mode::Clipboard => {
                 let Some(ctx) = ctx else {
@@ -348,29 +303,32 @@ pub(super) fn handle_action(
                 };
                 shown.clipboard_filter = shown.clipboard_filter.next();
                 let q = shown.query.clone();
-                let filter = shown.clipboard_filter;
-                let items = ctx.features.search_clipboard_view(&q, filter);
+                let items = ctx
+                    .features
+                    .search_clipboard_view(&q, shown.clipboard_filter);
                 shown.clipboard_items = items.clone();
                 shown.selected = 0;
-                return PaletteReply::Update(build_clipboard_screen_model(
-                    ctx, &mut shown, &q, &items, 0,
-                ));
+                PaletteReply::Update(build_clipboard_screen_model(ctx, &mut shown, &q, &items, 0))
             }
             Mode::ColorHistory => {
                 let Some(ctx) = ctx else {
                     return PaletteReply::Keep;
                 };
                 let next = tools::cycle_color_format(&*ctx.settings);
-                let q = shown.query.clone();
-                let entries = shown.color_entries.clone();
-                let sel = selected.min(entries.len().saturating_sub(1));
+                let sel = selected.min(shown.color_entries.len().saturating_sub(1));
                 shown.selected = sel;
-                let mut model = color_history_model(&q, &entries, sel, shown.show_detail, next);
-                model.toast = Some(ToastModel {
-                    kind: ToastKind::Info,
-                    message: format!("Default format: {}", next.label()),
-                });
-                return PaletteReply::Update(model);
+                let model = color_history_model(
+                    &shown.query,
+                    &shown.color_entries,
+                    sel,
+                    shown.show_detail,
+                    next,
+                );
+                update_with_toast(
+                    model,
+                    ToastKind::Info,
+                    format!("Default format: {}", next.label()),
+                )
             }
             Mode::OcrPreview => {
                 let Some(state) = shown.ocr_preview.as_mut() else {
@@ -378,75 +336,52 @@ pub(super) fn handle_action(
                 };
                 state.toggle_mode();
                 let mode_label = state.mode.label();
-                let mut model = ocr_preview_model(state, selected);
-                model.toast = Some(ToastModel {
-                    kind: ToastKind::Info,
-                    message: format!("Switched to {mode_label} mode"),
-                });
-                return PaletteReply::Update(model);
+                let model = ocr_preview_model(state, selected);
+                update_with_toast(
+                    model,
+                    ToastKind::Info,
+                    format!("Switched to {mode_label} mode"),
+                )
             }
-            _ => return PaletteReply::Keep,
-        }
+            _ => PaletteReply::Keep,
+        };
     }
 
-    // 5. `Ctrl+H`: toggle hidden (dot-prefixed) files in File Search.
     if action == ActionKey::CtrlH && shown.mode == Mode::Files {
         shown.show_hidden_files = !shown.show_hidden_files;
         shown.file_dir_cache = None;
-        let query = shown.query.clone();
-        let filter = shown.file_filter;
-        let current_dir = shown.file_dir.clone();
-        let rows = shown.filtered_file_rows(launcher, &query);
-        let indexing = ctx.is_some_and(|c| c.features.is_file_indexing());
-        let show_detail = shown.show_detail;
-        shown.file_rows = rows.clone();
-        shown.selected = 0;
-        let mut model = files_model(
-            &query,
-            &rows,
-            filter,
-            current_dir.as_deref(),
-            indexing,
-            0,
-            show_detail,
-            |target| shown.lookup_or_queue_icon(target),
-        );
-        model.toast = Some(ToastModel {
-            kind: ToastKind::Info,
-            message: if shown.show_hidden_files {
-                "Showing hidden files".to_string()
-            } else {
-                "Hiding dot files".to_string()
-            },
-        });
-        return PaletteReply::Update(model);
+        let msg = if shown.show_hidden_files {
+            "Showing hidden files"
+        } else {
+            "Hiding dot files"
+        };
+        let model = build_files_model(&mut shown, launcher, ctx, 0);
+        return update_with_toast(model, ToastKind::Info, msg);
     }
 
-    // 6. `Ctrl+R`: Refresh live FX rates (Launcher/Calc) or re-index files (Files).
     if action == ActionKey::CtrlR {
         if let Some(ctx) = ctx {
             match shown.mode {
                 Mode::Launcher | Mode::CalcHistory => {
-                    let rates_path = ctx.features.data_dir.join(RATES_FILE);
-                    spawn_rates_refresh(Arc::clone(launcher), rates_path, true);
-                    let toast = ToastModel {
-                        kind: ToastKind::Info,
-                        message: "Refreshing exchange rates…".to_string(),
-                    };
-                    if let Some(model) = rebuild_current_model(Some(ctx), &mut shown, Some(toast)) {
-                        return PaletteReply::Update(model);
-                    }
+                    spawn_rates_refresh(
+                        Arc::clone(launcher),
+                        ctx.features.data_dir.join(RATES_FILE),
+                        true,
+                    );
+                    return rebuild_reply(
+                        Some(ctx),
+                        &mut shown,
+                        Some(toast(ToastKind::Info, "Refreshing exchange rates…")),
+                    );
                 }
                 Mode::Files => {
                     ctx.features
                         .trigger_file_index(Arc::clone(launcher), Some(Arc::clone(handle_slot)));
-                    let toast = ToastModel {
-                        kind: ToastKind::Info,
-                        message: "Re-indexing files in background…".to_string(),
-                    };
-                    if let Some(model) = rebuild_current_model(Some(ctx), &mut shown, Some(toast)) {
-                        return PaletteReply::Update(model);
-                    }
+                    return rebuild_reply(
+                        Some(ctx),
+                        &mut shown,
+                        Some(toast(ToastKind::Info, "Re-indexing files in background…")),
+                    );
                 }
                 _ => {}
             }
@@ -459,38 +394,32 @@ pub(super) fn handle_action(
     };
 
     match (&shown.mode, action) {
-        // Launcher Ctrl+P: Pin / unpin selected app as a Favorite!
         (Mode::Launcher, ActionKey::CtrlP) => {
-            if let Some(row) = shown.rows.get(selected).cloned() {
-                if row.kind == APPLICATIONS {
-                    let pinned = ctx.features.toggle_favorite(&row.id);
-                    let q = shown.query.clone();
-                    let is_suggestions = q.trim().is_empty();
-                    let rows = if is_suggestions {
-                        suggestions_with_favorites(launcher, Some(ctx))
-                    } else {
-                        shown.rows.clone()
-                    };
-                    shown.rows = rows.clone();
-                    let sel = selected.min(rows.len().saturating_sub(1));
-                    shown.selected = sel;
-                    let mut model =
-                        model_for_with_icons(&q, &rows, is_suggestions, sel, Some(ctx), &shown);
-                    model.toast = Some(ToastModel {
-                        kind: ToastKind::Success,
-                        message: if pinned {
-                            format!("Pinned {}", row.name)
-                        } else {
-                            format!("Unpinned {}", row.name)
-                        },
-                    });
-                    return PaletteReply::Update(model);
+            if let Some(row) = shown
+                .rows
+                .get(selected)
+                .filter(|r| r.kind == APPLICATIONS)
+                .cloned()
+            {
+                let pinned = ctx.features.toggle_favorite(&row.id);
+                let q = shown.query.clone();
+                let is_suggestions = q.trim().is_empty();
+                if is_suggestions {
+                    shown.rows = suggestions_with_favorites(launcher, Some(ctx));
                 }
+                let sel = selected.min(shown.rows.len().saturating_sub(1));
+                shown.selected = sel;
+                let model =
+                    model_for_with_icons(&q, &shown.rows, is_suggestions, sel, Some(ctx), &shown);
+                let msg = if pinned {
+                    format!("Pinned {}", row.name)
+                } else {
+                    format!("Unpinned {}", row.name)
+                };
+                return update_with_toast(model, ToastKind::Success, msg);
             }
             PaletteReply::Keep
         }
-
-        // Launcher Ctrl+Delete: Move file to Recycle Bin or delete snippet/quicklink.
         (Mode::Launcher, ActionKey::CtrlDelete) => {
             if let Some(row) = shown.rows.get(selected).cloned() {
                 if row.kind == FILE_SECTION {
@@ -499,107 +428,79 @@ pub(super) fn handle_action(
                     let _ = tc_platform_win::recycle(&row.target);
                     return close_with_hud("Moved to Recycle Bin".to_string());
                 }
-                if let Some(sid) = row.id.strip_prefix(INLINE_SNIPPET_PREFIX) {
+                let deleted_label = if let Some(sid) = row.id.strip_prefix(INLINE_SNIPPET_PREFIX) {
                     ctx.features.delete_snippet(sid);
                     ctx.hotkeys
                         .sync_snippet_keywords(&ctx.settings, Arc::clone(&ctx.features));
-                    let q = shown.query.clone();
-                    let rows = build_root_search_rows(launcher, Some(ctx), &q);
-                    shown.rows = rows.clone();
-                    let sel = selected.min(rows.len().saturating_sub(1));
-                    shown.selected = sel;
-                    let mut model = model_for_with_icons(&q, &rows, false, sel, Some(ctx), &shown);
-                    model.toast = Some(ToastModel {
-                        kind: ToastKind::Info,
-                        message: "Deleted Snippet".to_string(),
-                    });
-                    return PaletteReply::Update(model);
-                }
-                if let Some(ql_name) = row.id.strip_prefix(ROOT_QUICKLINK_PREFIX) {
+                    Some("Deleted Snippet")
+                } else if let Some(ql_name) = row.id.strip_prefix(ROOT_QUICKLINK_PREFIX) {
                     ctx.features.delete_quicklink(ql_name);
+                    Some("Deleted Quicklink")
+                } else {
+                    None
+                };
+                if let Some(msg) = deleted_label {
                     let q = shown.query.clone();
                     let rows = build_root_search_rows(launcher, Some(ctx), &q);
-                    shown.rows = rows.clone();
                     let sel = selected.min(rows.len().saturating_sub(1));
+                    shown.rows = rows.clone();
                     shown.selected = sel;
-                    let mut model = model_for_with_icons(&q, &rows, false, sel, Some(ctx), &shown);
-                    model.toast = Some(ToastModel {
-                        kind: ToastKind::Info,
-                        message: "Deleted Quicklink".to_string(),
-                    });
-                    return PaletteReply::Update(model);
+                    let model = model_for_with_icons(&q, &rows, false, sel, Some(ctx), &shown);
+                    return update_with_toast(model, ToastKind::Info, msg);
                 }
             }
             PaletteReply::Keep
         }
-
-        // Notes Ctrl+Delete: Remove selected note.
         (Mode::Notes, ActionKey::CtrlDelete) => {
             if let Some(note) = shown.notes.get(selected).cloned() {
                 ctx.features.delete_note(&note.path);
-                let q = shown.query.clone();
-                let list = ctx.features.search_notes(&q);
+                let list = ctx.features.search_notes(&shown.query);
                 let next_sel = selected.min(list.len().saturating_sub(1));
                 shown.notes = list.clone();
                 shown.selected = next_sel;
-                let mut model = notes_model(&q, &list, next_sel, shown.show_detail);
-                model.toast = Some(ToastModel {
-                    kind: ToastKind::Info,
-                    message: "Deleted Note".to_string(),
-                });
-                return PaletteReply::Update(model);
+                let model = notes_model(&shown.query, &list, next_sel, shown.show_detail);
+                return update_with_toast(model, ToastKind::Info, "Deleted Note");
             }
             PaletteReply::Keep
         }
-
-        // Quicklinks Ctrl+Delete: Remove selected quicklink.
         (Mode::Quicklinks, ActionKey::CtrlDelete) => {
             if let Some(link) = shown.quicklinks.get(selected).cloned() {
                 ctx.features.delete_quicklink(&link.name);
-                let q = shown.query.clone();
-                let list = ctx.features.search_quicklinks(&q);
+                let list = ctx.features.search_quicklinks(&shown.query);
                 let next_sel = selected.min(list.len().saturating_sub(1));
                 shown.quicklinks = list.clone();
                 shown.selected = next_sel;
-                let mut model = quicklinks_model(&q, &list, next_sel, shown.show_detail);
-                model.toast = Some(ToastModel {
-                    kind: ToastKind::Info,
-                    message: "Deleted Quicklink".to_string(),
-                });
-                return PaletteReply::Update(model);
+                let model = quicklinks_model(&shown.query, &list, next_sel, shown.show_detail);
+                return update_with_toast(model, ToastKind::Info, "Deleted Quicklink");
             }
             PaletteReply::Keep
         }
-
-        // Settings Ctrl+Delete: Clear a bound built-in Action Hotkey.
         (Mode::Settings, ActionKey::CtrlDelete) => {
             if let Some(setting) = shown.settings_rows.get(selected).cloned() {
                 if let Some(entry_id) = setting.key.strip_prefix(KEY_RECORD_CMD_HOTKEY_PREFIX) {
                     let _ = hotkeys::set_command_hotkey(&*ctx.settings, entry_id, None);
                     ctx.hotkeys.reload_bindings(&ctx.settings);
-                    let q = shown.query.clone();
-                    let updated = collect_settings_rows(ctx, &q);
+                    let updated = collect_settings_rows(ctx, &shown.query);
                     let clamped = selected.min(updated.len().saturating_sub(1));
                     shown.settings_rows = updated.clone();
                     shown.selected = clamped;
-                    let mut model = settings_model_for(&q, &updated, clamped);
-                    model.toast = Some(ToastModel {
-                        kind: ToastKind::Info,
-                        message: format!("Cleared hotkey for {}", setting.label),
-                    });
-                    return PaletteReply::Update(model);
+                    let model = settings_model_for(&shown.query, &updated, clamped);
+                    return update_with_toast(
+                        model,
+                        ToastKind::Info,
+                        format!("Cleared hotkey for {}", setting.label),
+                    );
                 }
             }
             PaletteReply::Keep
         }
-
-        // Clipboard actions: Ctrl+P Pin, Ctrl+Delete Remove.
         (Mode::Clipboard, ActionKey::CtrlP) => {
             if let Some(item) = shown.clipboard_items.get(selected).cloned() {
                 ctx.features.toggle_clipboard_pin(&item);
                 let q = shown.query.clone();
-                let filter = shown.clipboard_filter;
-                let items = ctx.features.search_clipboard_view(&q, filter);
+                let items = ctx
+                    .features
+                    .search_clipboard_view(&q, shown.clipboard_filter);
                 let next_sel = selected.min(items.len().saturating_sub(1));
                 shown.clipboard_items = items.clone();
                 shown.selected = next_sel;
@@ -614,79 +515,47 @@ pub(super) fn handle_action(
                 ctx.features.remove_clipboard_item(&item);
                 shown.clipboard_thumbs.remove(&item.id);
                 let q = shown.query.clone();
-                let filter = shown.clipboard_filter;
-                let items = ctx.features.search_clipboard_view(&q, filter);
+                let items = ctx
+                    .features
+                    .search_clipboard_view(&q, shown.clipboard_filter);
                 let next_sel = selected.min(items.len().saturating_sub(1));
                 shown.clipboard_items = items.clone();
                 shown.selected = next_sel;
-                let mut model = build_clipboard_screen_model(ctx, &mut shown, &q, &items, next_sel);
-                model.toast = Some(ToastModel {
-                    kind: ToastKind::Info,
-                    message: "Deleted Entry".to_string(),
-                });
-                return PaletteReply::Update(model);
+                let model = build_clipboard_screen_model(ctx, &mut shown, &q, &items, next_sel);
+                return update_with_toast(model, ToastKind::Info, "Deleted Entry");
             }
             PaletteReply::Keep
         }
-
-        // Emoji actions: Ctrl+P Pin/Unpin selected emoji cell.
         (Mode::Emoji, ActionKey::CtrlP) => {
             if let Some(cell) = shown.emoji_cells.get(selected).cloned() {
                 ctx.features.toggle_emoji_pin(&cell.glyph);
-                let q = shown.query.clone();
-                let cells = ctx.features.emoji_cells(&q);
+                let cells = ctx.features.emoji_cells(&shown.query);
                 let next_sel = selected.min(cells.len().saturating_sub(1));
                 shown.emoji_cells = cells.clone();
                 shown.selected = next_sel;
-                return PaletteReply::Update(emoji_model(&q, cells, next_sel));
+                return PaletteReply::Update(emoji_model(&shown.query, cells, next_sel));
             }
             PaletteReply::Keep
         }
-
-        // Snippets Ctrl+Delete: Remove selected snippet.
         (Mode::Snippets, ActionKey::CtrlDelete) => {
             if let Some(rec) = shown.snippets.get(selected).cloned() {
                 ctx.features.delete_snippet(&rec.id());
                 ctx.hotkeys
                     .sync_snippet_keywords(&ctx.settings, Arc::clone(&ctx.features));
-                let q = shown.query.clone();
-                let list = ctx.features.search_snippets(&q);
+                let list = ctx.features.search_snippets(&shown.query);
                 let next_sel = selected.min(list.len().saturating_sub(1));
                 shown.snippets = list.clone();
                 shown.selected = next_sel;
-                let mut model = snippets_model(&q, &list, next_sel, shown.show_detail, |r| {
+                let model = snippets_model(&shown.query, &list, next_sel, shown.show_detail, |r| {
                     ctx.features.expand_snippet(r)
                 });
-                model.toast = Some(ToastModel {
-                    kind: ToastKind::Info,
-                    message: "Deleted Snippet".to_string(),
-                });
-                return PaletteReply::Update(model);
+                return update_with_toast(model, ToastKind::Info, "Deleted Snippet");
             }
             PaletteReply::Keep
         }
-
-        // Files actions: Ctrl+P Cycle FileType filter, Ctrl+Delete Move to Recycle Bin.
         (Mode::Files, ActionKey::CtrlP) => {
             shown.file_filter = shown.file_filter.next();
-            let q = shown.query.clone();
-            let filter = shown.file_filter;
-            let current_dir = shown.file_dir.clone();
-            let rows = shown.filtered_file_rows(launcher, &q);
-            let indexing = ctx.features.is_file_indexing();
-            let show_detail = shown.show_detail;
-            shown.file_rows = rows.clone();
-            shown.selected = 0;
-            PaletteReply::Update(files_model(
-                &q,
-                &rows,
-                filter,
-                current_dir.as_deref(),
-                indexing,
-                0,
-                show_detail,
-                |target| shown.lookup_or_queue_icon(target),
-            ))
+            PaletteReply::Update(build_files_model(&mut shown, launcher, Some(ctx), 0))
         }
         (Mode::Files, ActionKey::CtrlDelete) => {
             if let Some(row) = shown.file_rows.get(selected).cloned() {
@@ -698,8 +567,6 @@ pub(super) fn handle_action(
             }
             PaletteReply::Keep
         }
-
-        // Calculator History: Ctrl+Delete Remove selected entry.
         (Mode::CalcHistory, ActionKey::CtrlDelete) => {
             let entry_idx = if shown.calc_live.is_some() {
                 if selected == 0 {
@@ -711,16 +578,14 @@ pub(super) fn handle_action(
             };
             if let Some(entry) = shown.calc_entries.get(entry_idx).cloned() {
                 ctx.features.remove_calc_entry(&entry);
-                let q = shown.query.clone();
-                let entries = ctx.features.search_calc_history(&q);
-                let live = shown.calc_live.clone();
-                let total = entries.len() + usize::from(live.is_some());
+                let entries = ctx.features.search_calc_history(&shown.query);
+                let total = entries.len() + usize::from(shown.calc_live.is_some());
                 let next_sel = selected.min(total.saturating_sub(1));
                 shown.calc_entries = entries.clone();
                 shown.selected = next_sel;
                 return PaletteReply::Update(calc_history_model(
-                    &q,
-                    live.as_ref(),
+                    &shown.query,
+                    shown.calc_live.as_ref(),
                     &entries,
                     next_sel,
                     shown.show_detail,
@@ -728,13 +593,10 @@ pub(super) fn handle_action(
             }
             PaletteReply::Keep
         }
-
-        // Color Inspector: Ctrl+P Pin/Unpin, Ctrl+Delete Remove.
         (Mode::ColorHistory, ActionKey::CtrlP) => {
             if let Some(entry) = shown.color_entries.get(selected).cloned() {
                 if let Some(pinned) = ctx.features.toggle_pin_color(&entry.hex) {
-                    let q = shown.query.clone();
-                    let entries = ctx.features.color_history_items(&q);
+                    let entries = ctx.features.color_history_items(&shown.query);
                     let next_sel = entries
                         .iter()
                         .position(|e| e.hex.eq_ignore_ascii_case(&entry.hex))
@@ -742,17 +604,19 @@ pub(super) fn handle_action(
                     shown.color_entries = entries.clone();
                     shown.selected = next_sel;
                     let fmt = tools::configured_color_format(&*ctx.settings);
-                    let mut model =
-                        color_history_model(&q, &entries, next_sel, shown.show_detail, fmt);
-                    model.toast = Some(ToastModel {
-                        kind: ToastKind::Success,
-                        message: if pinned {
-                            format!("Pinned {}", entry.hex)
-                        } else {
-                            format!("Unpinned {}", entry.hex)
-                        },
-                    });
-                    return PaletteReply::Update(model);
+                    let model = color_history_model(
+                        &shown.query,
+                        &entries,
+                        next_sel,
+                        shown.show_detail,
+                        fmt,
+                    );
+                    let msg = if pinned {
+                        format!("Pinned {}", entry.hex)
+                    } else {
+                        format!("Unpinned {}", entry.hex)
+                    };
+                    return update_with_toast(model, ToastKind::Success, msg);
                 }
             }
             PaletteReply::Keep
@@ -760,29 +624,31 @@ pub(super) fn handle_action(
         (Mode::ColorHistory, ActionKey::CtrlDelete) => {
             if let Some(entry) = shown.color_entries.get(selected).cloned() {
                 if ctx.features.delete_color(&entry.hex) {
-                    let q = shown.query.clone();
-                    let entries = ctx.features.color_history_items(&q);
+                    let entries = ctx.features.color_history_items(&shown.query);
                     let next_sel = selected.min(entries.len().saturating_sub(1));
                     shown.color_entries = entries.clone();
                     shown.selected = next_sel;
                     let fmt = tools::configured_color_format(&*ctx.settings);
-                    let mut model =
-                        color_history_model(&q, &entries, next_sel, shown.show_detail, fmt);
-                    model.toast = Some(ToastModel {
-                        kind: ToastKind::Info,
-                        message: format!("Deleted {}", entry.hex),
-                    });
-                    return PaletteReply::Update(model);
+                    let model = color_history_model(
+                        &shown.query,
+                        &entries,
+                        next_sel,
+                        shown.show_detail,
+                        fmt,
+                    );
+                    return update_with_toast(
+                        model,
+                        ToastKind::Info,
+                        format!("Deleted {}", entry.hex),
+                    );
                 }
             }
             PaletteReply::Keep
         }
-
         _ => PaletteReply::Keep,
     }
 }
 
-/// Build the contextual `ActionMenuModel` for whatever screen and row is currently selected.
 pub(super) fn build_action_menu_for_current(
     ctx: Option<&NativeContext>,
     shown: &Shown,
@@ -862,9 +728,9 @@ pub(super) fn build_action_menu_for_current(
             .get(selected)
             .map(|c| actions::for_emoji(&c.glyph, &c.name, c.pinned)),
         Mode::ColorHistory => {
-            let fmt = ctx
-                .map(|c| tools::configured_color_format(&*c.settings))
-                .unwrap_or(PickerColorFormat::Hex);
+            let fmt = ctx.map_or(PickerColorFormat::Hex, |c| {
+                tools::configured_color_format(&*c.settings)
+            });
             Some(actions::for_color_history(
                 shown.color_entries.get(selected),
                 fmt,
@@ -894,7 +760,6 @@ pub(super) fn shortcut_target_for_current(
     }
 }
 
-/// Execute an action chosen from the floating `Ctrl+K` Action Panel popover.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_action_menu_choice(
     action_id: &str,
@@ -916,20 +781,10 @@ pub(super) fn handle_action_menu_choice(
         return PaletteReply::Keep;
     }
 
-    match action_id {
-        // Common toggle / primary / copy actions
-        actions::id::TOGGLE_DETAIL => handle_action(
-            ActionKey::CtrlI,
-            selected,
-            shown_lock,
-            launcher,
-            ctx,
-            handle_slot,
-            close_with_hud,
-        ),
-        actions::id::OPEN | actions::id::RUN_PRIMARY | actions::id::WS_OPEN => handle_activate(
-            selected,
-            false,
+    let activate = |idx: usize, sec: bool| {
+        handle_activate(
+            idx,
+            sec,
             shown_lock,
             launcher,
             runner,
@@ -937,25 +792,44 @@ pub(super) fn handle_action_menu_choice(
             handle_slot,
             close_reply,
             close_with_hud,
-        ),
+        )
+    };
+    let do_action = |key: ActionKey| {
+        handle_action(
+            key,
+            selected,
+            shown_lock,
+            launcher,
+            ctx,
+            handle_slot,
+            close_with_hud,
+        )
+    };
+
+    match action_id {
+        actions::id::TOGGLE_DETAIL => do_action(ActionKey::CtrlI),
+        actions::id::OPEN
+        | actions::id::RUN_PRIMARY
+        | actions::id::WS_OPEN
+        | actions::id::CALC_COPY_ANSWER
+        | actions::id::CLIP_PASTE
+        | actions::id::SNIPPET_PASTE
+        | actions::id::EMOJI_PASTE
+        | actions::id::QL_OPEN
+        | actions::id::NOTE_COPY
+        | actions::id::CALCHIST_COPY
+        | actions::id::COLOR_COPY_DEFAULT => activate(selected, false),
+        actions::id::CLIP_COPY
+        | actions::id::SNIPPET_COPY
+        | actions::id::EMOJI_COPY
+        | actions::id::NOTE_OPEN_FILE
+        | actions::id::CALCHIST_PASTE => activate(selected, true),
         actions::id::RUN_ADMIN => handle_tertiary(selected, shown_lock, close_with_hud),
         actions::id::REVEAL | actions::id::NOTE_REVEAL => {
             handle_quaternary(selected, shown_lock, close_with_hud)
         }
         actions::id::OPEN_TERMINAL => {
-            let target = {
-                let mut shown = lock_shown(shown_lock);
-                let t = match shown.mode {
-                    Mode::Launcher => shown.rows.get(selected).map(|r| r.target.clone()),
-                    Mode::Files => shown.file_rows.get(selected).map(|r| r.target.clone()),
-                    _ => None,
-                };
-                if t.is_some() {
-                    shown.last_dismissed_at = Some(Instant::now());
-                }
-                t
-            };
-            if let Some(path) = target {
+            if let Some(path) = take_selected_file_or_launcher_target(shown_lock, selected) {
                 let _ = tc_platform_win::open_in_terminal(&path);
                 close_with_hud("Opened in Terminal".to_string())
             } else {
@@ -968,23 +842,12 @@ pub(super) fn handle_action_menu_choice(
         | actions::id::SNIPPET_COPY_RAW
         | actions::id::CLIP_COPY_PLAIN
         | actions::id::COPY_TEXT
-        | actions::id::EMOJI_COPY_NAME => {
+        | actions::id::EMOJI_COPY_NAME
+        | actions::id::CALCHIST_COPY_EXPR => {
             handle_copy_chord(selected, shown_lock, launcher, ctx, close_with_hud)
         }
         actions::id::COPY_FILE => {
-            let target = {
-                let mut shown = lock_shown(shown_lock);
-                let t = match shown.mode {
-                    Mode::Launcher => shown.rows.get(selected).map(|r| r.target.clone()),
-                    Mode::Files => shown.file_rows.get(selected).map(|r| r.target.clone()),
-                    _ => None,
-                };
-                if t.is_some() {
-                    shown.last_dismissed_at = Some(Instant::now());
-                }
-                t
-            };
-            if let Some(path) = target {
+            if let Some(path) = take_selected_file_or_launcher_target(shown_lock, selected) {
                 let _ = tc_platform_win::clipboard().write_files(&[path]);
                 close_with_hud("Copied File".to_string())
             } else {
@@ -992,19 +855,7 @@ pub(super) fn handle_action_menu_choice(
             }
         }
         actions::id::PROPERTIES => {
-            let target = {
-                let mut shown = lock_shown(shown_lock);
-                let t = match shown.mode {
-                    Mode::Launcher => shown.rows.get(selected).map(|r| r.target.clone()),
-                    Mode::Files => shown.file_rows.get(selected).map(|r| r.target.clone()),
-                    _ => None,
-                };
-                if t.is_some() {
-                    shown.last_dismissed_at = Some(Instant::now());
-                }
-                t
-            };
-            if let Some(path) = target {
+            if let Some(path) = take_selected_file_or_launcher_target(shown_lock, selected) {
                 let _ = tc_platform_win::show_properties(&path);
                 close_with_hud("Opened Properties".to_string())
             } else {
@@ -1014,58 +865,19 @@ pub(super) fn handle_action_menu_choice(
         actions::id::TOGGLE_PIN
         | actions::id::CLIP_TOGGLE_PIN
         | actions::id::EMOJI_TOGGLE_PIN
-        | actions::id::COLOR_TOGGLE_PIN => handle_action(
-            ActionKey::CtrlP,
-            selected,
-            shown_lock,
-            launcher,
-            ctx,
-            handle_slot,
-            close_with_hud,
-        ),
+        | actions::id::COLOR_TOGGLE_PIN => do_action(ActionKey::CtrlP),
         actions::id::RECYCLE
         | actions::id::CLIP_DELETE
         | actions::id::SNIPPET_DELETE
         | actions::id::QL_DELETE
         | actions::id::NOTE_DELETE
         | actions::id::CALCHIST_DELETE
-        | actions::id::COLOR_DELETE => handle_action(
-            ActionKey::CtrlDelete,
-            selected,
-            shown_lock,
-            launcher,
-            ctx,
-            handle_slot,
-            close_with_hud,
-        ),
-
-        // Calculator actions
-        actions::id::CALC_COPY_ANSWER => handle_activate(
-            selected,
-            false,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
+        | actions::id::COLOR_DELETE => do_action(ActionKey::CtrlDelete),
         actions::id::CALC_COPY_EXPR => {
             if mode == Mode::CalcHistory {
                 handle_copy_chord(selected, shown_lock, launcher, ctx, close_with_hud)
             } else {
-                handle_activate(
-                    selected,
-                    true,
-                    shown_lock,
-                    launcher,
-                    runner,
-                    ctx_arc,
-                    handle_slot,
-                    close_reply,
-                    close_with_hud,
-                )
+                activate(selected, true)
             }
         }
         actions::id::CALC_SWAP_UNITS => {
@@ -1093,65 +905,24 @@ pub(super) fn handle_action_menu_choice(
             }
             PaletteReply::Keep
         }
-        actions::id::CALC_PUT_IN_SEARCH | actions::id::CALCHIST_USE_IN_LAUNCHER => handle_action(
-            ActionKey::Tab,
-            selected,
-            shown_lock,
-            launcher,
-            ctx,
-            handle_slot,
-            close_with_hud,
-        ),
+        actions::id::CALC_PUT_IN_SEARCH
+        | actions::id::CALCHIST_USE_IN_LAUNCHER
+        | actions::id::QL_FILL_ARGS
+        | actions::id::OCR_TOGGLE_MODE => do_action(ActionKey::Tab),
         actions::id::CALC_OPEN_HISTORY => {
             let Some(ctx) = ctx else {
                 return PaletteReply::Keep;
             };
-            let mut shown = lock_shown(shown_lock);
-            enter_calc_history(ctx, launcher, &mut shown)
+            enter_calc_history(ctx, launcher, &mut lock_shown(shown_lock))
         }
-        actions::id::CALC_REFRESH_FX => handle_action(
-            ActionKey::CtrlR,
-            selected,
-            shown_lock,
-            launcher,
-            ctx,
-            handle_slot,
-            close_with_hud,
-        ),
-
-        // Clipboard actions
-        actions::id::CLIP_PASTE | actions::id::SNIPPET_PASTE | actions::id::EMOJI_PASTE => {
-            handle_activate(
-                selected,
-                false,
-                shown_lock,
-                launcher,
-                runner,
-                ctx_arc,
-                handle_slot,
-                close_reply,
-                close_with_hud,
-            )
-        }
-        actions::id::CLIP_COPY | actions::id::SNIPPET_COPY | actions::id::EMOJI_COPY => {
-            handle_activate(
-                selected,
-                true,
-                shown_lock,
-                launcher,
-                runner,
-                ctx_arc,
-                handle_slot,
-                close_reply,
-                close_with_hud,
-            )
-        }
+        actions::id::CALC_REFRESH_FX => do_action(ActionKey::CtrlR),
         actions::id::CLIP_EDIT => {
             let mut shown = lock_shown(shown_lock);
-            if shown.mode != Mode::Clipboard {
-                return PaletteReply::Keep;
+            if shown.mode == Mode::Clipboard {
+                enter_edit_clipboard(ctx, &mut shown, selected)
+            } else {
+                PaletteReply::Keep
             }
-            enter_edit_clipboard(ctx, &mut shown, selected)
         }
         actions::id::SET_HOTKEY => {
             let Some(ctx) = ctx else {
@@ -1179,14 +950,14 @@ pub(super) fn handle_action_menu_choice(
             };
             let _ = hotkeys::set_command_hotkey(&*ctx.settings, &entry_id, None);
             ctx.hotkeys.reload_bindings(&ctx.settings);
-            let toast = ToastModel {
-                kind: ToastKind::Info,
-                message: format!("Cleared hotkey for {title}"),
-            };
-            match rebuild_current_model(Some(ctx), &mut shown, Some(toast)) {
-                Some(model) => PaletteReply::Update(model),
-                None => PaletteReply::Keep,
-            }
+            rebuild_reply(
+                Some(ctx),
+                &mut shown,
+                Some(toast(
+                    ToastKind::Info,
+                    format!("Cleared hotkey for {title}"),
+                )),
+            )
         }
         actions::id::SET_ALIAS => {
             let Some(ctx) = ctx else {
@@ -1199,15 +970,13 @@ pub(super) fn handle_action_menu_choice(
             let current_alias = hotkeys::get_alias(&*ctx.settings, &entry_id);
             let initial_edit = current_alias.clone().unwrap_or_default();
             let previous_query = shown.query.clone();
-            shown.mode = Mode::SetAlias {
+            shown.reset_mode(Mode::SetAlias {
                 entry_id,
                 title: title.clone(),
                 current_alias: current_alias.clone(),
                 previous_query,
-            };
+            });
             shown.query = initial_edit.clone();
-            shown.selected = 0;
-            shown.action_menu_open = false;
             PaletteReply::UpdateWithEdit(
                 initial_edit.clone(),
                 set_alias_model(&title, current_alias.as_deref(), &initial_edit),
@@ -1222,28 +991,13 @@ pub(super) fn handle_action_menu_choice(
                 return PaletteReply::Keep;
             };
             let _ = hotkeys::set_alias(&*ctx.settings, &entry_id, None);
-            let toast = ToastModel {
-                kind: ToastKind::Info,
-                message: format!("Cleared alias for {title}"),
-            };
-            match rebuild_current_model(Some(ctx), &mut shown, Some(toast)) {
-                Some(model) => PaletteReply::Update(model),
-                None => PaletteReply::Keep,
-            }
+            rebuild_reply(
+                Some(ctx),
+                &mut shown,
+                Some(toast(ToastKind::Info, format!("Cleared alias for {title}"))),
+            )
         }
-        actions::id::CLIP_CYCLE_FILTER => {
-            let Some(ctx) = ctx else {
-                return PaletteReply::Keep;
-            };
-            let mut shown = lock_shown(shown_lock);
-            shown.clipboard_filter = shown.clipboard_filter.next();
-            let q = shown.query.clone();
-            let filter = shown.clipboard_filter;
-            let items = ctx.features.search_clipboard_view(&q, filter);
-            shown.clipboard_items = items.clone();
-            shown.selected = 0;
-            PaletteReply::Update(build_clipboard_screen_model(ctx, &mut shown, &q, &items, 0))
-        }
+        actions::id::CLIP_CYCLE_FILTER => do_action(ActionKey::Tab),
         actions::id::CLIP_QUEUE_ADD => {
             let Some(ctx) = ctx else {
                 return PaletteReply::Keep;
@@ -1255,21 +1009,18 @@ pub(super) fn handle_action_menu_choice(
             let len = ctx.features.paste_queue_add(item);
             let q = shown.query.clone();
             let items = shown.clipboard_items.clone();
-            let mut model = build_clipboard_screen_model(ctx, &mut shown, &q, &items, selected);
-            model.toast = Some(ToastModel {
-                kind: ToastKind::Success,
-                message: format!("Added to Paste Queue ({len} queued)"),
-            });
-            PaletteReply::Update(model)
+            let model = build_clipboard_screen_model(ctx, &mut shown, &q, &items, selected);
+            update_with_toast(
+                model,
+                ToastKind::Success,
+                format!("Added to Paste Queue ({len} queued)"),
+            )
         }
         actions::id::CLIP_QUEUE_PASTE_NEXT => {
             let Some(ctx) = ctx else {
                 return PaletteReply::Keep;
             };
-            {
-                let mut shown = lock_shown(shown_lock);
-                shown.last_dismissed_at = Some(Instant::now());
-            }
+            lock_shown(shown_lock).last_dismissed_at = Some(Instant::now());
             paste_next_from_queue(ctx, close_with_hud)
         }
         actions::id::CLIP_QUEUE_CLEAR => {
@@ -1280,12 +1031,12 @@ pub(super) fn handle_action_menu_choice(
             let mut shown = lock_shown(shown_lock);
             let q = shown.query.clone();
             let items = shown.clipboard_items.clone();
-            let mut model = build_clipboard_screen_model(ctx, &mut shown, &q, &items, selected);
-            model.toast = Some(ToastModel {
-                kind: ToastKind::Info,
-                message: format!("Cleared Paste Queue ({cleared} items)"),
-            });
-            PaletteReply::Update(model)
+            let model = build_clipboard_screen_model(ctx, &mut shown, &q, &items, selected);
+            update_with_toast(
+                model,
+                ToastKind::Info,
+                format!("Cleared Paste Queue ({cleared} items)"),
+            )
         }
         actions::id::CLIP_CLEAR_UNPINNED => {
             let Some(ctx) = ctx else {
@@ -1295,102 +1046,21 @@ pub(super) fn handle_action_menu_choice(
             let mut shown = lock_shown(shown_lock);
             shown.clipboard_thumbs.clear();
             let q = shown.query.clone();
-            let filter = shown.clipboard_filter;
-            let items = ctx.features.search_clipboard_view(&q, filter);
+            let items = ctx
+                .features
+                .search_clipboard_view(&q, shown.clipboard_filter);
             shown.clipboard_items = items.clone();
             shown.selected = 0;
-            let mut model = build_clipboard_screen_model(ctx, &mut shown, &q, &items, 0);
-            model.toast = Some(ToastModel {
-                kind: ToastKind::Info,
-                message: format!("Cleared {removed} unpinned clips"),
-            });
-            PaletteReply::Update(model)
+            let model = build_clipboard_screen_model(ctx, &mut shown, &q, &items, 0);
+            update_with_toast(
+                model,
+                ToastKind::Info,
+                format!("Cleared {removed} unpinned clips"),
+            )
         }
-
-        // Snippet / Quicklink / Note creation & arguments
-        actions::id::SNIPPET_CREATE => {
-            let mut shown = lock_shown(shown_lock);
-            enter_create_snippet(&mut shown)
-        }
-        actions::id::QL_OPEN => handle_activate(
-            selected,
-            false,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
-        actions::id::QL_FILL_ARGS => handle_action(
-            ActionKey::Tab,
-            selected,
-            shown_lock,
-            launcher,
-            ctx,
-            handle_slot,
-            close_with_hud,
-        ),
-        actions::id::QL_CREATE => {
-            let mut shown = lock_shown(shown_lock);
-            enter_create_quicklink(&mut shown)
-        }
-        actions::id::NOTE_COPY => handle_activate(
-            selected,
-            false,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
-        actions::id::NOTE_OPEN_FILE => handle_activate(
-            selected,
-            true,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
-        actions::id::NOTE_CREATE => {
-            let mut shown = lock_shown(shown_lock);
-            enter_create_note(&mut shown)
-        }
-
-        // Calc history actions
-        actions::id::CALCHIST_COPY => handle_activate(
-            selected,
-            false,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
-        actions::id::CALCHIST_PASTE => handle_activate(
-            selected,
-            true,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
-        actions::id::CALCHIST_COPY_EXPR => {
-            handle_copy_chord(selected, shown_lock, launcher, ctx, close_with_hud)
-        }
-
-        // Clipboard Image OCR & Lens Translation
+        actions::id::SNIPPET_CREATE => enter_create_snippet(&mut lock_shown(shown_lock)),
+        actions::id::QL_CREATE => enter_create_quicklink(&mut lock_shown(shown_lock)),
+        actions::id::NOTE_CREATE => enter_create_note(&mut lock_shown(shown_lock)),
         actions::id::CLIP_OCR | actions::id::CLIP_TRANSLATE_IMAGE => {
             let is_translate = action_id == actions::id::CLIP_TRANSLATE_IMAGE;
             let Some(ctx_shared) = ctx_arc else {
@@ -1398,10 +1068,9 @@ pub(super) fn handle_action_menu_choice(
             };
             let item = {
                 let shown = lock_shown(shown_lock);
-                if shown.mode != Mode::Clipboard {
-                    return PaletteReply::Keep;
-                }
-                shown.clipboard_items.get(selected).cloned()
+                (shown.mode == Mode::Clipboard)
+                    .then(|| shown.clipboard_items.get(selected).cloned())
+                    .flatten()
             };
             let png_bytes = item
                 .filter(|item| item.kind == ItemKind::Image)
@@ -1417,11 +1086,7 @@ pub(super) fn handle_action_menu_choice(
                         })
                 });
             if let Some(png_bytes) = png_bytes {
-                {
-                    let mut shown = lock_shown(shown_lock);
-                    shown.visible = false;
-                    shown.last_dismissed_at = Some(Instant::now());
-                }
+                lock_shown(shown_lock).dismiss();
                 if is_translate {
                     tools::run_clipboard_image_translate(
                         png_bytes,
@@ -1433,33 +1098,14 @@ pub(super) fn handle_action_menu_choice(
                 close_reply()
             } else {
                 let mut shown = lock_shown(shown_lock);
-                let toast = ToastModel {
-                    kind: ToastKind::Error,
-                    message: if is_translate {
-                        "Clipboard image unavailable for translation".to_string()
-                    } else {
-                        "Clipboard image unavailable for OCR".to_string()
-                    },
+                let msg = if is_translate {
+                    "Clipboard image unavailable for translation"
+                } else {
+                    "Clipboard image unavailable for OCR"
                 };
-                match rebuild_current_model(ctx, &mut shown, Some(toast)) {
-                    Some(model) => PaletteReply::Update(model),
-                    None => PaletteReply::Keep,
-                }
+                rebuild_reply(ctx, &mut shown, Some(toast(ToastKind::Error, msg)))
             }
         }
-
-        // Color Inspector actions
-        actions::id::COLOR_COPY_DEFAULT => handle_activate(
-            selected,
-            false,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
         actions::id::COLOR_COPY_HEX
         | actions::id::COLOR_COPY_RGB
         | actions::id::COLOR_COPY_HSL
@@ -1489,11 +1135,7 @@ pub(super) fn handle_action_menu_choice(
             let Some(ctx_shared) = ctx_arc else {
                 return PaletteReply::Keep;
             };
-            {
-                let mut shown = lock_shown(shown_lock);
-                shown.visible = false;
-                shown.last_dismissed_at = Some(Instant::now());
-            }
+            lock_shown(shown_lock).dismiss();
             if let Some(handle) = *lock_or_recover(handle_slot) {
                 tools::launch_color_picker(
                     handle,
@@ -1511,59 +1153,19 @@ pub(super) fn handle_action_menu_choice(
             };
             let removed = ctx.features.clear_unpinned_colors();
             let mut shown = lock_shown(shown_lock);
-            let q = shown.query.clone();
-            let entries = ctx.features.color_history_items(&q);
+            let entries = ctx.features.color_history_items(&shown.query);
             shown.color_entries = entries.clone();
             shown.selected = 0;
             let fmt = tools::configured_color_format(&*ctx.settings);
-            let mut model = color_history_model(&q, &entries, 0, shown.show_detail, fmt);
-            model.toast = Some(ToastModel {
-                kind: ToastKind::Info,
-                message: format!("Cleared {removed} unpinned colors"),
-            });
-            PaletteReply::Update(model)
+            let model = color_history_model(&shown.query, &entries, 0, shown.show_detail, fmt);
+            update_with_toast(
+                model,
+                ToastKind::Info,
+                format!("Cleared {removed} unpinned colors"),
+            )
         }
-
-        // Screen OCR Preview actions
-        actions::id::OCR_COPY => handle_activate(
-            0,
-            false,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
-        actions::id::OCR_TOGGLE_MODE => handle_action(
-            ActionKey::Tab,
-            selected,
-            shown_lock,
-            launcher,
-            ctx,
-            handle_slot,
-            close_with_hud,
-        ),
-        actions::id::OCR_CAPTURE_AGAIN => handle_activate(
-            2,
-            false,
-            shown_lock,
-            launcher,
-            runner,
-            ctx_arc,
-            handle_slot,
-            close_reply,
-            close_with_hud,
-        ),
-
-        _ => {
-            // Dismiss menu cleanly if an unknown ID ever arrives.
-            let mut shown = lock_shown(shown_lock);
-            match rebuild_current_model(ctx, &mut shown, None) {
-                Some(model) => PaletteReply::Update(model),
-                None => PaletteReply::Keep,
-            }
-        }
+        actions::id::OCR_COPY => activate(0, false),
+        actions::id::OCR_CAPTURE_AGAIN => activate(2, false),
+        _ => rebuild_reply(ctx, &mut lock_shown(shown_lock), None),
     }
 }

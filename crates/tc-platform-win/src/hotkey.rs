@@ -13,24 +13,24 @@
 //!    asynchronously so the hook never stalls.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use tc_platform::Hotkey;
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
-    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    CallNextHookEx, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
+
+use crate::win_helpers::{
+    current_module_instance, key_input, lock_or_recover, pump_message_loop, send_inputs,
 };
 
 /// Maximum duration of a modifier press (and gap between two taps in a
@@ -136,19 +136,17 @@ impl HotkeyModifiers {
 
     /// Win32 `MOD_*` flags for `RegisterHotKey`.
     pub fn win32_flags(self) -> HOT_KEY_MODIFIERS {
-        let mut flags = MOD_NOREPEAT.0;
-        if self.alt {
-            flags |= MOD_ALT.0;
-        }
-        if self.ctrl {
-            flags |= MOD_CONTROL.0;
-        }
-        if self.shift {
-            flags |= MOD_SHIFT.0;
-        }
-        if self.win {
-            flags |= MOD_WIN.0;
-        }
+        let flags = [
+            (self.alt, MOD_ALT.0),
+            (self.ctrl, MOD_CONTROL.0),
+            (self.shift, MOD_SHIFT.0),
+            (self.win, MOD_WIN.0),
+        ]
+        .into_iter()
+        .fold(
+            MOD_NOREPEAT.0,
+            |acc, (on, bit)| if on { acc | bit } else { acc },
+        );
         HOT_KEY_MODIFIERS(flags)
     }
 }
@@ -252,12 +250,11 @@ impl HotkeyTrigger {
 
         let mut modifiers = HotkeyModifiers::default();
         for part in &parts[..parts.len() - 1] {
-            match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => modifiers.ctrl = true,
-                "alt" | "option" | "opt" => modifiers.alt = true,
-                "shift" => modifiers.shift = true,
-                "win" | "super" | "meta" | "cmd" | "command" => modifiers.win = true,
-                _ => return None,
+            match parse_modifier_key(&part.to_ascii_lowercase())? {
+                ModifierKey::Ctrl => modifiers.ctrl = true,
+                ModifierKey::Alt => modifiers.alt = true,
+                ModifierKey::Shift => modifiers.shift = true,
+                ModifierKey::Win => modifiers.win = true,
             }
         }
         if modifiers.is_empty() {
@@ -272,19 +269,16 @@ impl HotkeyTrigger {
     pub fn format(self) -> String {
         match self {
             HotkeyTrigger::Chord { modifiers, vk } => {
-                let mut parts: Vec<String> = Vec::new();
-                if modifiers.ctrl {
-                    parts.push("Ctrl".to_string());
-                }
-                if modifiers.alt {
-                    parts.push("Alt".to_string());
-                }
-                if modifiers.shift {
-                    parts.push("Shift".to_string());
-                }
-                if modifiers.win {
-                    parts.push("Win".to_string());
-                }
+                let mut parts: Vec<String> = [
+                    (modifiers.ctrl, "Ctrl"),
+                    (modifiers.alt, "Alt"),
+                    (modifiers.shift, "Shift"),
+                    (modifiers.win, "Win"),
+                ]
+                .into_iter()
+                .filter(|&(on, _)| on)
+                .map(|(_, name)| name.to_string())
+                .collect();
                 parts.push(vk_to_name(vk));
                 parts.join("+")
             }
@@ -377,36 +371,28 @@ pub fn check_conflict(
 }
 
 fn system_shortcut_label(modifiers: HotkeyModifiers, vk: u32) -> Option<&'static str> {
-    if modifiers.alt && !modifiers.ctrl && !modifiers.shift && !modifiers.win {
-        return match vk {
-            VK_TAB => Some("Alt+Tab"),
-            VK_ESCAPE => Some("Alt+Esc"),
-            0x73 => Some("Alt+F4"),
-            VK_SNAPSHOT => Some("Alt+PrintScreen"),
-            _ => None,
-        };
+    match (
+        modifiers.ctrl,
+        modifiers.alt,
+        modifiers.shift,
+        modifiers.win,
+        vk,
+    ) {
+        (false, true, false, false, VK_TAB) => Some("Alt+Tab"),
+        (false, true, false, false, VK_ESCAPE) => Some("Alt+Esc"),
+        (false, true, false, false, 0x73) => Some("Alt+F4"),
+        (false, true, false, false, VK_SNAPSHOT) => Some("Alt+PrintScreen"),
+        (true, false, false, false, VK_ESCAPE) => Some("Ctrl+Esc"),
+        (true, false, true, false, VK_ESCAPE) => Some("Ctrl+Shift+Esc"),
+        (false, false, false, false, VK_SNAPSHOT) => Some("PrintScreen"),
+        (false, false, false, true, 0x4C) => Some("Win+L"),
+        (false, false, false, true, 0x44) => Some("Win+D"),
+        (false, false, false, true, 0x45) => Some("Win+E"),
+        (false, false, false, true, 0x52) => Some("Win+R"),
+        (false, false, false, true, VK_TAB) => Some("Win+Tab"),
+        (false, false, false, true, 0x47) => Some("Win+G"),
+        _ => None,
     }
-    if modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.win && vk == VK_ESCAPE {
-        return Some("Ctrl+Esc");
-    }
-    if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.win && vk == VK_ESCAPE {
-        return Some("Ctrl+Shift+Esc");
-    }
-    if modifiers.is_empty() && vk == VK_SNAPSHOT {
-        return Some("PrintScreen");
-    }
-    if modifiers.win && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
-        return match vk {
-            0x4C => Some("Win+L"),
-            0x44 => Some("Win+D"),
-            0x45 => Some("Win+E"),
-            0x52 => Some("Win+R"),
-            VK_TAB => Some("Win+Tab"),
-            0x47 => Some("Win+G"),
-            _ => None,
-        };
-    }
-    None
 }
 
 /// Probe whether Windows lets this process register a chord via `RegisterHotKey`.
@@ -454,72 +440,61 @@ pub enum HookDecision {
     TriggerPass(String),
 }
 
+const MODIFIER_SPECS: [(u32, ModifierKey, ModifierSide, u8); 8] = [
+    (VK_LCONTROL, ModifierKey::Ctrl, ModifierSide::Left, 1 << 0),
+    (VK_RCONTROL, ModifierKey::Ctrl, ModifierSide::Right, 1 << 1),
+    (VK_LMENU, ModifierKey::Alt, ModifierSide::Left, 1 << 2),
+    (VK_RMENU, ModifierKey::Alt, ModifierSide::Right, 1 << 3),
+    (VK_LSHIFT, ModifierKey::Shift, ModifierSide::Left, 1 << 4),
+    (VK_RSHIFT, ModifierKey::Shift, ModifierSide::Right, 1 << 5),
+    (VK_LWIN, ModifierKey::Win, ModifierSide::Left, 1 << 6),
+    (VK_RWIN, ModifierKey::Win, ModifierSide::Right, 1 << 7),
+];
+
 #[derive(Debug, Clone, Copy, Default)]
-struct PhysicalModifiers {
-    lctrl: bool,
-    rctrl: bool,
-    lalt: bool,
-    ralt: bool,
-    lshift: bool,
-    rshift: bool,
-    lwin: bool,
-    rwin: bool,
-}
+struct PhysicalModifiers(u8);
 
 impl PhysicalModifiers {
+    fn mask(key: ModifierKey, side: ModifierSide) -> u8 {
+        let shift = match key {
+            ModifierKey::Ctrl => 0,
+            ModifierKey::Alt => 2,
+            ModifierKey::Shift => 4,
+            ModifierKey::Win => 6,
+        };
+        match side {
+            ModifierSide::Left => 1 << shift,
+            ModifierSide::Right => 1 << (shift + 1),
+            ModifierSide::Any => 0b11 << shift,
+        }
+    }
+
     fn logical(self) -> HotkeyModifiers {
         HotkeyModifiers {
-            ctrl: self.lctrl || self.rctrl,
-            alt: self.lalt || self.ralt,
-            shift: self.lshift || self.rshift,
-            win: self.lwin || self.rwin,
+            ctrl: self.get(ModifierKey::Ctrl, ModifierSide::Any),
+            alt: self.get(ModifierKey::Alt, ModifierSide::Any),
+            shift: self.get(ModifierKey::Shift, ModifierSide::Any),
+            win: self.get(ModifierKey::Win, ModifierSide::Any),
         }
     }
 
     fn count_held(self) -> usize {
-        [
-            self.lctrl,
-            self.rctrl,
-            self.lalt,
-            self.ralt,
-            self.lshift,
-            self.rshift,
-            self.lwin,
-            self.rwin,
-        ]
-        .into_iter()
-        .filter(|b| *b)
-        .count()
+        self.0.count_ones() as usize
     }
 
     fn get(self, key: ModifierKey, side: ModifierSide) -> bool {
-        match (key, side) {
-            (ModifierKey::Ctrl, ModifierSide::Left) => self.lctrl,
-            (ModifierKey::Ctrl, ModifierSide::Right) => self.rctrl,
-            (ModifierKey::Alt, ModifierSide::Left) => self.lalt,
-            (ModifierKey::Alt, ModifierSide::Right) => self.ralt,
-            (ModifierKey::Shift, ModifierSide::Left) => self.lshift,
-            (ModifierKey::Shift, ModifierSide::Right) => self.rshift,
-            (ModifierKey::Win, ModifierSide::Left) => self.lwin,
-            (ModifierKey::Win, ModifierSide::Right) => self.rwin,
-            (ModifierKey::Ctrl, ModifierSide::Any) => self.lctrl || self.rctrl,
-            (ModifierKey::Alt, ModifierSide::Any) => self.lalt || self.ralt,
-            (ModifierKey::Shift, ModifierSide::Any) => self.lshift || self.rshift,
-            (ModifierKey::Win, ModifierSide::Any) => self.lwin || self.rwin,
-        }
+        (self.0 & Self::mask(key, side)) != 0
     }
 
     fn set(&mut self, key: ModifierKey, side: ModifierSide, down: bool) {
-        match (key, side) {
-            (ModifierKey::Ctrl, ModifierSide::Left) => self.lctrl = down,
-            (ModifierKey::Ctrl, ModifierSide::Right) => self.rctrl = down,
-            (ModifierKey::Alt, ModifierSide::Left) => self.lalt = down,
-            (ModifierKey::Alt, ModifierSide::Right) => self.ralt = down,
-            (ModifierKey::Shift, ModifierSide::Left) => self.lshift = down,
-            (ModifierKey::Shift, ModifierSide::Right) => self.rshift = down,
-            (ModifierKey::Win, ModifierSide::Left) => self.lwin = down,
-            (ModifierKey::Win, ModifierSide::Right) => self.rwin = down,
-            (_, ModifierSide::Any) => {}
+        if side == ModifierSide::Any {
+            return;
+        }
+        let bit = Self::mask(key, side);
+        if down {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
         }
     }
 }
@@ -539,28 +514,26 @@ struct CompletedTap {
     released_at_ms: u32,
 }
 
-/// Pure, testable global hotkey & modifier-tap state machine.
+struct TapCompletion {
+    key: ModifierKey,
+    side: ModifierSide,
+    timestamp_ms: u32,
+    prev_same_key_side: Option<ModifierSide>,
+}
+
+/// Shared modifier, CapsLock Hyperkey, and tap-window tracker used by both
+/// [`HotkeyMatcher`] and [`HotkeyCapture`].
 #[derive(Debug, Default)]
-pub struct HotkeyMatcher {
-    bindings: Vec<HotkeyBinding>,
+struct ModifierTracker {
     modifiers: PhysicalModifiers,
     pending_tap: Option<PendingTap>,
     last_tap: Option<CompletedTap>,
-    suppressed_vks: HashSet<u32>,
     hyperkey_enabled: bool,
     hyperkey_down: bool,
 }
 
-impl HotkeyMatcher {
-    pub fn new(bindings: Vec<HotkeyBinding>) -> Self {
-        Self {
-            bindings,
-            ..Self::default()
-        }
-    }
-
-    /// Enable or disable CapsLock as a Hyperkey (`Ctrl+Alt+Shift+Win`).
-    pub fn set_hyperkey_enabled(&mut self, enabled: bool) {
+impl ModifierTracker {
+    fn set_hyperkey_enabled(&mut self, enabled: bool) {
         self.hyperkey_enabled = enabled;
         if !enabled {
             self.hyperkey_down = false;
@@ -575,11 +548,161 @@ impl HotkeyMatcher {
         }
     }
 
+    fn needs_menu_mask(&self) -> bool {
+        let physical = self.modifiers.logical();
+        physical.alt || physical.win
+    }
+
+    fn taint_tap(&mut self) {
+        if let Some(pending) = self.pending_tap.as_mut() {
+            pending.tainted = true;
+        }
+        self.last_tap = None;
+    }
+
+    fn reset_taps(&mut self) {
+        self.pending_tap = None;
+        self.last_tap = None;
+    }
+
+    fn record_tap(&mut self, key: ModifierKey, side: ModifierSide, released_at_ms: u32) {
+        self.last_tap = Some(CompletedTap {
+            key,
+            side,
+            released_at_ms,
+        });
+    }
+
+    fn clear_stale_keys(
+        &mut self,
+        exclude_vk: u32,
+        is_vk_physically_down: &impl Fn(u32) -> bool,
+    ) -> bool {
+        let mut stale_found = false;
+        for (vk, _, _, bit) in MODIFIER_SPECS {
+            if vk != exclude_vk && (self.modifiers.0 & bit) != 0 && !is_vk_physically_down(vk) {
+                self.modifiers.0 &= !bit;
+                stale_found = true;
+            }
+        }
+        if self.hyperkey_down && exclude_vk != VK_CAPITAL && !is_vk_physically_down(VK_CAPITAL) {
+            self.hyperkey_down = false;
+            stale_found = true;
+        }
+        if stale_found {
+            self.reset_taps();
+        }
+        stale_found
+    }
+
+    fn sync_missed_alt_down(&mut self, vk: u32, is_vk_physically_down: impl Fn(u32) -> bool) {
+        if classify_modifier_vk(vk).is_some() || self.modifiers.logical().alt {
+            return;
+        }
+        let lalt = is_vk_physically_down(VK_LMENU);
+        let ralt = is_vk_physically_down(VK_RMENU);
+        if lalt || ralt {
+            self.modifiers
+                .set(ModifierKey::Alt, ModifierSide::Left, lalt);
+            self.modifiers
+                .set(ModifierKey::Alt, ModifierSide::Right, ralt);
+        } else {
+            self.modifiers
+                .set(ModifierKey::Alt, ModifierSide::Left, true);
+        }
+    }
+
+    /// Handle CapsLock Hyperkey transitions; returns `true` if the event was consumed.
+    fn handle_hyperkey(&mut self, event: KeyEvent) -> bool {
+        if !self.hyperkey_enabled || event.vk != VK_CAPITAL {
+            return false;
+        }
+        if event.is_down {
+            self.hyperkey_down = true;
+            self.taint_tap();
+        } else {
+            self.hyperkey_down = false;
+        }
+        true
+    }
+
+    /// Advance modifier hold/tap state; returns `Some(TapCompletion)` when a clean
+    /// solo modifier tap completes within [`TAP_WINDOW_MS`].
+    fn handle_modifier(
+        &mut self,
+        key: ModifierKey,
+        side: ModifierSide,
+        is_down: bool,
+        timestamp_ms: u32,
+    ) -> Option<TapCompletion> {
+        if is_down {
+            if self.modifiers.get(key, side) {
+                return None;
+            }
+            self.modifiers.set(key, side, true);
+            if self.modifiers.count_held() > 1 || self.hyperkey_down {
+                self.taint_tap();
+            } else {
+                self.pending_tap = Some(PendingTap {
+                    key,
+                    side,
+                    pressed_at_ms: timestamp_ms,
+                    tainted: false,
+                });
+            }
+            return None;
+        }
+
+        self.modifiers.set(key, side, false);
+        let pending = self.pending_tap.take()?;
+        let within_window = timestamp_ms.wrapping_sub(pending.pressed_at_ms) <= TAP_WINDOW_MS;
+        if pending.tainted || pending.key != key || pending.side != side || !within_window {
+            self.last_tap = None;
+            return None;
+        }
+
+        let prev_same_key_side = self.last_tap.and_then(|previous| {
+            let gap_ok = timestamp_ms.wrapping_sub(previous.released_at_ms) <= TAP_WINDOW_MS;
+            (gap_ok && previous.key == key).then_some(previous.side)
+        });
+        Some(TapCompletion {
+            key,
+            side,
+            timestamp_ms,
+            prev_same_key_side,
+        })
+    }
+}
+
+/// Pure, testable global hotkey & modifier-tap state machine.
+#[derive(Debug, Default)]
+pub struct HotkeyMatcher {
+    bindings: Vec<HotkeyBinding>,
+    tracker: ModifierTracker,
+    suppressed_vks: HashSet<u32>,
+}
+
+impl HotkeyMatcher {
+    pub fn new(bindings: Vec<HotkeyBinding>) -> Self {
+        Self {
+            bindings,
+            ..Self::default()
+        }
+    }
+
+    /// Enable or disable CapsLock as a Hyperkey (`Ctrl+Alt+Shift+Win`).
+    pub fn set_hyperkey_enabled(&mut self, enabled: bool) {
+        self.tracker.set_hyperkey_enabled(enabled);
+    }
+
+    fn effective_modifiers(&self) -> HotkeyModifiers {
+        self.tracker.effective_modifiers()
+    }
+
     /// Replace the active bindings without disturbing held modifier state.
     pub fn set_bindings(&mut self, bindings: Vec<HotkeyBinding>) {
         self.bindings = bindings;
-        self.pending_tap = None;
-        self.last_tap = None;
+        self.tracker.reset_taps();
         self.suppressed_vks.clear();
     }
 
@@ -591,30 +714,10 @@ impl HotkeyMatcher {
         exclude_vk: u32,
         is_vk_physically_down: impl Fn(u32) -> bool,
     ) {
-        let mut stale_found = false;
-        let checks = [
-            (VK_LCONTROL, &mut self.modifiers.lctrl),
-            (VK_RCONTROL, &mut self.modifiers.rctrl),
-            (VK_LMENU, &mut self.modifiers.lalt),
-            (VK_RMENU, &mut self.modifiers.ralt),
-            (VK_LSHIFT, &mut self.modifiers.lshift),
-            (VK_RSHIFT, &mut self.modifiers.rshift),
-            (VK_LWIN, &mut self.modifiers.lwin),
-            (VK_RWIN, &mut self.modifiers.rwin),
-        ];
-        for (vk, slot) in checks {
-            if vk != exclude_vk && *slot && !is_vk_physically_down(vk) {
-                *slot = false;
-                stale_found = true;
-            }
-        }
-        if self.hyperkey_down && exclude_vk != VK_CAPITAL && !is_vk_physically_down(VK_CAPITAL) {
-            self.hyperkey_down = false;
-            stale_found = true;
-        }
-        if stale_found {
-            self.pending_tap = None;
-            self.last_tap = None;
+        if self
+            .tracker
+            .clear_stale_keys(exclude_vk, &is_vk_physically_down)
+        {
             self.suppressed_vks.clear();
         } else if !self.suppressed_vks.is_empty() {
             self.suppressed_vks
@@ -627,17 +730,7 @@ impl HotkeyMatcher {
     /// window, UAC prompt, or Alt+Tab switcher where `WH_KEYBOARD_LL` did not
     /// see the initial `Alt` press).
     pub fn sync_missed_alt_down(&mut self, vk: u32, is_vk_physically_down: impl Fn(u32) -> bool) {
-        if classify_modifier_vk(vk).is_some() || self.modifiers.logical().alt {
-            return;
-        }
-        let lalt = is_vk_physically_down(VK_LMENU);
-        let ralt = is_vk_physically_down(VK_RMENU);
-        if lalt || ralt {
-            self.modifiers.lalt = lalt;
-            self.modifiers.ralt = ralt;
-        } else {
-            self.modifiers.lalt = true;
-        }
+        self.tracker.sync_missed_alt_down(vk, is_vk_physically_down);
     }
 
     /// Process one keyboard event and decide whether to trigger and/or swallow.
@@ -645,35 +738,53 @@ impl HotkeyMatcher {
         if event.injected {
             return HookDecision::Pass;
         }
-
-        if self.hyperkey_enabled && event.vk == VK_CAPITAL {
-            if event.is_down {
-                self.hyperkey_down = true;
-                if let Some(pending) = self.pending_tap.as_mut() {
-                    pending.tainted = true;
-                }
-                self.last_tap = None;
-            } else {
-                self.hyperkey_down = false;
-            }
+        if self.tracker.handle_hyperkey(event) {
             return HookDecision::Swallow;
         }
-
         if let Some((key, side)) = classify_modifier_vk(event.vk) {
-            return self.handle_modifier(key, side, event.is_down, event.timestamp_ms);
+            let Some(tap) =
+                self.tracker
+                    .handle_modifier(key, side, event.is_down, event.timestamp_ms)
+            else {
+                return HookDecision::Pass;
+            };
+            if let Some(prev_side) = tap.prev_same_key_side {
+                if let Some(binding) = self.bindings.iter().find(|b| {
+                    matches!(
+                        b.trigger,
+                        HotkeyTrigger::DoubleTap {
+                            key: bkey,
+                            side: bside,
+                        } if bkey == tap.key && bside.matches(prev_side) && bside.matches(tap.side)
+                    )
+                }) {
+                    self.tracker.last_tap = None;
+                    return HookDecision::TriggerPass(binding.id.clone());
+                }
+            }
+            if let Some(binding) = self.bindings.iter().find(|b| {
+                matches!(
+                    b.trigger,
+                    HotkeyTrigger::SingleTap {
+                        key: bkey,
+                        side: bside,
+                    } if bkey == tap.key && bside.matches(tap.side)
+                )
+            }) {
+                self.tracker.last_tap = None;
+                return HookDecision::TriggerPass(binding.id.clone());
+            }
+            self.tracker.record_tap(tap.key, tap.side, tap.timestamp_ms);
+            return HookDecision::Pass;
         }
 
         // Any non-modifier key taints a pending modifier tap and breaks any double-tap sequence.
-        if let Some(pending) = self.pending_tap.as_mut() {
-            pending.tainted = true;
-        }
-        self.last_tap = None;
+        self.tracker.taint_tap();
 
         if event.is_down {
             if self.suppressed_vks.contains(&event.vk) {
                 return HookDecision::Swallow;
             }
-            let physical = self.modifiers.logical();
             let current = self.effective_modifiers();
             if !current.is_empty() || (0x70..=0x7B).contains(&event.vk) {
                 if let Some(binding) = self.bindings.iter().find(|b| {
@@ -686,7 +797,7 @@ impl HotkeyMatcher {
                     self.suppressed_vks.insert(event.vk);
                     return HookDecision::TriggerSwallow {
                         id: binding.id.clone(),
-                        mask_menu: physical.alt || physical.win,
+                        mask_menu: self.tracker.needs_menu_mask(),
                     };
                 }
             }
@@ -698,106 +809,18 @@ impl HotkeyMatcher {
         }
     }
 
-    fn handle_modifier(
-        &mut self,
-        key: ModifierKey,
-        side: ModifierSide,
-        is_down: bool,
-        timestamp_ms: u32,
-    ) -> HookDecision {
-        if is_down {
-            // Auto-repeat while holding the same physical modifier: ignore.
-            if self.modifiers.get(key, side) {
-                return HookDecision::Pass;
-            }
-            self.modifiers.set(key, side, true);
-            if self.modifiers.count_held() > 1 || self.hyperkey_down {
-                if let Some(pending) = self.pending_tap.as_mut() {
-                    pending.tainted = true;
-                }
-                self.last_tap = None;
-            } else {
-                self.pending_tap = Some(PendingTap {
-                    key,
-                    side,
-                    pressed_at_ms: timestamp_ms,
-                    tainted: false,
-                });
-            }
-            return HookDecision::Pass;
-        }
-
-        // Key up.
-        self.modifiers.set(key, side, false);
-        let Some(pending) = self.pending_tap.take() else {
-            return HookDecision::Pass;
-        };
-
-        let within_window = timestamp_ms.wrapping_sub(pending.pressed_at_ms) <= TAP_WINDOW_MS;
-        if pending.tainted || pending.key != key || pending.side != side || !within_window {
-            self.last_tap = None;
-            return HookDecision::Pass;
-        }
-
-        // Check double-tap first if there is a recent completed tap of the same modifier.
-        if let Some(previous) = self.last_tap {
-            let gap_ok = timestamp_ms.wrapping_sub(previous.released_at_ms) <= TAP_WINDOW_MS;
-            if gap_ok && previous.key == key {
-                if let Some(binding) = self.bindings.iter().find(|b| {
-                    matches!(
-                        b.trigger,
-                        HotkeyTrigger::DoubleTap {
-                            key: bkey,
-                            side: bside,
-                        } if bkey == key && bside.matches(previous.side) && bside.matches(side)
-                    )
-                }) {
-                    self.last_tap = None;
-                    return HookDecision::TriggerPass(binding.id.clone());
-                }
-            }
-        }
-
-        // Check single-tap bindings.
-        if let Some(binding) = self.bindings.iter().find(|b| {
-            matches!(
-                b.trigger,
-                HotkeyTrigger::SingleTap {
-                    key: bkey,
-                    side: bside,
-                } if bkey == key && bside.matches(side)
-            )
-        }) {
-            self.last_tap = None;
-            return HookDecision::TriggerPass(binding.id.clone());
-        }
-
-        // Record this clean tap in case a second tap arrives within TAP_WINDOW_MS.
-        self.last_tap = Some(CompletedTap {
-            key,
-            side,
-            released_at_ms: timestamp_ms,
-        });
-        HookDecision::Pass
-    }
-
     fn is_hyperkey_enabled(&self) -> bool {
-        self.hyperkey_enabled
+        self.tracker.hyperkey_enabled
     }
 
-    fn absorb_capture_cleanup(
-        &mut self,
-        swallow_keyup_vks: HashSet<u32>,
-        modifiers: PhysicalModifiers,
-        hyperkey_down: bool,
-    ) {
-        self.suppressed_vks.extend(swallow_keyup_vks);
-        self.modifiers = modifiers;
-        if self.hyperkey_enabled {
-            self.hyperkey_down = hyperkey_down;
+    fn absorb_capture_cleanup(&mut self, capture: &mut HotkeyCapture) {
+        self.suppressed_vks
+            .extend(std::mem::take(&mut capture.swallow_keyup_vks));
+        self.tracker.modifiers = capture.tracker.modifiers;
+        if self.tracker.hyperkey_enabled {
+            self.tracker.hyperkey_down = capture.tracker.hyperkey_down;
         }
-        self.pending_tap = None;
-        self.last_tap = None;
+        self.tracker.reset_taps();
     }
 }
 
@@ -817,28 +840,23 @@ pub enum CaptureOutcome {
 /// Pure, deterministic state machine for live hotkey recording.
 #[derive(Debug, Default)]
 pub struct HotkeyCapture {
-    hyperkey_enabled: bool,
-    hyperkey_down: bool,
-    modifiers: PhysicalModifiers,
-    pending_tap: Option<PendingTap>,
-    last_tap: Option<CompletedTap>,
+    tracker: ModifierTracker,
     swallow_keyup_vks: HashSet<u32>,
 }
 
 impl HotkeyCapture {
     pub fn new(hyperkey_enabled: bool) -> Self {
+        let mut tracker = ModifierTracker::default();
+        tracker.set_hyperkey_enabled(hyperkey_enabled);
         Self {
-            hyperkey_enabled,
-            ..Self::default()
+            tracker,
+            swallow_keyup_vks: HashSet::new(),
         }
     }
 
     /// Enable or disable CapsLock Hyperkey support while capturing.
     pub fn set_hyperkey_enabled(&mut self, enabled: bool) {
-        self.hyperkey_enabled = enabled;
-        if !enabled {
-            self.hyperkey_down = false;
-        }
+        self.tracker.set_hyperkey_enabled(enabled);
     }
 
     /// Reconcile any modifiers that Windows reports are no longer physically held.
@@ -847,48 +865,8 @@ impl HotkeyCapture {
         exclude_vk: u32,
         is_vk_physically_down: impl Fn(u32) -> bool,
     ) {
-        let mut stale_found = false;
-        let checks = [
-            (VK_LCONTROL, &mut self.modifiers.lctrl),
-            (VK_RCONTROL, &mut self.modifiers.rctrl),
-            (VK_LMENU, &mut self.modifiers.lalt),
-            (VK_RMENU, &mut self.modifiers.ralt),
-            (VK_LSHIFT, &mut self.modifiers.lshift),
-            (VK_RSHIFT, &mut self.modifiers.rshift),
-            (VK_LWIN, &mut self.modifiers.lwin),
-            (VK_RWIN, &mut self.modifiers.rwin),
-        ];
-        for (vk, slot) in checks {
-            if vk != exclude_vk && *slot && !is_vk_physically_down(vk) {
-                *slot = false;
-                stale_found = true;
-            }
-        }
-        if self.hyperkey_down && exclude_vk != VK_CAPITAL && !is_vk_physically_down(VK_CAPITAL) {
-            self.hyperkey_down = false;
-            stale_found = true;
-        }
-        if stale_found {
-            self.pending_tap = None;
-            self.last_tap = None;
-        }
-    }
-
-    fn effective_modifiers(&self) -> HotkeyModifiers {
-        if self.hyperkey_down {
-            HotkeyModifiers::all()
-        } else {
-            self.modifiers.logical()
-        }
-    }
-
-    fn needs_menu_mask(&self) -> bool {
-        let physical = self.modifiers.logical();
-        physical.alt || physical.win
-    }
-
-    fn take_swallow_keyup_vks(&mut self) -> HashSet<u32> {
-        std::mem::take(&mut self.swallow_keyup_vks)
+        self.tracker
+            .clear_stale_keys(exclude_vk, &is_vk_physically_down);
     }
 
     /// Process one keyboard event during live hotkey capture.
@@ -896,28 +874,28 @@ impl HotkeyCapture {
         if event.injected {
             return CaptureOutcome::PendingPass;
         }
-
-        if self.hyperkey_enabled && event.vk == VK_CAPITAL {
-            if event.is_down {
-                self.hyperkey_down = true;
-                if let Some(pending) = self.pending_tap.as_mut() {
-                    pending.tainted = true;
-                }
-                self.last_tap = None;
-            } else {
-                self.hyperkey_down = false;
-            }
+        if self.tracker.handle_hyperkey(event) {
             return CaptureOutcome::PendingSwallow;
         }
-
         if let Some((key, side)) = classify_modifier_vk(event.vk) {
-            return self.handle_modifier(key, side, event.is_down, event.timestamp_ms);
+            let Some(tap) =
+                self.tracker
+                    .handle_modifier(key, side, event.is_down, event.timestamp_ms)
+            else {
+                return CaptureOutcome::PendingPass;
+            };
+            if tap.prev_same_key_side.is_some() {
+                self.tracker.last_tap = None;
+                return CaptureOutcome::Captured(HotkeyTrigger::DoubleTap {
+                    key: tap.key,
+                    side: ModifierSide::Any,
+                });
+            }
+            self.tracker.record_tap(tap.key, tap.side, tap.timestamp_ms);
+            return CaptureOutcome::PendingPass;
         }
 
-        if let Some(pending) = self.pending_tap.as_mut() {
-            pending.tainted = true;
-        }
-        self.last_tap = None;
+        self.tracker.taint_tap();
 
         if !event.is_down {
             return if self.swallow_keyup_vks.remove(&event.vk) {
@@ -927,7 +905,7 @@ impl HotkeyCapture {
             };
         }
 
-        let modifiers = self.effective_modifiers();
+        let modifiers = self.tracker.effective_modifiers();
         if event.vk == VK_ESCAPE && modifiers.is_empty() {
             self.swallow_keyup_vks.insert(event.vk);
             return CaptureOutcome::Cancelled;
@@ -942,64 +920,6 @@ impl HotkeyCapture {
         }
 
         CaptureOutcome::PendingSwallow
-    }
-
-    fn handle_modifier(
-        &mut self,
-        key: ModifierKey,
-        side: ModifierSide,
-        is_down: bool,
-        timestamp_ms: u32,
-    ) -> CaptureOutcome {
-        if is_down {
-            if self.modifiers.get(key, side) {
-                return CaptureOutcome::PendingPass;
-            }
-            self.modifiers.set(key, side, true);
-            if self.modifiers.count_held() > 1 || self.hyperkey_down {
-                if let Some(pending) = self.pending_tap.as_mut() {
-                    pending.tainted = true;
-                }
-                self.last_tap = None;
-            } else {
-                self.pending_tap = Some(PendingTap {
-                    key,
-                    side,
-                    pressed_at_ms: timestamp_ms,
-                    tainted: false,
-                });
-            }
-            return CaptureOutcome::PendingPass;
-        }
-
-        self.modifiers.set(key, side, false);
-        let Some(pending) = self.pending_tap.take() else {
-            return CaptureOutcome::PendingPass;
-        };
-
-        let within_window = timestamp_ms.wrapping_sub(pending.pressed_at_ms) <= TAP_WINDOW_MS;
-        if pending.tainted || pending.key != key || pending.side != side || !within_window {
-            self.last_tap = None;
-            return CaptureOutcome::PendingPass;
-        }
-
-        if let Some(previous) = self.last_tap {
-            let gap_ok = timestamp_ms.wrapping_sub(previous.released_at_ms) <= TAP_WINDOW_MS;
-            if gap_ok && previous.key == key {
-                self.last_tap = None;
-                return CaptureOutcome::Captured(HotkeyTrigger::DoubleTap {
-                    key,
-                    side: ModifierSide::Any,
-                });
-            }
-        }
-
-        self.last_tap = Some(CompletedTap {
-            key,
-            side,
-            released_at_ms: timestamp_ms,
-        });
-        CaptureOutcome::PendingPass
     }
 }
 
@@ -1120,21 +1040,7 @@ impl SnippetExpander {
 }
 
 fn is_snippet_ignored_modifier_vk(vk: u32) -> bool {
-    matches!(
-        vk,
-        VK_SHIFT
-            | VK_CONTROL
-            | VK_MENU
-            | VK_CAPITAL
-            | VK_LWIN
-            | VK_RWIN
-            | VK_LSHIFT
-            | VK_RSHIFT
-            | VK_LCONTROL
-            | VK_RCONTROL
-            | VK_LMENU
-            | VK_RMENU
-    )
+    classify_modifier_vk(vk).is_some() || matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | VK_CAPITAL)
 }
 
 fn is_snippet_reset_vk(vk: u32) -> bool {
@@ -1189,15 +1095,18 @@ fn vk_to_printable_ascii(vk: u32, shift: bool) -> Option<char> {
 }
 
 fn classify_modifier_vk(vk: u32) -> Option<(ModifierKey, ModifierSide)> {
-    match vk {
-        VK_LCONTROL => Some((ModifierKey::Ctrl, ModifierSide::Left)),
-        VK_RCONTROL => Some((ModifierKey::Ctrl, ModifierSide::Right)),
-        VK_LMENU => Some((ModifierKey::Alt, ModifierSide::Left)),
-        VK_RMENU => Some((ModifierKey::Alt, ModifierSide::Right)),
-        VK_LSHIFT => Some((ModifierKey::Shift, ModifierSide::Left)),
-        VK_RSHIFT => Some((ModifierKey::Shift, ModifierSide::Right)),
-        VK_LWIN => Some((ModifierKey::Win, ModifierSide::Left)),
-        VK_RWIN => Some((ModifierKey::Win, ModifierSide::Right)),
+    MODIFIER_SPECS
+        .iter()
+        .find(|&&(code, ..)| code == vk)
+        .map(|&(_, key, side, _)| (key, side))
+}
+
+fn parse_modifier_key(token: &str) -> Option<ModifierKey> {
+    match token {
+        "ctrl" | "control" => Some(ModifierKey::Ctrl),
+        "alt" | "option" | "opt" => Some(ModifierKey::Alt),
+        "shift" => Some(ModifierKey::Shift),
+        "win" | "super" | "meta" | "cmd" | "command" => Some(ModifierKey::Win),
         _ => None,
     }
 }
@@ -1210,91 +1119,65 @@ fn parse_modifier_with_side(text: &str) -> Option<(ModifierKey, ModifierSide)> {
         ["right" | "r", key] => (ModifierSide::Right, *key),
         _ => return None,
     };
-    let key = match key_str {
-        "ctrl" | "control" => ModifierKey::Ctrl,
-        "alt" | "option" | "opt" => ModifierKey::Alt,
-        "shift" => ModifierKey::Shift,
-        "win" | "super" | "meta" | "cmd" | "command" => ModifierKey::Win,
-        _ => return None,
-    };
-    Some((key, side))
+    Some((parse_modifier_key(key_str)?, side))
 }
 
+const NAMED_VKS: &[(u32, &str, &[&str])] = &[
+    (0x20, "Space", &["space", "spacebar"]),
+    (0x0D, "Enter", &["enter", "return"]),
+    (0x1B, "Esc", &["escape", "esc"]),
+    (0x09, "Tab", &["tab"]),
+    (0x08, "Backspace", &["backspace"]),
+    (0x2E, "Delete", &["delete", "del"]),
+    (0x2D, "Insert", &["insert", "ins"]),
+    (
+        VK_SNAPSHOT,
+        "PrintScreen",
+        &["printscreen", "prtsc", "prtscr", "snapshot"],
+    ),
+    (0x24, "Home", &["home"]),
+    (0x23, "End", &["end"]),
+    (0x21, "PageUp", &["pageup", "pgup"]),
+    (0x22, "PageDown", &["pagedown", "pgdn"]),
+    (0x25, "Left", &["left"]),
+    (0x26, "Up", &["up"]),
+    (0x27, "Right", &["right"]),
+    (0x28, "Down", &["down"]),
+    (0xBC, ",", &[",", "comma"]),
+    (0xBE, ".", &[".", "period"]),
+    (0xBF, "/", &["/", "slash"]),
+    (0xBA, ";", &[";", "semicolon"]),
+    (0xDE, "'", &["'", "quote"]),
+    (0xDB, "[", &["[", "lbracket"]),
+    (0xDD, "]", &["]", "rbracket"]),
+    (0xBD, "-", &["-", "minus"]),
+    (0xBB, "=", &["=", "equal", "plus"]),
+    (0xC0, "`", &["`", "backtick", "grave"]),
+    (0xDC, "\\", &["\\", "backslash"]),
+];
+
 fn named_key_to_vk(name: &str) -> Option<u32> {
-    let vk = match name {
-        "space" | "spacebar" => 0x20,
-        "enter" | "return" => 0x0D,
-        "escape" | "esc" => 0x1B,
-        "tab" => 0x09,
-        "backspace" => 0x08,
-        "delete" | "del" => 0x2E,
-        "insert" | "ins" => 0x2D,
-        "printscreen" | "prtsc" | "prtscr" | "snapshot" => VK_SNAPSHOT,
-        "home" => 0x24,
-        "end" => 0x23,
-        "pageup" | "pgup" => 0x21,
-        "pagedown" | "pgdn" => 0x22,
-        "left" => 0x25,
-        "up" => 0x26,
-        "right" => 0x27,
-        "down" => 0x28,
-        "," | "comma" => 0xBC,
-        "." | "period" => 0xBE,
-        "/" | "slash" => 0xBF,
-        ";" | "semicolon" => 0xBA,
-        "'" | "quote" => 0xDE,
-        "[" | "lbracket" => 0xDB,
-        "]" | "rbracket" => 0xDD,
-        "-" | "minus" => 0xBD,
-        "=" | "equal" | "plus" => 0xBB,
-        "`" | "backtick" | "grave" => 0xC0,
-        "\\" | "backslash" => 0xDC,
-        other => {
-            if let Some(num) = other.strip_prefix('f').and_then(|s| s.parse::<u32>().ok()) {
-                if (1..=20).contains(&num) {
-                    return Some(0x6F + num);
-                }
-                return None;
-            }
-            let mut chars = other.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u32,
-                _ => return None,
-            }
-        }
-    };
-    Some(vk)
+    if let Some(&(vk, ..)) = NAMED_VKS
+        .iter()
+        .find(|&&(_, _, aliases)| aliases.contains(&name))
+    {
+        return Some(vk);
+    }
+    if let Some(num) = name.strip_prefix('f').and_then(|s| s.parse::<u32>().ok()) {
+        return (1..=20).contains(&num).then_some(0x6F + num);
+    }
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase() as u32),
+        _ => None,
+    }
 }
 
 fn vk_to_name(vk: u32) -> String {
+    if let Some(&(_, label, _)) = NAMED_VKS.iter().find(|&&(code, ..)| code == vk) {
+        return label.to_string();
+    }
     match vk {
-        0x20 => "Space".to_string(),
-        0x0D => "Enter".to_string(),
-        0x1B => "Esc".to_string(),
-        0x09 => "Tab".to_string(),
-        0x08 => "Backspace".to_string(),
-        0x2E => "Delete".to_string(),
-        0x2D => "Insert".to_string(),
-        VK_SNAPSHOT => "PrintScreen".to_string(),
-        0x24 => "Home".to_string(),
-        0x23 => "End".to_string(),
-        0x21 => "PageUp".to_string(),
-        0x22 => "PageDown".to_string(),
-        0x25 => "Left".to_string(),
-        0x26 => "Up".to_string(),
-        0x27 => "Right".to_string(),
-        0x28 => "Down".to_string(),
-        0xBC => ",".to_string(),
-        0xBE => ".".to_string(),
-        0xBF => "/".to_string(),
-        0xBA => ";".to_string(),
-        0xDE => "'".to_string(),
-        0xDB => "[".to_string(),
-        0xDD => "]".to_string(),
-        0xBD => "-".to_string(),
-        0xBB => "=".to_string(),
-        0xC0 => "`".to_string(),
-        0xDC => "\\".to_string(),
         0x70..=0x83 => format!("F{}", vk - 0x6F),
         0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
         other => format!("VK_{other:02X}"),
@@ -1304,29 +1187,9 @@ fn vk_to_name(vk: u32) -> String {
 /// Inject an unassigned keystroke (which carries `LLKHF_INJECTED` so our own
 /// matcher ignores it) to prevent Windows from interpreting an `Alt` or `Win`
 /// release after a swallowed chord as a menu-bar or Start Menu activation.
-unsafe fn suppress_modifier_menu_activation() {
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(VK_MENU_MASK),
-                    ..Default::default()
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(VK_MENU_MASK),
-                    dwFlags: KEYEVENTF_KEYUP,
-                    ..Default::default()
-                },
-            },
-        },
-    ];
-    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+fn suppress_modifier_menu_activation() {
+    let vk = VIRTUAL_KEY(VK_MENU_MASK);
+    let _ = send_inputs(&[key_input(vk, false), key_input(vk, true)]);
 }
 
 enum DispatchEvent {
@@ -1365,12 +1228,6 @@ static HOOK_STATE: OnceLock<Mutex<Option<ActiveHookState>>> = OnceLock::new();
 
 fn hook_state_cell() -> &'static Mutex<Option<ActiveHookState>> {
     HOOK_STATE.get_or_init(|| Mutex::new(None))
-}
-
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn replace_active_capture(
@@ -1452,11 +1309,10 @@ impl GlobalHotkeyService {
                 }
                 // SAFETY: `GetCurrentThreadId` has no preconditions and returns the Win32 TID.
                 let tid = unsafe { GetCurrentThreadId() };
-                // SAFETY: Passing `None` retrieves the `HMODULE` of the current executable.
-                let module = match unsafe { GetModuleHandleW(None) } {
-                    Ok(h) => Some(HINSTANCE(h.0)),
+                let module = match current_module_instance() {
+                    Ok(h) => Some(h),
                     Err(error) => {
-                        let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {error}")));
+                        let _ = ready_tx.send(Err(error));
                         return;
                     }
                 };
@@ -1476,14 +1332,10 @@ impl GlobalHotkeyService {
 
                 let _ = ready_tx.send(Ok(tid));
 
-                // SAFETY: `msg` is stack-allocated for `GetMessageW` on this thread's queue,
-                // and `hook` is unhooked on the same thread immediately after loop exit.
+                // SAFETY: Message loop runs on this thread's queue and `hook` is unhooked
+                // on the same thread immediately after loop exit.
                 unsafe {
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
+                    pump_message_loop();
                     let _ = UnhookWindowsHookEx(hook);
                 }
             })
@@ -1492,19 +1344,17 @@ impl GlobalHotkeyService {
                 format!("the hotkey thread could not be started: {error}")
             })?;
 
-        let hook_thread_id = match ready_rx.recv() {
-            Ok(Ok(tid)) => tid,
-            Ok(Err(error)) => {
+        let hook_thread_id = match ready_rx
+            .recv()
+            .map_err(|_| "the hotkey thread exited before installing the hook".to_string())
+            .and_then(|res| res)
+        {
+            Ok(tid) => tid,
+            Err(error) => {
                 *lock_or_recover(hook_state_cell()) = None;
                 let _ = hook_thread.join();
                 let _ = dispatch_thread.join();
                 return Err(error);
-            }
-            Err(_) => {
-                *lock_or_recover(hook_state_cell()) = None;
-                let _ = hook_thread.join();
-                let _ = dispatch_thread.join();
-                return Err("the hotkey thread exited before installing the hook".to_string());
             }
         };
 
@@ -1601,11 +1451,102 @@ enum HookAction {
     },
 }
 
+fn is_vk_physically_down(vk: u32) -> bool {
+    // SAFETY: `GetAsyncKeyState` accepts any virtual-key code.
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
 unsafe extern "system" fn service_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         service_hook_proc_inner(code, wparam, lparam)
     }))
     .unwrap_or_else(|_| CallNextHookEx(None, code, wparam, lparam))
+}
+
+fn dispatch_hook_event(active: &ActiveHookState, msg: u32, event: KeyEvent) -> HookAction {
+    let Ok(mut matcher) = active.matcher.try_lock() else {
+        return HookAction::Pass;
+    };
+    if let Ok(mut capture_guard) = active.capture.try_lock() {
+        if let Some(active_capture) = capture_guard.as_mut() {
+            if event.is_down {
+                active_capture
+                    .state
+                    .clear_stale_keys(event.vk, is_vk_physically_down);
+            }
+            return match active_capture.state.feed(event) {
+                CaptureOutcome::PendingSwallow => HookAction::Swallow {
+                    mask_menu: false,
+                    dispatch_hotkey: None,
+                },
+                CaptureOutcome::PendingPass => HookAction::Pass,
+                outcome @ (CaptureOutcome::Captured(_) | CaptureOutcome::Cancelled) => {
+                    let result = match outcome {
+                        CaptureOutcome::Captured(trigger) => Some(trigger),
+                        _ => None,
+                    };
+                    let is_chord = matches!(result, Some(HotkeyTrigger::Chord { .. }));
+                    let mask_menu = is_chord && active_capture.state.tracker.needs_menu_mask();
+                    matcher.absorb_capture_cleanup(&mut active_capture.state);
+                    if let Some(finished) = capture_guard.take() {
+                        let _ = active
+                            .tx
+                            .send(DispatchEvent::Captured(result, finished.on_captured));
+                    }
+                    if result.is_none() || is_chord {
+                        HookAction::Swallow {
+                            mask_menu,
+                            dispatch_hotkey: None,
+                        }
+                    } else {
+                        HookAction::Pass
+                    }
+                }
+            };
+        }
+    }
+
+    if event.is_down {
+        matcher.clear_stale_keys(event.vk, is_vk_physically_down);
+        if msg == WM_SYSKEYDOWN && !event.injected {
+            matcher.sync_missed_alt_down(event.vk, is_vk_physically_down);
+        }
+    }
+    let effective_mods = matcher.effective_modifiers();
+    let decision = matcher.feed(event);
+    if let HookDecision::TriggerPass(id) = &decision {
+        let _ = active.tx.send(DispatchEvent::Hotkey(id.clone()));
+    }
+    if matches!(decision, HookDecision::Pass) && !event.injected {
+        if let Ok(mut snippets) = active.snippets.try_lock() {
+            if snippets.expander.has_keywords() {
+                if let Some((keyword, erase_len)) =
+                    snippets
+                        .expander
+                        .feed_key(event.vk, effective_mods, event.is_down)
+                {
+                    if let Some(callback) = snippets.callback.as_ref().map(Arc::clone) {
+                        let _ = active.tx.send(DispatchEvent::Snippet {
+                            keyword,
+                            erase_len,
+                            callback,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    match decision {
+        HookDecision::TriggerSwallow { id, mask_menu } => HookAction::Swallow {
+            mask_menu,
+            dispatch_hotkey: Some((active.tx.clone(), id)),
+        },
+        HookDecision::Swallow => HookAction::Swallow {
+            mask_menu: false,
+            dispatch_hotkey: None,
+        },
+        HookDecision::Pass | HookDecision::TriggerPass(_) => HookAction::Pass,
+    }
 }
 
 unsafe fn service_hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1625,169 +1566,26 @@ unsafe fn service_hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 timestamp_ms: info.time,
                 injected: (info.flags.0 & LLKHF_INJECTED.0) != 0,
             };
-
-            let action = if let Ok(slot) = hook_state_cell().try_lock() {
-                if let Some(active) = slot.as_ref() {
-                    if let Ok(mut matcher) = active.matcher.try_lock() {
-                        let mut handled_by_capture = false;
-                        let mut capture_action = HookAction::Pass;
-
-                        if let Ok(mut capture_guard) = active.capture.try_lock() {
-                            if let Some(active_capture) = capture_guard.as_mut() {
-                                handled_by_capture = true;
-                                if is_down {
-                                    active_capture.state.clear_stale_keys(event.vk, |vk| {
-                                        // SAFETY: `GetAsyncKeyState` accepts any virtual-key code.
-                                        (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
-                                    });
-                                }
-                                match active_capture.state.feed(event) {
-                                    CaptureOutcome::PendingSwallow => {
-                                        capture_action = HookAction::Swallow {
-                                            mask_menu: false,
-                                            dispatch_hotkey: None,
-                                        };
-                                    }
-                                    CaptureOutcome::PendingPass => {
-                                        capture_action = HookAction::Pass;
-                                    }
-                                    CaptureOutcome::Captured(trigger) => {
-                                        let is_chord =
-                                            matches!(trigger, HotkeyTrigger::Chord { .. });
-                                        let mask_menu =
-                                            is_chord && active_capture.state.needs_menu_mask();
-                                        let swallow_vks =
-                                            active_capture.state.take_swallow_keyup_vks();
-                                        let mods = active_capture.state.modifiers;
-                                        let hyper_down = active_capture.state.hyperkey_down;
-                                        matcher.absorb_capture_cleanup(
-                                            swallow_vks,
-                                            mods,
-                                            hyper_down,
-                                        );
-                                        if let Some(finished) = capture_guard.take() {
-                                            let _ = active.tx.send(DispatchEvent::Captured(
-                                                Some(trigger),
-                                                finished.on_captured,
-                                            ));
-                                        }
-                                        capture_action = if is_chord {
-                                            HookAction::Swallow {
-                                                mask_menu,
-                                                dispatch_hotkey: None,
-                                            }
-                                        } else {
-                                            HookAction::Pass
-                                        };
-                                    }
-                                    CaptureOutcome::Cancelled => {
-                                        let swallow_vks =
-                                            active_capture.state.take_swallow_keyup_vks();
-                                        let mods = active_capture.state.modifiers;
-                                        let hyper_down = active_capture.state.hyperkey_down;
-                                        matcher.absorb_capture_cleanup(
-                                            swallow_vks,
-                                            mods,
-                                            hyper_down,
-                                        );
-                                        if let Some(finished) = capture_guard.take() {
-                                            let _ = active.tx.send(DispatchEvent::Captured(
-                                                None,
-                                                finished.on_captured,
-                                            ));
-                                        }
-                                        capture_action = HookAction::Swallow {
-                                            mask_menu: false,
-                                            dispatch_hotkey: None,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-
-                        if handled_by_capture {
-                            capture_action
-                        } else {
-                            // On key-downs (modifier or non-modifier), reconcile any
-                            // stale keys Windows says are no longer physically held.
-                            if is_down {
-                                matcher.clear_stale_keys(event.vk, |vk| {
-                                    // SAFETY: `GetAsyncKeyState` accepts any virtual-key code.
-                                    (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
-                                });
-                                if msg == WM_SYSKEYDOWN && !event.injected {
-                                    matcher.sync_missed_alt_down(event.vk, |vk| {
-                                        // SAFETY: `GetAsyncKeyState` accepts any virtual-key code.
-                                        (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
-                                    });
-                                }
-                            }
-                            let effective_mods = matcher.effective_modifiers();
-                            let decision = matcher.feed(event);
-                            if let HookDecision::TriggerPass(id) = &decision {
-                                let _ = active.tx.send(DispatchEvent::Hotkey(id.clone()));
-                            }
-                            if matches!(decision, HookDecision::Pass) && !event.injected {
-                                if let Ok(mut snippets) = active.snippets.try_lock() {
-                                    if snippets.expander.has_keywords() {
-                                        if let Some((keyword, erase_len)) = snippets
-                                            .expander
-                                            .feed_key(event.vk, effective_mods, event.is_down)
-                                        {
-                                            if let Some(callback) =
-                                                snippets.callback.as_ref().map(Arc::clone)
-                                            {
-                                                let _ = active.tx.send(DispatchEvent::Snippet {
-                                                    keyword,
-                                                    erase_len,
-                                                    callback,
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            match decision {
-                                HookDecision::TriggerSwallow { id, mask_menu } => {
-                                    HookAction::Swallow {
-                                        mask_menu,
-                                        dispatch_hotkey: Some((active.tx.clone(), id)),
-                                    }
-                                }
-                                HookDecision::Swallow => HookAction::Swallow {
-                                    mask_menu: false,
-                                    dispatch_hotkey: None,
-                                },
-                                HookDecision::Pass | HookDecision::TriggerPass(_) => {
-                                    HookAction::Pass
-                                }
-                            }
-                        }
-                    } else {
-                        HookAction::Pass
-                    }
-                } else {
-                    HookAction::Pass
+            let action = hook_state_cell()
+                .try_lock()
+                .ok()
+                .and_then(|slot| {
+                    slot.as_ref()
+                        .map(|active| dispatch_hook_event(active, msg, event))
+                })
+                .unwrap_or(HookAction::Pass);
+            if let HookAction::Swallow {
+                mask_menu,
+                dispatch_hotkey,
+            } = action
+            {
+                if mask_menu {
+                    suppress_modifier_menu_activation();
                 }
-            } else {
-                HookAction::Pass
-            };
-
-            match action {
-                HookAction::Swallow {
-                    mask_menu,
-                    dispatch_hotkey,
-                } => {
-                    if mask_menu {
-                        // SAFETY: Injects a synthetic `VK_MENU_MASK` down/up pair via `SendInput`.
-                        suppress_modifier_menu_activation();
-                    }
-                    if let Some((tx, id)) = dispatch_hotkey {
-                        let _ = tx.send(DispatchEvent::Hotkey(id));
-                    }
-                    return LRESULT(1);
+                if let Some((tx, id)) = dispatch_hotkey {
+                    let _ = tx.send(DispatchEvent::Hotkey(id));
                 }
-                HookAction::Pass => {}
+                return LRESULT(1);
             }
         }
     }
@@ -1818,9 +1616,7 @@ impl WindowsHotkey {
         if let Some(hook) = *guard {
             return Some(hook);
         }
-        // SAFETY: Passing `None` retrieves the `HMODULE` of the current executable.
-        let module = unsafe { GetModuleHandleW(None).ok()? };
-        let module = Some(HINSTANCE(module.0));
+        let module = Some(current_module_instance().ok()?);
         // SAFETY: `probe_hook_proc` matches `HOOKPROC` and forwards all events to `CallNextHookEx`.
         let hook =
             unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(probe_hook_proc), module, 0) }.ok()?;
@@ -2867,13 +2663,13 @@ mod tests {
 
                 // Reconciling when OS reports nothing held clears all tracked modifiers/hyperkey.
                 matcher.clear_stale_keys(0, |_| false);
-                prop_assert_eq!(matcher.modifiers.count_held(), 0);
-                prop_assert!(!matcher.hyperkey_down);
+                prop_assert_eq!(matcher.tracker.modifiers.count_held(), 0);
+                prop_assert!(!matcher.tracker.hyperkey_down);
                 prop_assert!(matcher.suppressed_vks.is_empty());
 
                 capture.clear_stale_keys(0, |_| false);
-                prop_assert_eq!(capture.modifiers.count_held(), 0);
-                prop_assert!(!capture.hyperkey_down);
+                prop_assert_eq!(capture.tracker.modifiers.count_held(), 0);
+                prop_assert!(!capture.tracker.hyperkey_down);
             }
 
             #[test]

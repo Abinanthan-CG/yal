@@ -1,7 +1,7 @@
 //! First-run onboarding wizard coordinator, thread-safe `OnboardingBridge`,
 //! live `OnboardingConfig` builder, and transactional settings persistence.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 use tc_platform::Settings;
 use tc_platform_win::{HotkeyTrigger, WindowsSettings};
@@ -14,25 +14,14 @@ use crate::hotkeys::{
     self, HotkeyController, BINDING_LAUNCHER_TOGGLE, KEY_HOTKEY_LAUNCHER,
     KEY_LEGACY_LAUNCHER_HOTKEY,
 };
+use crate::lock_or_recover;
 use crate::palette::PaletteState;
 
-/// Settings key persisted once the user completes or skips the onboarding wizard.
 pub const KEY_ONBOARDING_COMPLETED: &str = "onboarding.completed";
-
-/// Cross-thread command code asking the UI thread to open or focus the onboarding wizard.
 pub const COMMAND_OPEN_ONBOARDING: u32 = 7;
-/// Cross-thread command code fired when the user presses the launcher hotkey on Step 5.
 pub const COMMAND_ONBOARDING_HOTKEY_FIRED: u32 = 8;
-/// Cross-thread command code fired when Step 2 live hotkey capture completes.
 pub const COMMAND_ONBOARDING_CAPTURE_DONE: u32 = 9;
-/// UI-thread command code fired when the onboarding wizard finishes (`Completed` or `Skipped`).
 pub const COMMAND_ONBOARDING_FINISHED: u32 = 10;
-
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 #[derive(Debug, Default)]
 struct BridgeState {
@@ -42,9 +31,6 @@ struct BridgeState {
     is_replay_requested: bool,
 }
 
-/// Thread-safe coordination bridge between background watchers/hooks
-/// (`GlobalHotkeyService`, `ShowWatcher`, `OnboardingWatcher`, `WindowsTray`)
-/// and the UI-thread `OnboardingWindow`.
 #[derive(Default)]
 pub struct OnboardingBridge {
     state: Mutex<BridgeState>,
@@ -57,18 +43,15 @@ impl OnboardingBridge {
         Self::default()
     }
 
-    /// Whether the onboarding wizard is currently open on screen.
     pub fn is_active(&self) -> bool {
         lock_or_recover(&self.state).active
     }
 
-    /// Whether the onboarding wizard is open on Step 5 waiting for the user's hotkey press.
     pub fn is_waiting_for_hotkey(&self) -> bool {
         let guard = lock_or_recover(&self.state);
         guard.active && guard.waiting_for_hotkey
     }
 
-    /// Mark onboarding active for a new session and return its monotonic generation ID.
     pub fn enter(&self) -> u64 {
         let gen = {
             let mut guard = lock_or_recover(&self.state);
@@ -82,7 +65,6 @@ impl OnboardingBridge {
         gen
     }
 
-    /// Arm or disarm Step 5 hotkey celebration interception for generation `gen`.
     pub fn set_waiting(&self, gen: u64, waiting: bool) {
         let mut guard = lock_or_recover(&self.state);
         if guard.active && guard.generation == gen {
@@ -90,7 +72,6 @@ impl OnboardingBridge {
         }
     }
 
-    /// Mark onboarding inactive if the current session matches `gen`.
     pub fn exit(&self, gen: u64) {
         let mut guard = lock_or_recover(&self.state);
         if guard.generation == gen {
@@ -99,7 +80,6 @@ impl OnboardingBridge {
         }
     }
 
-    /// Unconditionally clear all active/pending state (used on shutdown or fatal open error).
     pub fn force_clear(&self) {
         {
             let mut guard = lock_or_recover(&self.state);
@@ -111,90 +91,63 @@ impl OnboardingBridge {
         *lock_or_recover(&self.pending_finish) = None;
     }
 
-    /// Return the current monotonic session generation ID.
     pub fn current_generation(&self) -> u64 {
         lock_or_recover(&self.state).generation
     }
 
-    /// Record whether the next `COMMAND_OPEN_ONBOARDING` was explicitly requested as a replay.
     pub fn request_replay(&self, replay: bool) {
         lock_or_recover(&self.state).is_replay_requested = replay;
     }
 
-    /// Consume and return the pending replay flag.
     pub fn take_replay_flag(&self) -> bool {
-        let mut guard = lock_or_recover(&self.state);
-        std::mem::replace(&mut guard.is_replay_requested, false)
+        std::mem::replace(&mut lock_or_recover(&self.state).is_replay_requested, false)
     }
 
-    /// Store a completed hotkey capture result from `GlobalHotkeyService` for generation `gen`.
     pub fn store_capture(&self, gen: u64, trigger: Option<HotkeyTrigger>) {
         *lock_or_recover(&self.pending_capture) = Some((gen, trigger));
     }
 
-    /// Pop the most recent hotkey capture result, if any.
     pub fn take_capture(&self) -> Option<(u64, Option<HotkeyTrigger>)> {
         lock_or_recover(&self.pending_capture).take()
     }
 
-    /// Store the final `OnboardingOutcome` when the wizard finishes.
     pub fn store_finish(&self, outcome: OnboardingOutcome) {
         *lock_or_recover(&self.pending_finish) = Some(outcome);
     }
 
-    /// Pop the final `OnboardingOutcome` on the UI thread.
     pub fn take_finish(&self) -> Option<OnboardingOutcome> {
         lock_or_recover(&self.pending_finish).take()
     }
 }
 
-/// Pure predicate deciding whether YAL should automatically open the first-run
-/// onboarding wizard on startup.
-///
-/// Note: `--onboarding` is handled separately via `force_onboarding` so that it
-/// always opens even on existing installs.
 pub fn should_auto_show_onboarding(
     settings_existed_before_load: bool,
     settings: &impl Settings,
     args: &[String],
 ) -> bool {
-    let suppressed_by_arg = args.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--autostart"
-                | "--settings"
-                | "--self-test"
-                | "--quit-running"
-                | "--native-palette"
-                | "--style-pack"
-                | "--onboarding"
-        )
-    });
-    if suppressed_by_arg {
-        return false;
-    }
-    if settings_existed_before_load {
-        return false;
-    }
-    if settings
-        .get(KEY_ONBOARDING_COMPLETED)
-        .is_some_and(|val| val.trim().eq_ignore_ascii_case("true"))
+    if settings_existed_before_load
+        || args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--autostart"
+                    | "--settings"
+                    | "--self-test"
+                    | "--quit-running"
+                    | "--native-palette"
+                    | "--style-pack"
+                    | "--onboarding"
+            )
+        })
     {
         return false;
     }
-    true
+    !settings
+        .get(KEY_ONBOARDING_COMPLETED)
+        .is_some_and(|val| val.trim().eq_ignore_ascii_case("true"))
 }
 
-/// Build the initial `OnboardingConfig` seeded from live `settings`, OS autostart
-/// registry state, and portable-mode detection.
-pub fn build_onboarding_config(
-    settings: &impl Settings,
-    hotkey_service_available: bool,
-    is_replay: bool,
-) -> OnboardingConfig {
-    let hotkey_label = hotkeys::configured_launcher_hotkey(settings).format();
-
-    let appearance = match settings
+fn parse_appearance(settings: &impl Settings) -> OnboardingAppearance {
+    match settings
         .get(tc_palette::KEY_APPEARANCE)
         .unwrap_or_default()
         .trim()
@@ -204,74 +157,86 @@ pub fn build_onboarding_config(
         "light" => OnboardingAppearance::Light,
         "dark" => OnboardingAppearance::Dark,
         _ => OnboardingAppearance::System,
-    };
+    }
+}
 
-    let window_mode = match settings
+pub fn build_onboarding_config(
+    settings: &impl Settings,
+    hotkey_service_available: bool,
+    is_replay: bool,
+) -> OnboardingConfig {
+    let window_mode = if settings
         .get(tc_palette::KEY_WINDOW_MODE)
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("expanded"))
     {
-        "expanded" => OnboardingWindowMode::Expanded,
-        _ => OnboardingWindowMode::Compact,
+        OnboardingWindowMode::Expanded
+    } else {
+        OnboardingWindowMode::Compact
     };
-
     let animations_enabled = !settings
         .get(tc_palette::KEY_ANIMATIONS)
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "off"));
 
-    let tour_items = vec![
-        TourFeatureItem {
-            title: "Clipboard History".to_string(),
-            subtitle: "Search, scroll, select & edit".to_string(),
-            shortcut: hotkeys::configured_command_hotkey_label(
-                settings,
-                "command:clipboard-history",
-            ),
-            accent: Color::rgb(0x5e, 0x9e, 0xff),
-            glyph: "⧉".to_string(),
-        },
-        TourFeatureItem {
-            title: "Screen OCR & QR".to_string(),
-            subtitle: "Smart/Raw OCR & QR scan".to_string(),
-            shortcut: hotkeys::configured_command_hotkey_label(settings, "command:screen-ocr"),
-            accent: Color::rgb(0xf5, 0x9e, 0x0b),
-            glyph: "⌖".to_string(),
-        },
-        TourFeatureItem {
-            title: "Color Picker".to_string(),
-            subtitle: "Loupe, HEX/OKLCH & ramps".to_string(),
-            shortcut: hotkeys::configured_command_hotkey_label(settings, "command:color-picker"),
-            accent: Color::rgb(0xec, 0x48, 0x99),
-            glyph: "◉".to_string(),
-        },
-        TourFeatureItem {
-            title: "Calculator & Units".to_string(),
-            subtitle: "Math, 159 FX & timezones".to_string(),
-            shortcut: "Type math".to_string(),
-            accent: Color::rgb(0x10, 0xb9, 0x81),
-            glyph: "=".to_string(),
-        },
-        TourFeatureItem {
-            title: "Files & Snippets".to_string(),
-            subtitle: "FTS5 files & !keyword text".to_string(),
-            shortcut: hotkeys::configured_command_hotkey_label(settings, "command:search-files"),
-            accent: Color::rgb(0x8b, 0x5c, 0xf6),
-            glyph: "⌘".to_string(),
-        },
-        TourFeatureItem {
-            title: "Window Manager".to_string(),
-            subtitle: "40 layouts & window switch".to_string(),
-            shortcut: hotkeys::configured_command_hotkey_label(settings, "command:switch-windows"),
-            accent: Color::rgb(0x38, 0xbd, 0xf8),
-            glyph: "◫".to_string(),
-        },
-    ];
+    let tour_items = [
+        (
+            "Clipboard History",
+            "Search, scroll, select & edit",
+            Some("command:clipboard-history"),
+            (0x5e, 0x9e, 0xff),
+            "⧉",
+        ),
+        (
+            "Screen OCR & QR",
+            "Smart/Raw OCR & QR scan",
+            Some("command:screen-ocr"),
+            (0xf5, 0x9e, 0x0b),
+            "⌖",
+        ),
+        (
+            "Color Picker",
+            "Loupe, HEX/OKLCH & ramps",
+            Some("command:color-picker"),
+            (0xec, 0x48, 0x99),
+            "◉",
+        ),
+        (
+            "Calculator & Units",
+            "Math, 159 FX & timezones",
+            None,
+            (0x10, 0xb9, 0x81),
+            "=",
+        ),
+        (
+            "Files & Snippets",
+            "FTS5 files & !keyword text",
+            Some("command:search-files"),
+            (0x8b, 0x5c, 0xf6),
+            "⌘",
+        ),
+        (
+            "Window Manager",
+            "40 layouts & window switch",
+            Some("command:switch-windows"),
+            (0x38, 0xbd, 0xf8),
+            "◫",
+        ),
+    ]
+    .into_iter()
+    .map(|(title, subtitle, cmd, (r, g, b), glyph)| TourFeatureItem {
+        title: title.to_string(),
+        subtitle: subtitle.to_string(),
+        shortcut: cmd.map_or_else(
+            || "Type math".to_string(),
+            |id| hotkeys::configured_command_hotkey_label(settings, id),
+        ),
+        accent: Color::rgb(r, g, b),
+        glyph: glyph.to_string(),
+    })
+    .collect();
 
     OnboardingConfig {
-        hotkey_label,
-        appearance,
+        hotkey_label: hotkeys::configured_launcher_hotkey(settings).format(),
+        appearance: parse_appearance(settings),
         window_mode,
         launch_at_login: tc_platform_win::is_autostart_enabled(),
         portable_mode: tc_platform_win::is_portable(),
@@ -282,7 +247,6 @@ pub fn build_onboarding_config(
     }
 }
 
-/// Resolve the live Direct2D `Theme` for an `OnboardingAppearance` selection.
 pub fn resolve_theme_for_appearance(appearance: OnboardingAppearance) -> Theme {
     match appearance {
         OnboardingAppearance::Dark => Theme::dark(),
@@ -297,11 +261,6 @@ pub fn resolve_theme_for_appearance(appearance: OnboardingAppearance) -> Theme {
     }
 }
 
-/// Validate a captured launcher hotkey during Step 2 of onboarding.
-///
-/// Returns `(Ok(formatted_label), optional_os_warning)` when valid, or
-/// `(Err(conflict_reason), None)` when the trigger conflicts with a reserved
-/// system shortcut or an existing per-command hotkey.
 pub fn validate_onboarding_hotkey(
     trigger: HotkeyTrigger,
     settings: &impl Settings,
@@ -311,58 +270,20 @@ pub fn validate_onboarding_hotkey(
     {
         return (Err(hotkeys::conflict_message(conflict)), None);
     }
-
     let warning = match trigger {
-        HotkeyTrigger::Chord { modifiers, vk } => {
-            if tc_platform_win::is_chord_available_in_os(modifiers, vk) {
-                None
-            } else {
-                Some(
-                    "Another app may already use this shortcut — YAL will still intercept it"
-                        .to_string(),
-                )
-            }
+        HotkeyTrigger::Chord { modifiers, vk }
+            if !tc_platform_win::is_chord_available_in_os(modifiers, vk) =>
+        {
+            Some(
+                "Another app may already use this shortcut — YAL will still intercept it"
+                    .to_string(),
+            )
         }
-        HotkeyTrigger::SingleTap { .. } | HotkeyTrigger::DoubleTap { .. } => None,
+        _ => None,
     };
-
     (Ok(trigger.format()), warning)
 }
 
-fn theme_from_persisted_settings(settings: &impl Settings) -> Theme {
-    let appearance = match settings
-        .get(tc_palette::KEY_APPEARANCE)
-        .unwrap_or_else(|| "System".to_string())
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "light" => OnboardingAppearance::Light,
-        "dark" => OnboardingAppearance::Dark,
-        _ => OnboardingAppearance::System,
-    };
-    resolve_theme_for_appearance(appearance)
-}
-
-fn appearance_setting_label(appearance: OnboardingAppearance) -> &'static str {
-    match appearance {
-        OnboardingAppearance::System => tc_palette::Appearance::System.label(),
-        OnboardingAppearance::Dark => tc_palette::Appearance::Dark.label(),
-        OnboardingAppearance::Light => tc_palette::Appearance::Light.label(),
-    }
-}
-
-fn window_mode_setting_label(mode: OnboardingWindowMode) -> &'static str {
-    match mode {
-        OnboardingWindowMode::Compact => tc_palette::WindowMode::Compact.label(),
-        OnboardingWindowMode::Expanded => tc_palette::WindowMode::Expanded.label(),
-    }
-}
-
-/// Transactionally commit the onboarding wizard's outcome to disk, live hotkey
-/// service, `PaletteState`, and (after settings are durably persisted) `HKCU\...\Run`.
-///
-/// Returns `(resolved_theme, should_open_palette, optional_welcome_toast)`.
 pub fn commit_onboarding_outcome(
     outcome: &OnboardingOutcome,
     settings: &WindowsSettings,
@@ -373,8 +294,11 @@ pub fn commit_onboarding_outcome(
         OnboardingOutcome::Skipped => {
             let _ = settings.set_batch(&[(KEY_ONBOARDING_COMPLETED, "true")]);
             hotkeys.reload_bindings(settings);
-            let theme = theme_from_persisted_settings(settings);
-            (theme, true, None)
+            (
+                resolve_theme_for_appearance(parse_appearance(settings)),
+                true,
+                None,
+            )
         }
         OnboardingOutcome::Completed {
             hotkey_label,
@@ -387,7 +311,6 @@ pub fn commit_onboarding_outcome(
             autostart_changed,
         } => {
             let mut batch: Vec<(&str, &str)> = vec![(KEY_ONBOARDING_COMPLETED, "true")];
-
             let normalized_hotkey = HotkeyTrigger::parse(hotkey_label)
                 .map(|t| t.format())
                 .unwrap_or_else(|| hotkey_label.clone());
@@ -395,9 +318,12 @@ pub fn commit_onboarding_outcome(
                 batch.push((KEY_HOTKEY_LAUNCHER, normalized_hotkey.as_str()));
                 batch.push((KEY_LEGACY_LAUNCHER_HOTKEY, normalized_hotkey.as_str()));
             }
-
             if *appearance_changed {
-                let label = appearance_setting_label(*appearance);
+                let label = match appearance {
+                    OnboardingAppearance::System => tc_palette::Appearance::System.label(),
+                    OnboardingAppearance::Dark => tc_palette::Appearance::Dark.label(),
+                    OnboardingAppearance::Light => tc_palette::Appearance::Light.label(),
+                };
                 batch.push((tc_palette::KEY_APPEARANCE, label));
                 batch.push((
                     tc_ui::ThemePreset::SETTING_KEY,
@@ -405,14 +331,14 @@ pub fn commit_onboarding_outcome(
                 ));
                 palette_state.set_setting(tc_palette::KEY_APPEARANCE, label);
             }
-
             if *window_mode_changed {
-                let label = window_mode_setting_label(*window_mode);
+                let label = match window_mode {
+                    OnboardingWindowMode::Compact => tc_palette::WindowMode::Compact.label(),
+                    OnboardingWindowMode::Expanded => tc_palette::WindowMode::Expanded.label(),
+                };
                 batch.push((tc_palette::KEY_WINDOW_MODE, label));
                 palette_state.set_setting(tc_palette::KEY_WINDOW_MODE, label);
             }
-
-            // Persist all dirty settings atomically BEFORE touching live bindings or HKCU Run.
             let _ = settings.set_batch(&batch);
             hotkeys.reload_bindings(settings);
 
@@ -423,9 +349,11 @@ pub fn commit_onboarding_outcome(
                         format!("Welcome to YAL! (Launch at login could not be updated: {err})");
                 }
             }
-
-            let theme = theme_from_persisted_settings(settings);
-            (theme, true, Some(toast_message))
+            (
+                resolve_theme_for_appearance(parse_appearance(settings)),
+                true,
+                Some(toast_message),
+            )
         }
     }
 }
@@ -442,14 +370,9 @@ mod tests {
     #[test]
     fn should_auto_show_onboarding_truth_table() {
         let settings = FakeSettings::new();
-
-        // Fresh install with no CLI flags -> auto-show.
         assert!(should_auto_show_onboarding(false, &settings, &[]));
-
-        // Existing settings.json before load -> never auto-show.
         assert!(!should_auto_show_onboarding(true, &settings, &[]));
 
-        // Each special CLI flag suppresses auto-onboarding.
         for flag in [
             "--autostart",
             "--settings",
@@ -465,7 +388,6 @@ mod tests {
             );
         }
 
-        // Case-insensitive "true" in onboarding.completed suppresses auto-show.
         for val in ["true", "TRUE", "  True  "] {
             settings
                 .set(KEY_ONBOARDING_COMPLETED, val)
@@ -473,7 +395,6 @@ mod tests {
             assert!(!should_auto_show_onboarding(false, &settings, &[]));
         }
 
-        // Non-true value on a fresh install still shows onboarding.
         settings
             .set(KEY_ONBOARDING_COMPLETED, "false")
             .expect("set false");
@@ -496,7 +417,6 @@ mod tests {
             .set(tc_palette::KEY_ANIMATIONS, "false")
             .expect("set animations");
 
-        // Customize Clipboard History hotkey and explicitly disable Screen OCR hotkey.
         hotkeys::set_command_hotkey(
             &settings,
             "command:clipboard-history",
@@ -556,13 +476,11 @@ mod tests {
         bridge.set_waiting(gen1, true);
         assert!(bridge.is_waiting_for_hotkey());
 
-        // Stale generation cannot disarm or exit gen1.
         bridge.set_waiting(999, false);
         assert!(bridge.is_waiting_for_hotkey());
         bridge.exit(999);
         assert!(bridge.is_active());
 
-        // Entering a new session increments generation and resets waiting & pending slots.
         bridge.store_capture(gen1, HotkeyTrigger::parse("Ctrl+Space"));
         bridge.store_finish(OnboardingOutcome::Skipped);
         let gen2 = bridge.enter();
@@ -571,16 +489,13 @@ mod tests {
         assert!(bridge.take_capture().is_none());
         assert!(bridge.take_finish().is_none());
 
-        // Stale exit for gen1 is ignored.
         bridge.exit(gen1);
         assert!(bridge.is_active());
 
-        // Matching exit for gen2 deactivates cleanly.
         bridge.exit(gen2);
         assert!(!bridge.is_active());
         assert!(!bridge.is_waiting_for_hotkey());
 
-        // force_clear resets all state.
         let _gen3 = bridge.enter();
         bridge.request_replay(true);
         bridge.store_finish(OnboardingOutcome::Skipped);
@@ -603,14 +518,12 @@ mod tests {
         let (res, _) = validate_onboarding_hotkey(copy, &settings);
         assert!(res.is_err());
 
-        // Built-in command hotkey (`Ctrl+Alt+V` for Clipboard History) is rejected as duplicate.
         let clip_default = HotkeyTrigger::parse("Ctrl+Alt+V").expect("parse Ctrl+Alt+V");
         let (res, _) = validate_onboarding_hotkey(clip_default, &settings);
         assert!(res
             .expect_err("duplicate command hotkey")
             .contains("command:clipboard-history"));
 
-        // Launcher's own current hotkey is allowed (ignores self binding).
         let alt_space = HotkeyTrigger::default_launcher();
         let (res, _) = validate_onboarding_hotkey(alt_space, &settings);
         assert_eq!(res, Ok("Alt+Space".to_string()));
@@ -643,7 +556,6 @@ mod tests {
         palette_state.set_setting(tc_palette::KEY_WINDOW_MODE, "Compact");
         let hotkeys = HotkeyController::new();
 
-        // 1. Skipped writes ONLY `onboarding.completed = "true"` and preserves existing settings.
         let (_theme, open_palette, toast) = commit_onboarding_outcome(
             &OnboardingOutcome::Skipped,
             &settings,
@@ -669,7 +581,6 @@ mod tests {
             Some("Compact")
         );
 
-        // 2. Completed writes only changed fields + `onboarding.completed = "true"` and updates PaletteState.
         let completed = OnboardingOutcome::Completed {
             hotkey_label: "Ctrl+Space".to_string(),
             hotkey_changed: true,

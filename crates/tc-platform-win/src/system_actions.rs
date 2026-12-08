@@ -10,12 +10,13 @@
 
 use std::ffi::c_void;
 
+use crate::win_helpers::{enum_top_level_windows, open_reg_key, to_wide};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD,
+    RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_DWORD, RRF_RT_REG_DWORD,
 };
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_LOGOFF, EWX_REBOOT, EWX_SHUTDOWN, SHUTDOWN_REASON,
@@ -26,9 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, IsWindowVisible, PostMessageW, SendMessageW, ShowWindow,
-    HWND_BROADCAST, SC_MONITORPOWER, SW_HIDE, SW_MINIMIZE, SW_SHOW, WM_CLOSE, WM_SETTINGCHANGE,
-    WM_SYSCOMMAND,
+    GetForegroundWindow, IsWindowVisible, PostMessageW, SendMessageW, ShowWindow, HWND_BROADCAST,
+    SC_MONITORPOWER, SW_HIDE, SW_MINIMIZE, SW_SHOW, WM_CLOSE, WM_SETTINGCHANGE, WM_SYSCOMMAND,
 };
 
 use tc_core::SystemActionId;
@@ -289,22 +289,7 @@ fn toggle_appearance() -> Result<(), String> {
 
 /// The top-level windows on this desktop.
 fn top_level_windows() -> Vec<HWND> {
-    let mut handles: Vec<HWND> = Vec::new();
-    // SAFETY: the callback is a plain function and the parameter is the list.
-    unsafe {
-        let _ = EnumWindows(
-            Some(collect_window),
-            LPARAM(&mut handles as *mut Vec<HWND> as isize),
-        );
-    }
-    handles
-}
-
-/// The callback `EnumWindows` uses.
-unsafe extern "system" fn collect_window(handle: HWND, parameter: LPARAM) -> windows::core::BOOL {
-    let list = &mut *(parameter.0 as *mut Vec<HWND>);
-    list.push(handle);
-    windows::core::BOOL(1)
+    enum_top_level_windows(Some)
 }
 
 /// Whether Windows paints its apps dark.
@@ -324,14 +309,14 @@ pub fn apps_use_dark_theme() -> bool {
 
 /// A `DWORD` value in the registry.
 fn read_dword(root: HKEY, path: &str, name: &str) -> Option<u32> {
-    let key = open_key(root, path, KEY_QUERY_VALUE)?;
+    let key = open_reg_key(root, path, KEY_QUERY_VALUE)?;
     let wide_name = to_wide(name);
     let mut value: u32 = 0;
     let mut size: u32 = std::mem::size_of::<u32>() as u32;
     // SAFETY: the handle is open and the buffer holds exactly one `DWORD`.
     let status = unsafe {
         RegGetValueW(
-            key,
+            key.0,
             PCWSTR::null(),
             PCWSTR(wide_name.as_ptr()),
             RRF_RT_REG_DWORD,
@@ -340,58 +325,28 @@ fn read_dword(root: HKEY, path: &str, name: &str) -> Option<u32> {
             Some(&mut size),
         )
     };
-    // SAFETY: the handle was opened here, so it is closed here.
-    let _ = unsafe { RegCloseKey(key) };
-    if status != windows::Win32::Foundation::ERROR_SUCCESS {
-        return None;
-    }
-    Some(value)
+    (status == windows::Win32::Foundation::ERROR_SUCCESS).then_some(value)
 }
 
 /// Write a `DWORD` value in the registry.
 fn write_dword(root: HKEY, path: &str, name: &str, value: u32) -> Result<(), String> {
-    let key = open_key(root, path, KEY_SET_VALUE)
+    let key = open_reg_key(root, path, KEY_SET_VALUE)
         .ok_or_else(|| format!("Windows would not open `{path}`"))?;
     let wide_name = to_wide(name);
     // SAFETY: the handle is open and the bytes are exactly one `DWORD`.
     let status = unsafe {
         RegSetValueExW(
-            key,
+            key.0,
             PCWSTR(wide_name.as_ptr()),
             None,
             REG_DWORD,
             Some(&value.to_ne_bytes()),
         )
     };
-    // SAFETY: the handle was opened here, so it is closed here.
-    let _ = unsafe { RegCloseKey(key) };
     if status != windows::Win32::Foundation::ERROR_SUCCESS {
         return Err(format!("Windows would not write `{name}`"));
     }
     Ok(())
-}
-
-/// Open a registry key.
-fn open_key(
-    root: HKEY,
-    path: &str,
-    access: windows::Win32::System::Registry::REG_SAM_FLAGS,
-) -> Option<HKEY> {
-    let wide = to_wide(path);
-    let mut key = HKEY::default();
-    // SAFETY: the path is a null-terminated wide string and the handle slot is
-    // valid.
-    let status = unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), None, access, &mut key) };
-    if status == windows::Win32::Foundation::ERROR_SUCCESS {
-        Some(key)
-    } else {
-        None
-    }
-}
-
-/// A string, wide and null-terminated.
-fn to_wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

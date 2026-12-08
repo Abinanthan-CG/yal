@@ -6,27 +6,22 @@
 //! orphan the icon, cancels any open popup menu cleanly on stop, and removes
 //! the icon via `NIM_DELETE` inside `WM_DESTROY` while the `HWND` is still valid.
 
-use std::ffi::c_void;
-use std::sync::mpsc;
-use std::thread::JoinHandle;
-
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, IsWindow, LoadIconW, LoadImageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA,
-    HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSEXW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
+    IsWindow, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA,
+    HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
 };
+
+use crate::win_helpers::{MessageWindowSpec, MessageWindowThread};
 
 /// Message ID posted by Windows when the user interacts with the tray icon.
 const WM_TRAY_ICON: u32 = WM_APP + 100;
@@ -72,182 +67,60 @@ struct TrayState {
 }
 
 /// Handle to a running native Win32 system tray icon.
-pub struct WindowsTray {
-    hwnd: isize,
-    thread: Option<JoinHandle<()>>,
-}
+pub struct WindowsTray(MessageWindowThread);
 
 impl WindowsTray {
     /// Start the system tray icon on its own thread.
     pub fn spawn(on_action: impl Fn(TrayAction) + Send + 'static) -> Result<Self, String> {
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
         let on_action: Box<dyn Fn(TrayAction) + Send> = Box::new(on_action);
-
-        let thread = std::thread::Builder::new()
-            .name("yal-tray".to_string())
-            .spawn(move || {
-                run_tray_thread(on_action, &ready_tx);
-            })
-            .map_err(|error| format!("the tray thread could not be started: {error}"))?;
-
-        let hwnd = match ready_rx.recv() {
-            Ok(Ok(hwnd)) => hwnd,
-            Ok(Err(error)) => {
-                let _ = thread.join();
-                return Err(error);
-            }
-            Err(_) => {
-                let _ = thread.join();
-                return Err("the tray thread exited before creating the icon".to_string());
-            }
-        };
-
-        Ok(Self {
-            hwnd,
-            thread: Some(thread),
-        })
-    }
-
-    /// Remove the tray icon and stop its thread cleanly.
-    pub fn stop(&mut self) {
-        if self.hwnd != 0 {
-            let hwnd = HWND(self.hwnd as *mut c_void);
-            unsafe {
-                // Cancel any open popup menu before closing so TrackPopupMenu returns.
-                let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            self.hwnd = 0;
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for WindowsTray {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn run_tray_thread(
-    on_action: Box<dyn Fn(TrayAction) + Send>,
-    ready_tx: &mpsc::Sender<Result<isize, String>>,
-) {
-    let instance = match unsafe { GetModuleHandleW(None) } {
-        Ok(h) => HINSTANCE(h.0),
-        Err(error) => {
-            let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {error}")));
-            return;
-        }
-    };
-
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(tray_wnd_proc),
-        hInstance: instance,
-        lpszClassName: w!("YalTrayWindow"),
-        ..Default::default()
-    };
-    let atom = unsafe { RegisterClassExW(&class) };
-    if atom == 0 {
-        let last = unsafe { windows::Win32::Foundation::GetLastError() };
-        if last != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS {
-            let _ = ready_tx.send(Err(
-                "the tray window class could not be registered".to_string()
-            ));
-            return;
-        }
-    }
-
-    let (icon, owns_icon) = load_tray_icon(instance);
-    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-
-    // Convert into a raw pointer BEFORE CreateWindowExW so the provenance
-    // stored in GWLP_USERDATA is never invalidated by subsequent Box access.
-    let state_ptr = Box::into_raw(Box::new(TrayState {
-        hwnd: HWND(std::ptr::null_mut()),
-        icon,
-        owns_icon,
-        taskbar_created_msg,
-        on_action,
-    }));
-
-    // Use a regular invisible top-level window rather than HWND_MESSAGE so
-    // broadcast messages like TaskbarCreated still reach us when Explorer restarts.
-    let hwnd = match unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("YalTrayWindow"),
-            w!("YAL Tray"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(instance),
-            Some(state_ptr as *mut c_void),
-        )
-    } {
-        Ok(hwnd) => hwnd,
-        Err(error) => {
-            unsafe {
+        // Regular invisible top-level window (not HWND_MESSAGE) so broadcast
+        // `TaskbarCreated` messages still arrive after Explorer restarts.
+        MessageWindowThread::spawn_window(
+            MessageWindowSpec {
+                thread_name: "yal-tray",
+                label: "tray",
+                class_name: "YalTrayWindow",
+                window_title: Some("YAL Tray"),
+                message_only: false,
+                cancel_mode_on_stop: true,
+                wnd_proc: Some(tray_wnd_proc),
+            },
+            move |instance| {
+                let (icon, owns_icon) = load_tray_icon(instance);
+                let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+                Box::into_raw(Box::new(TrayState {
+                    hwnd: HWND(std::ptr::null_mut()),
+                    icon,
+                    owns_icon,
+                    taskbar_created_msg,
+                    on_action,
+                }))
+            },
+            |hwnd, state_ptr| unsafe {
+                (*state_ptr).hwnd = hwnd;
+                let taskbar_msg = (*state_ptr).taskbar_created_msg;
+                if taskbar_msg != 0 {
+                    let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, None);
+                }
+                if !add_notify_icon(hwnd, (*state_ptr).icon) {
+                    return Err("the tray icon could not be added".to_string());
+                }
+                Ok(())
+            },
+            |hwnd| unsafe { remove_notify_icon(hwnd) },
+            |state_ptr| unsafe {
                 let boxed = Box::from_raw(state_ptr);
                 if boxed.owns_icon && !boxed.icon.is_invalid() {
                     let _ = DestroyIcon(boxed.icon);
                 }
-            }
-            let _ = ready_tx.send(Err(format!(
-                "the tray window could not be created: {error}"
-            )));
-            return;
-        }
-    };
-
-    unsafe {
-        (*state_ptr).hwnd = hwnd;
-        if taskbar_created_msg != 0 {
-            let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created_msg, MSGFLT_ALLOW, None);
-        }
+            },
+        )
+        .map(Self)
     }
 
-    let added = unsafe { add_notify_icon(hwnd, (*state_ptr).icon) };
-    if !added {
-        unsafe {
-            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(hwnd);
-            let boxed = Box::from_raw(state_ptr);
-            if boxed.owns_icon && !boxed.icon.is_invalid() {
-                let _ = DestroyIcon(boxed.icon);
-            }
-        }
-        let _ = ready_tx.send(Err("the tray icon could not be added".to_string()));
-        return;
-    }
-
-    let _ = ready_tx.send(Ok(hwnd.0 as isize));
-
-    unsafe {
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        if IsWindow(Some(hwnd)).as_bool() {
-            remove_notify_icon(hwnd);
-            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(hwnd);
-        }
-
-        // Window is now guaranteed destroyed and GWLP_USERDATA is cleared. Free state and icon.
-        let boxed = Box::from_raw(state_ptr);
-        if boxed.owns_icon && !boxed.icon.is_invalid() {
-            let _ = DestroyIcon(boxed.icon);
-        }
+    /// Remove the tray icon and stop its thread cleanly.
+    pub fn stop(&mut self) {
+        self.0.stop();
     }
 }
 

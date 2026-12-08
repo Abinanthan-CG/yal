@@ -279,6 +279,43 @@ impl Token {
             _ => None,
         }
     }
+
+    /// Whether this token is an identifier spelling `word`.
+    pub(crate) fn is_ident(&self, word: &str) -> bool {
+        matches!(self, Token::Ident(name) if name == word)
+    }
+
+    /// Whether any token in `tokens` is an identifier spelling `word`.
+    pub(crate) fn has_ident(tokens: &[Token], word: &str) -> bool {
+        tokens.iter().any(|token| token.is_ident(word))
+    }
+
+    /// Whether `tokens` begins with identifier tokens matching `lead`.
+    pub(crate) fn starts_with_idents(tokens: &[Token], lead: &[&str]) -> bool {
+        tokens.len() >= lead.len()
+            && tokens
+                .iter()
+                .zip(lead.iter())
+                .all(|(token, word)| token.is_ident(word))
+    }
+
+    /// Whether this token connects a value to a conversion target.
+    pub(crate) fn is_connector(&self) -> bool {
+        match self {
+            Token::Arrow => true,
+            Token::Ident(name) => matches!(name.as_str(), "to" | "in" | "as" | "into"),
+            _ => false,
+        }
+    }
+
+    /// The numeric value carried by a plain, compact, or radix-prefixed literal.
+    pub(crate) fn any_number_value(&self) -> Option<f64> {
+        match self {
+            Token::Number(value) | Token::CompactNumber(value) => Some(*value),
+            Token::IntLiteral(value, _) => Some(*value as f64),
+            _ => None,
+        }
+    }
 }
 
 /// The runs a pattern leaves open, as upstream's `[CalcToken].operands(of:)`.

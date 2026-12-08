@@ -184,8 +184,10 @@ impl<'a> Parser<'a> {
                     return named;
                 }
                 let follows_root = (name == "square" || name == "cube")
-                    && self.tokens.get(self.position + 1)
-                        == Some(&Token::Ident("root".to_string()));
+                    && self
+                        .tokens
+                        .get(self.position + 1)
+                        .is_some_and(|t| t.is_ident("root"));
                 if Math::constant(name).is_some() || Math::is_function(name) || follows_root {
                     return Some(BinaryOp {
                         op: Operator::Multiply,
@@ -262,13 +264,7 @@ impl<'a> Parser<'a> {
                     Operator::LessEqual => left_amount <= amount,
                     _ => left_amount >= amount,
                 };
-                Ok(Value {
-                    amount: if result { 1.0 } else { 0.0 },
-                    is_percent: false,
-                    is_boolean: true,
-                    currency: None,
-                    unit: None,
-                })
+                Ok(Value::boolean(result))
             }
             Operator::Percent => Ok(Value::scalar(left.effective() % right.effective())),
             Operator::BitAnd
@@ -322,16 +318,11 @@ impl<'a> Parser<'a> {
                 amount: output,
                 is_percent: false,
                 is_boolean: false,
-                currency: left.currency,
-                unit: left.unit,
+                ..left
             });
         }
         // A measure and an amount of money are two different things.
-        if (left.unit.is_some() && right.currency.is_some())
-            || (left.currency.is_some() && right.unit.is_some())
-        {
-            return Err(ParseError::NotACalculation);
-        }
+        reject_mixed_kinds(&left, &right)?;
         match (left.unit, right.unit) {
             (Some(lhs), Some(rhs)) => {
                 if !lhs.is_compatible_with(&rhs) {
@@ -373,37 +364,27 @@ impl<'a> Parser<'a> {
             }
             (None, None) => {
                 let currency = combine_currency(left.currency, right.currency)?;
-                Ok(Value {
-                    amount: left.effective() + direction * right.effective(),
-                    is_percent: false,
-                    is_boolean: false,
+                Ok(Value::with_currency(
+                    left.effective() + direction * right.effective(),
                     currency,
-                    unit: None,
-                })
+                ))
             }
         }
     }
 
     /// Multiplies two values, as upstream's `CalcExpressionParser.multiply`.
     fn multiply(&mut self, left: Value, right: Value) -> Result<Value, ParseError> {
-        if (left.unit.is_some() && right.currency.is_some())
-            || (left.currency.is_some() && right.unit.is_some())
-        {
-            return Err(ParseError::NotACalculation);
-        }
+        reject_mixed_kinds(&left, &right)?;
         match (left.unit, right.unit) {
             (Some(_), Some(_)) => self.combine(left, right, false),
             (Some(unit), None) => Ok(Value::measurement(left.amount * right.effective(), unit)),
             (None, Some(unit)) => Ok(Value::measurement(left.effective() * right.amount, unit)),
             (None, None) => {
                 let currency = combine_currency(left.currency, right.currency)?;
-                Ok(Value {
-                    amount: left.effective() * right.effective(),
-                    is_percent: false,
-                    is_boolean: false,
+                Ok(Value::with_currency(
+                    left.effective() * right.effective(),
                     currency,
-                    unit: None,
-                })
+                ))
             }
         }
     }
@@ -413,11 +394,7 @@ impl<'a> Parser<'a> {
         if right.effective() == 0.0 {
             return Err(ParseError::NotACalculation);
         }
-        if (left.unit.is_some() && right.currency.is_some())
-            || (left.currency.is_some() && right.unit.is_some())
-        {
-            return Err(ParseError::NotACalculation);
-        }
+        reject_mixed_kinds(&left, &right)?;
         match (left.unit, right.unit) {
             (Some(lhs), Some(rhs)) => {
                 if lhs.is_compatible_with(&rhs) && lhs.category != UnitCategory::Temperature {
@@ -452,20 +429,17 @@ impl<'a> Parser<'a> {
                     return Ok(Value::scalar(left.effective() / right.effective()));
                 }
                 let currency = combine_currency(left.currency, right.currency)?;
-                Ok(Value {
-                    amount: left.effective() / right.effective(),
-                    is_percent: false,
-                    is_boolean: false,
+                Ok(Value::with_currency(
+                    left.effective() / right.effective(),
                     currency,
-                    unit: None,
-                })
+                ))
             }
         }
     }
 
     /// Raises a value to a power, as upstream's `CalcExpressionParser.power`.
     fn power(&mut self, left: Value, right: Value) -> Result<Value, ParseError> {
-        if right.unit.is_some() || right.currency.is_some() {
+        if !right.is_scalar() {
             return Err(ParseError::NotACalculation);
         }
         let Some(unit) = left.unit else {
@@ -527,24 +501,36 @@ impl<'a> Parser<'a> {
     /// Parses an operand with its postfixes, as upstream's
     /// `CalcExpressionParser.parseOperand`.
     fn parse_operand(&mut self, catalog: &dyn Catalog) -> Result<Value, ParseError> {
-        let mut value = self.parse_prefix(catalog)?;
+        let value = self.parse_prefix(catalog)?;
+        match self.current() {
+            Some(Token::Ident(_))
+            | Some(Token::Op(
+                Operator::Multiply | Operator::Divide | Operator::Percent | Operator::Factorial,
+            )) => self.parse_postfixes(value, catalog),
+            _ => Ok(value),
+        }
+    }
+
+    /// Applies postfix units, currencies, `%`, and `!` to an already-parsed operand.
+    fn parse_postfixes(
+        &mut self,
+        mut value: Value,
+        catalog: &dyn Catalog,
+    ) -> Result<Value, ParseError> {
         loop {
             match self.current() {
                 Some(Token::Ident(name)) => {
                     if value.is_percent || value.is_boolean {
                         return Ok(value);
                     }
-                    // `100 usd` is money in US dollars.
-                    if value.currency.is_none() && value.unit.is_none() {
+                    // `100 usd` is money in US dollars; `10kg` is ten of the named unit.
+                    if value.is_scalar() {
                         if let Some(currency) = catalog.currency_definition(name) {
                             value.currency = Some(currency);
                             self.dimension_count += 1;
                             self.position += 1;
                             continue;
                         }
-                    }
-                    // `10kg` is ten of the unit the name stands for.
-                    if value.currency.is_none() && value.unit.is_none() {
                         if let Some(unit) = Measurement::named(catalog, name) {
                             value.unit = Some(unit);
                             self.dimension_count += 1;
@@ -570,7 +556,7 @@ impl<'a> Parser<'a> {
                         return Ok(value);
                     };
                     // A number after the unit means the unit stands alone.
-                    if end != self.tokens.len() && number_value(&self.tokens[end]).is_some() {
+                    if end != self.tokens.len() && self.tokens[end].any_number_value().is_some() {
                         return Ok(value);
                     }
                     let Some(combined) = measure::combine(&unit, &factor, *op == Operator::Divide)
@@ -585,11 +571,7 @@ impl<'a> Parser<'a> {
                 Some(Token::Op(Operator::Percent)) => {
                     // A percentage is a plain amount: `50 as % of 200` is a phrase, and
                     // the `as` there is not the unit of a coulomb.
-                    if value.is_percent
-                        || value.is_boolean
-                        || value.unit.is_some()
-                        || value.currency.is_some()
-                    {
+                    if value.is_percent || value.is_boolean || !value.is_scalar() {
                         return Err(ParseError::NotACalculation);
                     }
                     value.is_percent = true;
@@ -611,51 +593,48 @@ impl<'a> Parser<'a> {
 
     /// Parses a prefix, as upstream's `CalcExpressionParser.parsePrefix`.
     fn parse_prefix(&mut self, catalog: &dyn Catalog) -> Result<Value, ParseError> {
-        let current = self.current().cloned().ok_or(ParseError::NotACalculation)?;
-        match current {
-            Token::Number(value) | Token::CompactNumber(value) => {
+        match self.tokens.get(self.position) {
+            Some(Token::Number(value) | Token::CompactNumber(value)) => {
+                let value = *value;
                 self.position += 1;
                 Ok(Value::scalar(value))
             }
-            Token::IntLiteral(value, _) => {
+            Some(Token::IntLiteral(value, _)) => {
+                let value = *value as f64;
                 self.position += 1;
-                Ok(Value::scalar(value as f64))
+                Ok(Value::scalar(value))
             }
-            Token::Op(Operator::BitNot) => {
+            Some(Token::Op(Operator::Open)) => self.parse_grouped(catalog),
+            Some(Token::Op(op)) => self.parse_unary(*op, catalog),
+            Some(Token::Ident(name)) => self.parse_named(name, catalog),
+            _ => Err(ParseError::NotACalculation),
+        }
+    }
+
+    /// Parses a unary prefix operator (`~`, `-`, `+`).
+    fn parse_unary(&mut self, op: Operator, catalog: &dyn Catalog) -> Result<Value, ParseError> {
+        match op {
+            Operator::BitNot => {
                 self.position += 1;
-                let value = self.parse_expression(UNARY_BINDING_POWER, catalog)?;
-                if value.is_boolean {
-                    return Err(ParseError::NotACalculation);
-                }
+                let value = non_bool(self.parse_expression(UNARY_BINDING_POWER, catalog)?)?;
                 let result = Math::bitwise(Operator::BitNot, value.effective(), 0.0)
                     .ok_or(ParseError::NotACalculation)?;
                 Ok(Value::scalar(result))
             }
-            Token::Op(Operator::Subtract) => {
+            Operator::Subtract => {
                 self.position += 1;
-                let value = self.parse_expression(UNARY_BINDING_POWER, catalog)?;
-                if value.is_boolean {
-                    return Err(ParseError::NotACalculation);
-                }
+                let value = non_bool(self.parse_expression(UNARY_BINDING_POWER, catalog)?)?;
                 // The sign turns the amount about; the unit stays.
                 Ok(Value {
                     amount: -value.effective(),
                     is_percent: false,
-                    is_boolean: false,
-                    currency: value.currency,
-                    unit: value.unit,
+                    ..value
                 })
             }
-            Token::Op(Operator::Add) => {
+            Operator::Add => {
                 self.position += 1;
-                let value = self.parse_expression(UNARY_BINDING_POWER, catalog)?;
-                if value.is_boolean {
-                    return Err(ParseError::NotACalculation);
-                }
-                Ok(value)
+                non_bool(self.parse_expression(UNARY_BINDING_POWER, catalog)?)
             }
-            Token::Op(Operator::Open) => self.parse_grouped(catalog),
-            Token::Ident(name) => self.parse_named(&name, catalog),
             _ => Err(ParseError::NotACalculation),
         }
     }
@@ -663,34 +642,32 @@ impl<'a> Parser<'a> {
     /// Parses a word, as upstream's `CalcExpressionParser.parsePrefix` does for an
     /// identifier.
     fn parse_named(&mut self, name: &str, catalog: &dyn Catalog) -> Result<Value, ParseError> {
-        let follows_root =
-            self.tokens.get(self.position + 1) == Some(&Token::Ident("root".to_string()));
+        let follows_root = self
+            .tokens
+            .get(self.position + 1)
+            .is_some_and(|t| t.is_ident("root"));
         if (name == "square" || name == "cube") && follows_root {
             self.position += 2;
-            if self.current() == Some(&Token::Ident("of".to_string())) {
+            if self.current().is_some_and(|t| t.is_ident("of")) {
                 self.position += 1;
             }
-            let value = self.parse_operand(catalog)?;
-            if value.is_boolean {
-                return Err(ParseError::NotACalculation);
-            }
+            let value = non_bool(self.parse_operand(catalog)?)?;
             self.operation_count += 1;
             let degree = if name == "square" { 2.0 } else { 3.0 };
             return self.root(value, degree);
         }
         if name == "root" {
             let degree = self.number_at(self.position + 1);
-            let follows_of =
-                self.tokens.get(self.position + 2) == Some(&Token::Ident("of".to_string()));
+            let follows_of = self
+                .tokens
+                .get(self.position + 2)
+                .is_some_and(|t| t.is_ident("of"));
             if let Some(degree) = degree.filter(|_| follows_of) {
                 self.position += 3;
                 if degree < 2.0 || degree.round() != degree {
                     return Err(ParseError::NotACalculation);
                 }
-                let value = self.parse_operand(catalog)?;
-                if value.is_boolean {
-                    return Err(ParseError::NotACalculation);
-                }
+                let value = non_bool(self.parse_operand(catalog)?)?;
                 self.operation_count += 1;
                 return self.root(value, degree);
             }
@@ -706,17 +683,11 @@ impl<'a> Parser<'a> {
         }
         if Math::is_single_argument(name) {
             self.position += 1;
-            let argument = self.parse_operand(catalog)?;
-            if argument.is_boolean {
-                return Err(ParseError::NotACalculation);
-            }
+            let argument = non_bool(self.parse_operand(catalog)?)?;
             self.operation_count += 1;
-            if name == "log" && self.current() == Some(&Token::Ident("base".to_string())) {
+            if name == "log" && self.current().is_some_and(|t| t.is_ident("base")) {
                 self.position += 1;
-                let base = self.parse_operand(catalog)?;
-                if base.is_boolean {
-                    return Err(ParseError::NotACalculation);
-                }
+                let base = non_bool(self.parse_operand(catalog)?)?;
                 let result = Math::evaluate("log", &[argument.effective(), base.effective()])
                     .ok_or(ParseError::NotACalculation)?;
                 return Ok(Value::scalar(result));
@@ -798,8 +769,7 @@ impl<'a> Parser<'a> {
             amount: -value.amount,
             is_percent: false,
             is_boolean: false,
-            currency: value.currency,
-            unit: value.unit,
+            ..value
         };
         let mut result = self.power(magnitude, Value::scalar(1.0 / degree))?;
         result.amount = -result.amount;
@@ -813,10 +783,7 @@ impl<'a> Parser<'a> {
         let mut values: Vec<Value> = Vec::new();
         loop {
             let end = self.argument_end().ok_or(ParseError::NotACalculation)?;
-            let value = self.parse_scope(end, catalog)?;
-            if value.is_boolean {
-                return Err(ParseError::NotACalculation);
-            }
+            let value = non_bool(self.parse_scope(end, catalog)?)?;
             values.push(value);
             self.position = end + 1;
             if self.tokens[end] == Token::Op(Operator::Close) {
@@ -832,14 +799,14 @@ impl<'a> Parser<'a> {
         for (index, value) in values.iter().enumerate() {
             if name == "round" && index == 1 {
                 // The number of digits a rounding keeps is a plain number.
-                if value.unit.is_some() || value.currency.is_some() {
+                if !value.is_scalar() {
                     return Err(ParseError::NotACalculation);
                 }
                 amounts.push(value.effective());
             } else if keeps_unit {
                 amounts.push(self.comparable(*value, first)?);
             } else {
-                if value.unit.is_some() || value.currency.is_some() {
+                if !value.is_scalar() {
                     return Err(ParseError::NotACalculation);
                 }
                 amounts.push(value.effective());
@@ -854,30 +821,29 @@ impl<'a> Parser<'a> {
 
     /// Parses a bracketed group, as upstream's `CalcExpressionParser.parseGrouped`.
     fn parse_grouped(&mut self, catalog: &dyn Catalog) -> Result<Value, ParseError> {
-        let close = self
+        let outer_close = self
             .matching_parenthesis()
             .ok_or(ParseError::NotACalculation)?;
-        self.position += 1;
+        let mut close = outer_close;
+        loop {
+            self.position += 1;
+            if self.position + 1 < close
+                && self.tokens[self.position] == Token::Op(Operator::Open)
+                && self.matching_parenthesis() == Some(close - 1)
+            {
+                close -= 1;
+            } else {
+                break;
+            }
+        }
         let value = self.parse_scope(close, catalog)?;
-        self.position = close + 1;
+        self.position = outer_close + 1;
         Ok(value)
     }
 
-    /// Parses the scope that ends at `end`, as upstream's
-    /// `CalcExpressionParser.parseScope`.
+    /// Parses what stands inside a scope ending at `end`, as upstream's
+    /// `CalcExpressionParser.parseScope` and `parseScopedValue`.
     fn parse_scope(&mut self, end: usize, catalog: &dyn Catalog) -> Result<Value, ParseError> {
-        let value = self.parse_scoped_value(end, catalog)?;
-        self.position = end;
-        Ok(value)
-    }
-
-    /// Parses what stands inside a scope, as upstream's
-    /// `CalcExpressionParser.parseScopedValue`.
-    fn parse_scoped_value(
-        &mut self,
-        end: usize,
-        catalog: &dyn Catalog,
-    ) -> Result<Value, ParseError> {
         if end == self.position + 1 {
             if let Some(Token::Ident(name)) = self.tokens.get(self.position) {
                 check_dimension(name, catalog)?;
@@ -932,6 +898,23 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn reject_mixed_kinds(left: &Value, right: &Value) -> Result<(), ParseError> {
+    if (left.unit.is_some() && right.currency.is_some())
+        || (left.currency.is_some() && right.unit.is_some())
+    {
+        return Err(ParseError::NotACalculation);
+    }
+    Ok(())
+}
+
+fn non_bool(value: Value) -> Result<Value, ParseError> {
+    if value.is_boolean {
+        Err(ParseError::NotACalculation)
+    } else {
+        Ok(value)
+    }
+}
+
 /// Reports a word the catalog knows as a unit or a currency.
 ///
 /// Upstream resolves those names into a dimension and carries them through the
@@ -940,18 +923,23 @@ impl<'a> Parser<'a> {
 /// currency the catalog can define is carried; one it can only name is reported as
 /// unsupported too.
 fn check_dimension(name: &str, catalog: &dyn Catalog) -> Result<(), ParseError> {
-    let lowered = name.to_lowercase();
-    if catalog.has_unit(name) || catalog.has_unit(&lowered) {
+    let lowered = if name.bytes().all(|b| !b.is_ascii_uppercase() && b < 0x80) {
+        None
+    } else {
+        Some(name.to_lowercase())
+    };
+    let lower = lowered.as_deref();
+    if catalog.has_unit(name) || lower.is_some_and(|l| catalog.has_unit(l)) {
         return Err(ParseError::Unsupported(UnsupportedArea::units(
             name.to_string(),
         )));
     }
     if catalog.currency_definition(name).is_some()
-        || catalog.currency_definition(&lowered).is_some()
+        || lower.is_some_and(|l| catalog.currency_definition(l).is_some())
     {
         return Ok(());
     }
-    if catalog.has_currency(name) || catalog.has_currency(&lowered) {
+    if catalog.has_currency(name) || lower.is_some_and(|l| catalog.has_currency(l)) {
         return Err(ParseError::Unsupported(UnsupportedArea::currency(
             name.to_string(),
         )));
@@ -969,15 +957,6 @@ fn arithmetic_unit(value: Value) -> Option<Measurement> {
         (Some(unit), _) => Some(unit),
         (None, Some(currency)) => Some(measure::of_currency(currency)),
         (None, None) => None,
-    }
-}
-
-/// The number a token carries, as upstream's `CalcQuantity.numberValue`.
-fn number_value(token: &Token) -> Option<f64> {
-    match token {
-        Token::Number(value) | Token::CompactNumber(value) => Some(*value),
-        Token::IntLiteral(value, _) => Some(*value as f64),
-        _ => None,
     }
 }
 

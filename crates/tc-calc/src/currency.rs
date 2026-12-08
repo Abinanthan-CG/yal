@@ -28,61 +28,48 @@ pub struct CurrencyDef {
     pub name: &'static str,
 }
 
+macro_rules! crypto_defs {
+    ($($code:literal => $name:literal [$($alias:literal),*]),* $(,)?) => {
+        &[$(($code, $name, &[$($alias),*] as &[&str])),*]
+    };
+}
+
 /// Hand-written because no standards body assigns a shared noun.
 ///
 /// Upstream's `CalcCurrency.contested`.
-const CONTESTED: &[(&str, &[&str])] = &[
-    ("USD", &["dollar", "dollars"]),
-    ("CHF", &["franc", "francs"]),
-    ("GBP", &["pound", "pounds"]),
-    ("MXN", &["peso", "pesos"]),
-    ("INR", &["rupee", "rupees"]),
-    ("KES", &["shilling", "shillings"]),
-    ("AED", &["dirham", "dirhams"]),
-    ("KRW", &["won"]),
-    ("RON", &["leu", "lei"]),
-    ("RUB", &["ruble", "rubles"]),
-    ("SAR", &["riyal", "riyals"]),
-];
+const CONTESTED: &[(&str, &[&str])] = pairs!(
+    "USD" => &["dollar", "dollars"], "CHF" => &["franc", "francs"],
+    "GBP" => &["pound", "pounds"], "MXN" => &["peso", "pesos"],
+    "INR" => &["rupee", "rupees"], "KES" => &["shilling", "shillings"],
+    "AED" => &["dirham", "dirhams"], "KRW" => &["won"],
+    "RON" => &["leu", "lei"], "RUB" => &["ruble", "rubles"],
+    "SAR" => &["riyal", "riyals"],
+);
 
 /// ISO 4217's own names where CLDR differs; the standard is the source of truth.
 ///
 /// Upstream's `CalcCurrency.isoNames`.
-const ISO_NAMES: &[(&str, &[&str])] = &[("CNY", &["rmb", "renminbi"])];
+const ISO_NAMES: &[(&str, &[&str])] = pairs!("CNY" => &["rmb", "renminbi"]);
 
 /// Codes daily use spells from CLDR's sign, not from ISO 4217.
 ///
 /// Upstream's `CalcCurrency.signCodes`.
-const SIGN_CODES: &[(&str, &[&str])] = &[("TWD", &["ntd"])];
+const SIGN_CODES: &[(&str, &[&str])] = pairs!("TWD" => &["ntd"]);
 
 /// The coins no standards body names.
 ///
 /// Upstream's `CalcCurrency.crypto`.
-const CRYPTO: &[(&str, &str, &[&str])] = &[
-    ("ADA", "Cardano", &["cardano"]),
-    ("AVAX", "Avalanche", &["avalanche"]),
-    ("BCH", "Bitcoin Cash", &[]),
-    ("BNB", "BNB", &["binance"]),
-    ("BSV", "Bitcoin SV", &[]),
-    ("BTC", "Bitcoin", &["bitcoin"]),
-    ("DASH", "Dash", &[]),
-    ("DOGE", "Dogecoin", &["dogecoin"]),
-    ("DOT", "Polkadot", &["polkadot"]),
-    ("EOS", "EOS", &[]),
-    ("ETC", "Ethereum Classic", &[]),
-    ("ETH", "Ethereum", &["ethereum", "ether"]),
-    ("LTC", "Litecoin", &["litecoin"]),
-    ("LUNA", "Terra", &["terra"]),
-    ("NEO", "Neo", &[]),
-    ("POL", "Polygon", &["polygon"]),
-    ("SHIB", "Shiba Inu", &["shiba"]),
-    ("SOL", "Solana", &["solana"]),
-    ("TRX", "TRON", &["tron"]),
-    ("USDT", "Tether", &["tether"]),
-    ("XLM", "Stellar", &["stellar"]),
-    ("XMR", "Monero", &["monero"]),
-    ("XRP", "XRP", &["ripple"]),
-];
+const CRYPTO: &[(&str, &str, &[&str])] = crypto_defs!(
+    "ADA" => "Cardano" ["cardano"], "AVAX" => "Avalanche" ["avalanche"],
+    "BCH" => "Bitcoin Cash" [], "BNB" => "BNB" ["binance"], "BSV" => "Bitcoin SV" [],
+    "BTC" => "Bitcoin" ["bitcoin"], "DASH" => "Dash" [], "DOGE" => "Dogecoin" ["dogecoin"],
+    "DOT" => "Polkadot" ["polkadot"], "EOS" => "EOS" [], "ETC" => "Ethereum Classic" [],
+    "ETH" => "Ethereum" ["ethereum", "ether"], "LTC" => "Litecoin" ["litecoin"],
+    "LUNA" => "Terra" ["terra"], "NEO" => "Neo" [], "POL" => "Polygon" ["polygon"],
+    "SHIB" => "Shiba Inu" ["shiba"], "SOL" => "Solana" ["solana"], "TRX" => "TRON" ["tron"],
+    "USDT" => "Tether" ["tether"], "XLM" => "Stellar" ["stellar"],
+    "XMR" => "Monero" ["monero"], "XRP" => "XRP" ["ripple"],
+);
 
 /// The table, built once.
 fn table() -> &'static HashMap<String, CurrencyDef> {
@@ -115,24 +102,12 @@ fn build_table() -> HashMap<String, CurrencyDef> {
             table.insert((*word).to_string(), def);
         }
     }
-    for (code, words) in CONTESTED {
-        if let Some(def) = defs.get(code) {
-            for word in *words {
-                table.insert((*word).to_string(), *def);
-            }
-        }
-    }
-    for (code, words) in ISO_NAMES {
-        if let Some(def) = defs.get(code) {
-            for word in *words {
-                table.insert((*word).to_string(), *def);
-            }
-        }
-    }
-    for (code, words) in SIGN_CODES {
-        if let Some(def) = defs.get(code) {
-            for word in *words {
-                table.insert((*word).to_string(), *def);
+    for group in [CONTESTED, ISO_NAMES, SIGN_CODES] {
+        for &(code, words) in group {
+            if let Some(&def) = defs.get(code) {
+                for &word in words {
+                    table.insert(word.to_string(), def);
+                }
             }
         }
     }

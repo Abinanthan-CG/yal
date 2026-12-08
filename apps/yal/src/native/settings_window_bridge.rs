@@ -13,7 +13,7 @@ use tc_ui::{
     SettingsSnapshot, SettingsWindow, ThemePreset, ToastKind,
 };
 
-use crate::hotkeys::{self, BINDING_LAUNCHER_TOGGLE};
+use crate::hotkeys;
 use crate::launcher::LauncherState;
 use crate::onboarding::COMMAND_OPEN_ONBOARDING;
 use crate::shell::{FILE_SEARCH_ENABLED, FILE_SEARCH_SHOW};
@@ -26,17 +26,16 @@ use crate::translate::{
 };
 
 use super::screens_nav::spawn_import_backup_dialog;
-use super::settings::{theme_from_settings, KEY_THEME_PRESET};
+use super::settings::{
+    has_custom_window_position, save_captured_hotkey, theme_from_settings, KEY_THEME_PRESET,
+};
 use super::state::{
     lock_or_recover, lock_shown, pop_to_root_policy, NativeContext, Shown, KEY_POP_TO_ROOT_SECS,
     KEY_POSITION_X, KEY_POSITION_Y, KEY_WINDOW_MANAGEMENT_ENABLED,
 };
 
-/// Cross-thread command code fired when live hotkey capture finishes for `SettingsWindow`.
 pub(super) const COMMAND_SETTINGS_CAPTURE_DONE: u32 = 11;
 
-/// Process-cached Windows WinRT OCR language list so UI interactions in Settings never
-/// block on repeated WinRT enumeration calls.
 fn cached_ocr_languages() -> &'static [OcrLanguage] {
     static LANGS: OnceLock<Vec<OcrLanguage>> = OnceLock::new();
     LANGS.get_or_init(tc_platform_win::available_ocr_languages)
@@ -49,8 +48,6 @@ struct CaptureInner {
     captured: Option<(u64, Option<HotkeyTrigger>)>,
 }
 
-/// Generation-tagged capture handoff between the hotkey hook thread and the UI thread,
-/// eliminating races when switching directly from recording Hotkey A to Hotkey B.
 #[derive(Default)]
 pub(super) struct SettingsCaptureBridge {
     inner: Mutex<CaptureInner>,
@@ -87,85 +84,48 @@ impl SettingsCaptureBridge {
         if gen != g.generation {
             return None;
         }
-        let target = g.target.take()?;
-        Some((target, result))
+        Some((g.target.take()?, result))
     }
 }
 
-/// Build a fresh `SettingsSnapshot` reflecting every persisted setting and DPAPI key status.
 pub(super) fn build_settings_snapshot(ctx: &NativeContext) -> SettingsSnapshot {
     let palette_rows = ctx.palette.settings_rows();
     let find_palette = |key: &str, default: &str| -> String {
         palette_rows
             .iter()
             .find(|r| r.key == key)
-            .map(|r| r.value.clone())
-            .unwrap_or_else(|| default.to_string())
+            .map_or_else(|| default.to_string(), |r| r.value.clone())
     };
 
-    let system_dark = tc_platform_win::apps_use_dark_theme();
     let theme_preset = ctx
         .settings
         .get(KEY_THEME_PRESET)
-        .map(|s| ThemePreset::parse(&s))
-        .unwrap_or(ThemePreset::Auto);
-    let appearance = find_palette(tc_palette::KEY_APPEARANCE, "System");
-    let window_mode_compact =
-        find_palette(tc_palette::KEY_WINDOW_MODE, "Expanded").eq_ignore_ascii_case("compact");
-    let escape_behaviour =
-        find_palette(tc_palette::KEY_ESCAPE_BEHAVIOUR, "Clear search, then hide");
-    let animations =
-        !find_palette(tc_palette::KEY_ANIMATIONS, "true").eq_ignore_ascii_case("false");
-    let has_custom_position = ctx
-        .settings
-        .get(KEY_POSITION_X)
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .is_some()
-        && ctx
-            .settings
-            .get(KEY_POSITION_Y)
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .is_some();
-
-    let launcher_hotkey = hotkeys::configured_launcher_hotkey(&*ctx.settings).format();
-    let hyperkey_enabled = hotkeys::hyperkey_enabled(&*ctx.settings);
+        .map_or(ThemePreset::Auto, |s| ThemePreset::parse(&s));
     let action_hotkeys = hotkeys::DEFAULT_COMMAND_HOTKEYS
         .iter()
         .map(|&(entry_id, label, _)| ActionHotkeyEntry {
             entry_id: entry_id.to_string(),
             label: label.to_string(),
             shortcut: hotkeys::get_command_hotkey(&*ctx.settings, entry_id)
-                .map(|t| t.format())
-                .unwrap_or_else(|| "Not Set".to_string()),
+                .map_or_else(|| "Not Set".to_string(), |t| t.format()),
         })
         .collect();
 
     let ocr_engine = tools::configured_ocr_engine(&*ctx.settings);
-    let ocr_language = tools::ocr_language_display(
-        &tools::configured_ocr_language(&*ctx.settings),
-        cached_ocr_languages(),
-    );
-    let ocr_mode_smart = tools::configured_ocr_mode(&*ctx.settings) == OcrFormatMode::Smart;
-    let color_format = tools::configured_color_format(&*ctx.settings)
-        .label()
-        .to_string();
-
     let translate_provider = translate::configured_provider(&*ctx.settings);
-    let translate_api_key_configured = translate_provider
-        .secret_key()
-        .is_some_and(tc_platform_win::secrets::has_secret);
 
     SettingsSnapshot {
-        system_dark,
+        system_dark: tc_platform_win::apps_use_dark_theme(),
         theme_preset,
-        appearance,
-        window_mode_compact,
+        appearance: find_palette(tc_palette::KEY_APPEARANCE, "System"),
+        window_mode_compact: find_palette(tc_palette::KEY_WINDOW_MODE, "Expanded")
+            .eq_ignore_ascii_case("compact"),
         pop_to_root: pop_to_root_policy(&ctx.settings).label().to_string(),
-        escape_behaviour,
-        animations,
-        has_custom_position,
-        launcher_hotkey,
-        hyperkey_enabled,
+        escape_behaviour: find_palette(tc_palette::KEY_ESCAPE_BEHAVIOUR, "Clear search, then hide"),
+        animations: !find_palette(tc_palette::KEY_ANIMATIONS, "true").eq_ignore_ascii_case("false"),
+        has_custom_position: has_custom_window_position(&ctx.settings),
+        launcher_hotkey: hotkeys::configured_launcher_hotkey(&*ctx.settings).format(),
+        hyperkey_enabled: hotkeys::hyperkey_enabled(&*ctx.settings),
         action_hotkeys,
         snippets_auto_expand: hotkeys::snippets_auto_expand_enabled(&*ctx.settings),
         window_management: ctx.settings.get(KEY_WINDOW_MANAGEMENT_ENABLED).as_deref()
@@ -174,14 +134,21 @@ pub(super) fn build_settings_snapshot(ctx: &NativeContext) -> SettingsSnapshot {
         file_search_show: ctx.settings.get(FILE_SEARCH_SHOW).as_deref() != Some("false"),
         ocr_engine_neural: ocr_engine == OcrEnginePreference::Neural,
         ocr_engine_status: tools::ocr_engine_display(ocr_engine),
-        ocr_language,
-        ocr_mode_smart,
-        color_format,
+        ocr_language: tools::ocr_language_display(
+            &tools::configured_ocr_language(&*ctx.settings),
+            cached_ocr_languages(),
+        ),
+        ocr_mode_smart: tools::configured_ocr_mode(&*ctx.settings) == OcrFormatMode::Smart,
+        color_format: tools::configured_color_format(&*ctx.settings)
+            .label()
+            .to_string(),
         translate_target: translate::configured_target_language(&*ctx.settings)
             .label
             .to_string(),
         translate_provider: translate_provider.label().to_string(),
-        translate_api_key_configured,
+        translate_api_key_configured: translate_provider
+            .secret_key()
+            .is_some_and(tc_platform_win::secrets::has_secret),
         translate_openai_url: translate::configured_openai_base_url(&*ctx.settings),
         translate_openai_model: translate::configured_openai_model(&*ctx.settings),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -215,13 +182,13 @@ pub(super) fn open_or_focus_settings_window(
 
     let snapshot = build_settings_snapshot(ctx);
     let theme = theme_from_settings(&ctx.settings);
-
-    let cb_ctx = Arc::clone(ctx);
-    let cb_launcher = Arc::clone(launcher);
-    let cb_shown = Arc::clone(shown_lock);
-    let cb_handle = Arc::clone(handle_slot);
-    let cb_capture = Arc::clone(capture_bridge);
-
+    let (cb_ctx, cb_launcher, cb_shown, cb_handle, cb_capture) = (
+        Arc::clone(ctx),
+        Arc::clone(launcher),
+        Arc::clone(shown_lock),
+        Arc::clone(handle_slot),
+        Arc::clone(capture_bridge),
+    );
     let callback = Box::new(move |ev: SettingsEvent| -> SettingsReply {
         handle_settings_event(
             &cb_ctx,
@@ -234,12 +201,8 @@ pub(super) fn open_or_focus_settings_window(
     });
 
     match SettingsWindow::open(snapshot, theme, callback) {
-        Ok(win) => {
-            *settings_window.borrow_mut() = Some(win);
-        }
-        Err(err) => {
-            eprintln!("yal: settings window unavailable: {err}");
-        }
+        Ok(win) => *settings_window.borrow_mut() = Some(win),
+        Err(err) => eprintln!("yal: settings window unavailable: {err}"),
     }
 }
 
@@ -254,6 +217,12 @@ fn handle_settings_event(
     let mut theme_update = None;
     let mut toast: Option<(ToastKind, String)> = None;
     let mut clear_recording = false;
+
+    let cancel_capture = |clear_rec: &mut bool| {
+        capture_bridge.invalidate();
+        ctx.hotkeys.cancel_capture();
+        *clear_rec = true;
+    };
 
     match ev {
         SettingsEvent::SetThemePreset(preset) => {
@@ -284,8 +253,10 @@ fn handle_settings_event(
         }
         SettingsEvent::SetPopToRoot(stored) => {
             let _ = ctx.settings.set(KEY_POP_TO_ROOT_SECS, &stored);
-            let label = pop_to_root_policy(&ctx.settings).label();
-            toast = Some((ToastKind::Success, format!("Pop to Root: {label}")));
+            toast = Some((
+                ToastKind::Success,
+                format!("Pop to Root: {}", pop_to_root_policy(&ctx.settings).label()),
+            ));
         }
         SettingsEvent::CycleEscapeBehaviour => {
             if let Some(next) = ctx
@@ -310,9 +281,7 @@ fn handle_settings_event(
             toast = Some((ToastKind::Success, "Window position centered".to_string()));
         }
         SettingsEvent::SetLauncherPreset(preset) => {
-            capture_bridge.invalidate();
-            ctx.hotkeys.cancel_capture();
-            clear_recording = true;
+            cancel_capture(&mut clear_recording);
             if let Some(trigger) = HotkeyTrigger::parse(&preset) {
                 let _ = hotkeys::save_launcher_hotkey(&*ctx.settings, trigger);
                 ctx.hotkeys.reload_bindings(&ctx.settings);
@@ -323,20 +292,17 @@ fn handle_settings_event(
             }
         }
         SettingsEvent::StartHotkeyCapture(target) => {
-            // Cancel any previous in-flight capture BEFORE advancing generation so its
-            // synchronous `cb(None)` cancellation cannot clobber the new target.
             capture_bridge.invalidate();
             ctx.hotkeys.cancel_capture();
             let gen = capture_bridge.begin_target(target);
             let bridge = Arc::clone(capture_bridge);
             let h_slot = Arc::clone(handle_slot);
-            let started = ctx.hotkeys.begin_capture(move |res| {
+            if !ctx.hotkeys.begin_capture(move |res| {
                 bridge.store_result(gen, res);
                 if let Some(handle) = *lock_or_recover(&h_slot) {
                     tc_ui::post_command(handle, COMMAND_SETTINGS_CAPTURE_DONE);
                 }
-            });
-            if !started {
+            }) {
                 capture_bridge.invalidate();
                 clear_recording = true;
                 toast = Some((
@@ -348,23 +314,17 @@ fn handle_settings_event(
             }
         }
         SettingsEvent::CancelHotkeyCapture => {
-            capture_bridge.invalidate();
-            ctx.hotkeys.cancel_capture();
-            clear_recording = true;
+            cancel_capture(&mut clear_recording);
             toast = Some((ToastKind::Info, "Hotkey recording cancelled".to_string()));
         }
         SettingsEvent::ClearCommandHotkey(entry_id) => {
-            capture_bridge.invalidate();
-            ctx.hotkeys.cancel_capture();
-            clear_recording = true;
+            cancel_capture(&mut clear_recording);
             let _ = hotkeys::set_command_hotkey(&*ctx.settings, &entry_id, None);
             ctx.hotkeys.reload_bindings(&ctx.settings);
             toast = Some((ToastKind::Info, "Action hotkey cleared".to_string()));
         }
         SettingsEvent::ToggleHyperkey => {
-            capture_bridge.invalidate();
-            ctx.hotkeys.cancel_capture();
-            clear_recording = true;
+            cancel_capture(&mut clear_recording);
             let now_on = !hotkeys::hyperkey_enabled(&*ctx.settings);
             let _ = hotkeys::set_hyperkey_enabled_setting(&*ctx.settings, now_on);
             ctx.hotkeys.set_hyperkey_enabled(now_on);
@@ -423,12 +383,8 @@ fn handle_settings_event(
             ));
         }
         SettingsEvent::CycleOcrLanguage => match tools::cycle_ocr_language(&*ctx.settings) {
-            Ok(label) => {
-                toast = Some((ToastKind::Success, format!("OCR Language: {label}")));
-            }
-            Err(msg) => {
-                toast = Some((ToastKind::Info, msg.to_string()));
-            }
+            Ok(label) => toast = Some((ToastKind::Success, format!("OCR Language: {label}"))),
+            Err(msg) => toast = Some((ToastKind::Info, msg.to_string())),
         },
         SettingsEvent::SetOcrModeSmart(smart) => {
             let mode = if smart {
@@ -436,11 +392,7 @@ fn handle_settings_event(
             } else {
                 OcrFormatMode::Raw
             };
-            let stored = match mode {
-                OcrFormatMode::Smart => "smart",
-                OcrFormatMode::Raw => "raw",
-            };
-            let _ = ctx.settings.set(KEY_OCR_MODE, stored);
+            let _ = ctx.settings.set(KEY_OCR_MODE, mode.key());
             toast = Some((ToastKind::Success, format!("OCR Mode: {}", mode.label())));
         }
         SettingsEvent::SetColorFormat(fmt_label) => {
@@ -464,57 +416,45 @@ fn handle_settings_event(
             let prov = translate::configured_provider(&*ctx.settings);
             let trimmed = raw.trim();
             if let Some(secret_key) = prov.secret_key() {
-                if trimmed.is_empty() {
-                    toast = Some((ToastKind::Info, "Paste an API key first".to_string()));
+                toast = Some(if trimmed.is_empty() {
+                    (ToastKind::Info, "Paste an API key first".to_string())
                 } else {
                     match tc_platform_win::secrets::set_secret(secret_key, trimmed) {
-                        Ok(()) => {
-                            toast = Some((
-                                ToastKind::Success,
-                                format!("{} API key encrypted (DPAPI)", prov.short_label()),
-                            ));
-                        }
-                        Err(e) => {
-                            toast = Some((ToastKind::Error, format!("Save failed: {e}")));
-                        }
+                        Ok(()) => (
+                            ToastKind::Success,
+                            format!("{} API key encrypted (DPAPI)", prov.short_label()),
+                        ),
+                        Err(e) => (ToastKind::Error, format!("Save failed: {e}")),
                     }
-                }
+                });
             }
         }
         SettingsEvent::ClearTranslateApiKey => {
             let prov = translate::configured_provider(&*ctx.settings);
             if let Some(secret_key) = prov.secret_key() {
-                match tc_platform_win::secrets::set_secret(secret_key, "") {
-                    Ok(()) => {
-                        toast = Some((
-                            ToastKind::Info,
-                            format!("{} API key cleared", prov.short_label()),
-                        ));
-                    }
-                    Err(e) => {
-                        toast = Some((ToastKind::Error, format!("Clear failed: {e}")));
-                    }
-                }
+                toast = Some(match tc_platform_win::secrets::set_secret(secret_key, "") {
+                    Ok(()) => (
+                        ToastKind::Info,
+                        format!("{} API key cleared", prov.short_label()),
+                    ),
+                    Err(e) => (ToastKind::Error, format!("Clear failed: {e}")),
+                });
             }
         }
         SettingsEvent::SaveTranslateOpenAi { url, model } => {
-            // Allow empty fields to reset cleanly back to built-in defaults.
             let _ = ctx.settings.set(KEY_TRANSLATE_OPENAI_URL, url.trim());
             let _ = ctx.settings.set(KEY_TRANSLATE_OPENAI_MODEL, model.trim());
             toast = Some((ToastKind::Success, "OpenAI endpoint saved".to_string()));
         }
         SettingsEvent::ExportBackup => match ctx.features.export_backup_to_desktop() {
             Ok((path, count)) => {
-                let path_str = path.to_string_lossy().to_string();
-                let _ = tc_platform_win::reveal(&path_str);
+                let _ = tc_platform_win::reveal(&path.to_string_lossy());
                 toast = Some((
                     ToastKind::Success,
                     format!("Exported {count} files to Desktop"),
                 ));
             }
-            Err(err) => {
-                toast = Some((ToastKind::Error, format!("Export failed: {err}")));
-            }
+            Err(err) => toast = Some((ToastKind::Error, format!("Export failed: {err}"))),
         },
         SettingsEvent::ImportBackup => {
             spawn_import_backup_dialog(
@@ -550,7 +490,6 @@ fn handle_settings_event(
     }
 }
 
-/// Complete an asynchronous global hotkey capture initiated from `SettingsWindow`.
 pub(super) fn deliver_settings_hotkey_capture(
     ctx: &Arc<NativeContext>,
     settings_window: &Rc<RefCell<Option<SettingsWindow>>>,
@@ -569,45 +508,16 @@ pub(super) fn deliver_settings_hotkey_capture(
 
     let toast = match captured {
         None => (ToastKind::Info, "Hotkey recording cancelled".to_string()),
-        Some(trigger) => {
-            let formatted = trigger.format();
-            match target {
-                SettingsRecordingTarget::Launcher => {
-                    if let Some(conflict) = hotkeys::check_hotkey_conflict(
-                        &*ctx.settings,
-                        trigger,
-                        Some(BINDING_LAUNCHER_TOGGLE),
-                    ) {
-                        (ToastKind::Error, hotkeys::conflict_message(conflict))
-                    } else {
-                        let _ = hotkeys::save_launcher_hotkey(&*ctx.settings, trigger);
-                        ctx.hotkeys.reload_bindings(&ctx.settings);
-                        (
-                            ToastKind::Success,
-                            format!("Launcher hotkey set to {formatted}"),
-                        )
-                    }
-                }
-                SettingsRecordingTarget::Command { entry_id, label } => {
-                    let binding_id = hotkeys::command_binding_id(&entry_id);
-                    if let Some(conflict) =
-                        hotkeys::check_hotkey_conflict(&*ctx.settings, trigger, Some(&binding_id))
-                    {
-                        (ToastKind::Error, hotkeys::conflict_message(conflict))
-                    } else {
-                        let _ =
-                            hotkeys::set_command_hotkey(&*ctx.settings, &entry_id, Some(trigger));
-                        ctx.hotkeys.reload_bindings(&ctx.settings);
-                        (ToastKind::Success, format!("{label}: {formatted}"))
-                    }
-                }
+        Some(trigger) => match target {
+            SettingsRecordingTarget::Launcher => save_captured_hotkey(ctx, None, trigger),
+            SettingsRecordingTarget::Command { entry_id, label } => {
+                save_captured_hotkey(ctx, Some((&entry_id, &label, true)), trigger)
             }
-        }
+        },
     };
 
-    let snapshot = build_settings_snapshot(ctx);
     if let Some(win) = settings_window.borrow().as_ref() {
-        win.apply_update(snapshot, None, Some(toast), true);
+        win.apply_update(build_settings_snapshot(ctx), None, Some(toast), true);
     }
 }
 
@@ -625,7 +535,6 @@ mod tests {
         });
         assert!(gen_b > gen_a);
 
-        // Stale cancellation from target A must NOT clobber target B.
         bridge.store_result(gen_a, None);
         assert!(bridge.take_completed().is_none());
 

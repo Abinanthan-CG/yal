@@ -26,15 +26,17 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
+};
+
+use crate::win_helpers::{
+    enum_top_level_windows, foreground_hwnd, key_input, lock_or_recover, send_inputs, window_class,
+    window_pid, window_title,
 };
 
 /// A window, named by the handle Windows gave it.
@@ -127,10 +129,16 @@ pub fn screens() -> Vec<Screen> {
     found
 }
 
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is initialized and `monitor` came from Win32 display APIs.
+    unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() }.then_some(info)
+}
+
 /// The callback Windows calls once per display.
-///
-/// The list of displays travels in the callback's own parameter, because a
-/// callback that captured it would not be a plain function.
 unsafe extern "system" fn monitor_callback(
     monitor: HMONITOR,
     _dc: HDC,
@@ -138,11 +146,7 @@ unsafe extern "system" fn monitor_callback(
     data: LPARAM,
 ) -> BOOL {
     let found = &mut *(data.0 as *mut Vec<Screen>);
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+    if let Some(info) = monitor_info(monitor) {
         found.push(Screen {
             id: monitor.0 as i64,
             frame: rect_of(info.rcMonitor),
@@ -177,120 +181,85 @@ pub fn is_visible(handle: WindowHandle) -> bool {
 
 /// The window the user was last using.
 pub fn foreground_window() -> Option<WindowHandle> {
-    unsafe {
-        let hwnd = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-        if hwnd.0.is_null() {
-            None
-        } else {
-            Some(handle_of(hwnd))
-        }
+    foreground_hwnd().map(handle_of)
+}
+
+fn build_window_info(
+    hwnd: HWND,
+    title: String,
+    class: String,
+    minimized: bool,
+    visible: bool,
+) -> WindowInfo {
+    let mut rect = RECT::default();
+    let rect = if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+        rect_of(rect)
+    } else {
+        Rect::new(0.0, 0.0, 0.0, 0.0)
+    };
+    WindowInfo {
+        handle: handle_of(hwnd),
+        title,
+        class,
+        pid: window_pid(hwnd),
+        rect,
+        minimized,
+        visible,
     }
 }
 
 /// The windows a person could act on.
 ///
-/// A window that is on the screen, is not minimized and has a title. The
-/// invisible helper windows that programs keep around are not in this list.
+/// A window that is on the screen, is not minimized and has a title.
 pub fn list_windows() -> Vec<WindowInfo> {
-    let mut found: Vec<WindowInfo> = Vec::new();
-    // The callback cannot capture, so the list travels in the callback's own
-    // parameter.
-    let list = LPARAM(&mut found as *mut Vec<WindowInfo> as isize);
-    unsafe {
-        let _ = EnumWindows(Some(window_callback), list);
-    }
-    found
-}
-
-/// The callback Windows calls once per top-level window.
-unsafe extern "system" fn window_callback(hwnd: HWND, data: LPARAM) -> BOOL {
-    let found = &mut *(data.0 as *mut Vec<WindowInfo>);
-    let visible = IsWindowVisible(hwnd).as_bool();
-    let minimized = IsIconic(hwnd).as_bool();
-    let title = window_title(hwnd);
-    if visible && !minimized && !title.is_empty() {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let mut rect = RECT::default();
-        let rect = if GetWindowRect(hwnd, &mut rect).is_ok() {
-            rect_of(rect)
-        } else {
-            Rect::new(0.0, 0.0, 0.0, 0.0)
-        };
-        found.push(WindowInfo {
-            handle: handle_of(hwnd),
-            title,
-            class: window_class(hwnd),
-            pid,
-            rect,
-            minimized,
-            visible,
-        });
-    }
-    BOOL(1)
+    enum_top_level_windows(|hwnd| {
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        let minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let title = window_title(hwnd);
+        (visible && !minimized && !title.is_empty())
+            .then(|| build_window_info(hwnd, title, window_class(hwnd), minimized, visible))
+    })
 }
 
 /// Every switchable top-level user window (including minimized windows, skipping
 /// tool windows, UWP cloaked background frames, and YAL itself).
 pub fn list_switchable_windows() -> Vec<WindowInfo> {
-    let mut found: Vec<WindowInfo> = Vec::new();
-    let list = LPARAM(&mut found as *mut Vec<WindowInfo> as isize);
-    unsafe {
-        let _ = EnumWindows(Some(switchable_window_callback), list);
-    }
-    found
-}
-
-unsafe extern "system" fn switchable_window_callback(hwnd: HWND, data: LPARAM) -> BOOL {
-    let found = &mut *(data.0 as *mut Vec<WindowInfo>);
-    let visible = IsWindowVisible(hwnd).as_bool();
-    if !visible {
-        return BOOL(1);
-    }
-    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-        return BOOL(1);
-    }
-    let mut cloaked: u32 = 0;
-    let _ = DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED,
-        &mut cloaked as *mut u32 as *mut std::ffi::c_void,
-        std::mem::size_of::<u32>() as u32,
-    );
-    if cloaked != 0 {
-        return BOOL(1);
-    }
-    let title = window_title(hwnd);
-    if title.is_empty() || title == "YAL" || title == "Program Manager" {
-        return BOOL(1);
-    }
-    let class = window_class(hwnd);
-    if matches!(
-        class.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "YalPaletteWindow"
-    ) {
-        return BOOL(1);
-    }
-    let minimized = IsIconic(hwnd).as_bool();
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    let mut rect = RECT::default();
-    let rect = if GetWindowRect(hwnd, &mut rect).is_ok() {
-        rect_of(rect)
-    } else {
-        Rect::new(0.0, 0.0, 0.0, 0.0)
-    };
-    found.push(WindowInfo {
-        handle: handle_of(hwnd),
-        title,
-        class,
-        pid,
-        rect,
-        minimized,
-        visible,
-    });
-    BOOL(1)
+    enum_top_level_windows(|hwnd| unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0 {
+            return None;
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return None;
+        }
+        let title = window_title(hwnd);
+        if title.is_empty() || title == "YAL" || title == "Program Manager" {
+            return None;
+        }
+        let class = window_class(hwnd);
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "YalPaletteWindow"
+        ) {
+            return None;
+        }
+        Some(build_window_info(
+            hwnd,
+            title,
+            class,
+            IsIconic(hwnd).as_bool(),
+            true,
+        ))
+    })
 }
 
 /// Restore (if minimized) and focus a top-level desktop window cleanly.
@@ -307,26 +276,6 @@ pub fn focus_window(handle: WindowHandle) -> Result<(), ControlError> {
         let _ = SetForegroundWindow(hwnd);
     }
     Ok(())
-}
-
-/// The title of a window.
-fn window_title(hwnd: HWND) -> String {
-    let mut buffer = [0u16; 512];
-    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) };
-    if length <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buffer[..length as usize])
-}
-
-/// The class of a window.
-fn window_class(hwnd: HWND) -> String {
-    let mut buffer = [0u16; 256];
-    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
-    if length <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buffer[..length as usize])
 }
 
 /// Put a window in a rectangle.
@@ -408,24 +357,6 @@ pub fn toggle_always_on_top(handle: WindowHandle) -> Result<bool, ControlError> 
     Ok(!currently_topmost)
 }
 
-/// Build one keyboard `INPUT` event for `SendInput`.
-fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    Default::default()
-                },
-                ..Default::default()
-            },
-        },
-    }
-}
-
 /// Switch to the next (`Ctrl+Win+Right`) or previous (`Ctrl+Win+Left`)
 /// Windows virtual desktop via `SendInput`.
 pub fn switch_virtual_desktop(next: bool) -> Result<(), ControlError> {
@@ -438,13 +369,38 @@ pub fn switch_virtual_desktop(next: bool) -> Result<(), ControlError> {
         key_input(VK_LWIN, true),
         key_input(VK_LCONTROL, true),
     ];
-    // SAFETY: `inputs` is a contiguous array of initialized `INPUT` structs and
-    // `cbsize` matches `std::mem::size_of::<INPUT>()`.
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent == 0 {
+    if send_inputs(&inputs) == 0 {
         return Err(ControlError::Refused("SendInput was blocked".to_string()));
     }
     Ok(())
+}
+
+fn try_non_geometry_command(
+    handle: WindowHandle,
+    command: WindowCommandId,
+) -> Option<Result<Outcome, ControlError>> {
+    match command {
+        WindowCommandId::PreviousSpace | WindowCommandId::NextSpace => Some(
+            switch_virtual_desktop(command == WindowCommandId::NextSpace).map(|()| Outcome {
+                frame: Rect::new(0.0, 0.0, 0.0, 0.0),
+                screen_id: 0,
+                aligned: false,
+            }),
+        ),
+        WindowCommandId::AlwaysOnTop => Some(toggle_always_on_top(handle).map(|_| {
+            let frame = window_rect(handle).unwrap_or_else(|_| Rect::new(0.0, 0.0, 0.0, 0.0));
+            let displays = screens();
+            let screen_id = tc_windows::geometry::screen_containing(frame, &displays)
+                .map(|screen| screen.id)
+                .unwrap_or(0);
+            Outcome {
+                frame,
+                screen_id,
+                aligned: false,
+            }
+        })),
+        _ => None,
+    }
 }
 
 /// Run a window command against a window.
@@ -461,29 +417,8 @@ pub fn apply_command(
     step: usize,
     restore_frame: Option<Rect>,
 ) -> Result<Outcome, ControlError> {
-    match command {
-        WindowCommandId::PreviousSpace | WindowCommandId::NextSpace => {
-            switch_virtual_desktop(command == WindowCommandId::NextSpace)?;
-            return Ok(Outcome {
-                frame: Rect::new(0.0, 0.0, 0.0, 0.0),
-                screen_id: 0,
-                aligned: false,
-            });
-        }
-        WindowCommandId::AlwaysOnTop => {
-            toggle_always_on_top(handle)?;
-            let frame = window_rect(handle).unwrap_or_else(|_| Rect::new(0.0, 0.0, 0.0, 0.0));
-            let displays = screens();
-            let screen_id = tc_windows::geometry::screen_containing(frame, &displays)
-                .map(|screen| screen.id)
-                .unwrap_or(0);
-            return Ok(Outcome {
-                frame,
-                screen_id,
-                aligned: false,
-            });
-        }
-        _ => {}
+    if let Some(outcome) = try_non_geometry_command(handle, command) {
+        return outcome;
     }
     if is_minimized(handle) {
         return Err(ControlError::Minimized);
@@ -547,17 +482,8 @@ pub fn toggle_fullscreen(
 ) -> Result<Option<Rect>, ControlError> {
     let rect = window_rect(handle)?;
     let monitor = unsafe { MonitorFromWindow(hwnd_of(handle), MONITOR_DEFAULTTONEAREST) };
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return Err(ControlError::Refused(
-                "the display could not be read".to_string(),
-            ));
-        }
-    }
+    let info = monitor_info(monitor)
+        .ok_or_else(|| ControlError::Refused("the display could not be read".to_string()))?;
     let bounds = rect_of(info.rcMonitor);
     let filling = (rect.width() - bounds.width()).abs() < 2.0
         && (rect.height() - bounds.height()).abs() < 2.0;
@@ -582,14 +508,10 @@ static LAST_WINDOW: std::sync::Mutex<Option<WindowHandle>> = std::sync::Mutex::n
 
 /// Whether the current Windows foreground window belongs to this process.
 pub fn is_foreground_current_process() -> bool {
-    let Some(handle) = foreground_window() else {
+    let Some(hwnd) = foreground_hwnd() else {
         return false;
     };
-    let mut pid = 0u32;
-    // SAFETY: `hwnd_of(handle)` is a non-null HWND returned by `GetForegroundWindow`.
-    unsafe {
-        GetWindowThreadProcessId(hwnd_of(handle), Some(&mut pid));
-    }
+    let pid = window_pid(hwnd);
     pid != 0 && pid == std::process::id()
 }
 
@@ -605,21 +527,15 @@ pub fn remember_foreground() {
     let Some(handle) = foreground_window() else {
         return;
     };
-    if let Ok(mut last) = LAST_WINDOW.lock() {
-        *last = Some(handle);
-    }
+    *lock_or_recover(&LAST_WINDOW) = Some(handle);
 }
 
 /// The window the user was last using, if there is one.
 pub fn last_foreground() -> Option<WindowHandle> {
-    LAST_WINDOW.lock().ok().and_then(|last| *last)
+    *lock_or_recover(&LAST_WINDOW)
 }
 
 /// The window commands, with the memory of the windows they moved.
-///
-/// This is the whole of upstream's window management on the Windows side: the
-/// commands, the memory of where each window started, and the code that
-/// writes the rectangles.
 #[derive(Debug)]
 pub struct WindowCommands {
     memory: std::sync::Mutex<tc_windows::action_memory::WindowActionMemory<WindowHandle>>,
@@ -644,19 +560,9 @@ impl WindowCommands {
         self.gap
     }
 
-    /// Set the gap between windows, in points.
-    pub fn set_gap(&mut self, gap: f64) {
-        self.gap = tc_windows::geometry::sanitize_gap_setting(gap);
-    }
-
     /// The cycling mode.
     pub fn cycle(&self) -> WindowCycle {
         self.cycle
-    }
-
-    /// Set the cycling mode.
-    pub fn set_cycle(&mut self, cycle: WindowCycle) {
-        self.cycle = cycle;
     }
 
     /// Run a command against a window.
@@ -669,29 +575,8 @@ impl WindowCommands {
         handle: WindowHandle,
         command: WindowCommandId,
     ) -> Result<Outcome, ControlError> {
-        match command {
-            WindowCommandId::PreviousSpace | WindowCommandId::NextSpace => {
-                switch_virtual_desktop(command == WindowCommandId::NextSpace)?;
-                return Ok(Outcome {
-                    frame: Rect::new(0.0, 0.0, 0.0, 0.0),
-                    screen_id: 0,
-                    aligned: false,
-                });
-            }
-            WindowCommandId::AlwaysOnTop => {
-                toggle_always_on_top(handle)?;
-                let frame = window_rect(handle).unwrap_or_else(|_| Rect::new(0.0, 0.0, 0.0, 0.0));
-                let displays = screens();
-                let screen_id = tc_windows::geometry::screen_containing(frame, &displays)
-                    .map(|screen| screen.id)
-                    .unwrap_or(0);
-                return Ok(Outcome {
-                    frame,
-                    screen_id,
-                    aligned: false,
-                });
-            }
-            _ => {}
+        if let Some(outcome) = try_non_geometry_command(handle, command) {
+            return outcome;
         }
         let current = window_rect(handle)?;
         let screens = screens();
@@ -707,24 +592,16 @@ impl WindowCommands {
             now,
             is_fullscreen: false,
         };
-        let decision = {
-            let memory = self.memory.lock().expect("the window memory lock");
-            memory.decide(&handle, &press)
-        };
+        let decision = lock_or_recover(&self.memory).decide(&handle, &press);
         let outcome = apply_command(
             handle,
             command,
             self.gap,
             self.cycle,
             decision.step,
-            if decision.can_restore {
-                Some(decision.restore_frame)
-            } else {
-                None
-            },
+            decision.can_restore.then_some(decision.restore_frame),
         )?;
-        let mut memory = self.memory.lock().expect("the window memory lock");
-        memory.commit(
+        lock_or_recover(&self.memory).commit(
             handle,
             &press,
             &decision,

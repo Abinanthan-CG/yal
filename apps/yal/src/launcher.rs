@@ -1,12 +1,8 @@
-//! The launcher: the programs it knows, how it ranks them, and how it opens
-//! one.
-//!
-//! Upstream's `LauncherOrder` does the ranking; this holds the index it ranks
-//! and keeps the learned ranking in the app's own folder.
+//! The launcher: the programs it knows, how it ranks them, and how it opens one.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -23,50 +19,21 @@ use tc_search::matcher::SearchSensitivity;
 use tc_search::order::{LauncherOrder, Query, Rankable, Signals};
 use tc_search::ranking::{usage_of, LauncherRankingStore, LauncherUsage};
 
-/// How many results the palette shows at once.
+use crate::lock_or_recover;
+
 const LIMIT: usize = 50;
-
-/// The name of the file the learned ranking is kept in.
-///
-/// Upstream calls it `launcher-ranking.json` and keeps it in the app's own
-/// folder, so a backup moves between systems.
 pub const RANKING_FILE: &str = "launcher-ranking.json";
-
-/// The prefix a system action's row id carries.
-///
-/// A program is opened by its target; a system action is run by its identifier,
-/// and the two are told apart by this prefix.
 pub const SYSTEM_ACTION_PREFIX: &str = "system-action:";
-
-/// The section the system actions are listed under.
 pub const SYSTEM_ACTION_SECTION: &str = "System Actions";
-
-/// The prefix a calculator row's id carries.
-///
-/// A calculator row is not opened; its answer is copied.
 pub const CALCULATOR_PREFIX: &str = "calculator:";
-/// The prefix the launcher opens a window command by.
 pub const WINDOW_COMMAND_PREFIX: &str = "window-command:";
-/// The section the window commands are listed under.
 pub const WINDOW_COMMAND_SECTION: &str = "Window Commands";
-
-/// The section the calculator's answer is listed under.
 pub const CALCULATOR_SECTION: &str = "Calculator";
-/// The section the built-in commands are listed under.
 pub const COMMAND_SECTION: &str = "Commands";
-/// The section the user's own commands are listed under.
 pub const CUSTOM_COMMAND_SECTION: &str = "Custom Commands";
-
-/// The section the files are listed under.
-///
-/// "It sits below the apps and commands, so return still opens the top
-/// result."
 pub const FILE_SECTION: &str = "Files";
-
-/// The prefix a file row's id carries.
 pub const FILE_PREFIX: &str = "file:";
 
-/// Built-in native power-tool command entry IDs.
 pub const CMD_SCREEN_OCR: &str = "command:screen-ocr";
 pub const CMD_SCREEN_TRANSLATE: &str = "command:screen-translate";
 pub const CMD_COLOR_PICKER: &str = "command:color-picker";
@@ -80,93 +47,24 @@ struct PowerToolSpec {
     keywords: &'static [&'static str],
 }
 
-const POWER_TOOL_COMMANDS: &[PowerToolSpec] = &[
-    PowerToolSpec {
-        id: CMD_SCREEN_OCR,
-        name: "Extract Text (OCR)",
-        detail: "Capture text or QR codes from any screen region (Smart/Raw)",
-        keywords: &[
-            "ocr",
-            "qr",
-            "qrcode",
-            "qr code",
-            "text",
-            "capture",
-            "screenshot",
-            "normcap",
-            "scan",
-            "read",
-        ],
-    },
-    PowerToolSpec {
-        id: CMD_SCREEN_TRANSLATE,
-        name: "Translate Screen (Lens)",
-        detail: "Translate text on screen in place like Google Lens",
-        keywords: &[
-            "translate",
-            "lens",
-            "google lens",
-            "screen translate",
-            "ocr",
-            "language",
-            "japanese",
-            "chinese",
-            "spanish",
-            "french",
-            "german",
-        ],
-    },
-    PowerToolSpec {
-        id: CMD_COLOR_PICKER,
-        name: "Pick Color",
-        detail: "Sample any screen pixel with magnifier loupe",
-        keywords: &[
-            "color",
-            "eyedropper",
-            "hex",
-            "rgb",
-            "hsl",
-            "oklch",
-            "pipette",
-            "swatch",
-        ],
-    },
-    PowerToolSpec {
-        id: CMD_COLOR_HISTORY,
-        name: "Color History",
-        detail: "Inspect picked colors, WCAG contrast & shade ramps",
-        keywords: &[
-            "color",
-            "palette",
-            "swatch",
-            "contrast",
-            "wcag",
-            "hex",
-            "inspector",
-        ],
-    },
-    PowerToolSpec {
-        id: CMD_WELCOME_GUIDE,
-        name: "Show Welcome Guide",
-        detail: "Replay YAL's interactive setup & feature tour",
-        keywords: &[
-            "onboarding",
-            "welcome",
-            "tour",
-            "setup",
-            "guide",
-            "confetti",
-            "getting started",
-        ],
-    },
-];
+macro_rules! power_tools {
+    ($($id:ident => $name:literal, $detail:literal: [$($kw:literal),*];)*) => {
+        &[$(PowerToolSpec { id: $id, name: $name, detail: $detail, keywords: &[$($kw),*] }),*]
+    };
+}
 
-/// Whether `id` names one of the built-in native power-tool commands.
+const POWER_TOOL_COMMANDS: &[PowerToolSpec] = power_tools! {
+    CMD_SCREEN_OCR => "Extract Text (OCR)", "Capture text or QR codes from any screen region (Smart/Raw)": ["ocr", "qr", "qrcode", "qr code", "text", "capture", "screenshot", "normcap", "scan", "read"];
+    CMD_SCREEN_TRANSLATE => "Translate Screen (Lens)", "Translate text on screen in place like Google Lens": ["translate", "lens", "google lens", "screen translate", "ocr", "language", "japanese", "chinese", "spanish", "french", "german"];
+    CMD_COLOR_PICKER => "Pick Color", "Sample any screen pixel with magnifier loupe": ["color", "eyedropper", "hex", "rgb", "hsl", "oklch", "pipette", "swatch"];
+    CMD_COLOR_HISTORY => "Color History", "Inspect picked colors, WCAG contrast & shade ramps": ["color", "palette", "swatch", "contrast", "wcag", "hex", "inspector"];
+    CMD_WELCOME_GUIDE => "Show Welcome Guide", "Replay YAL's interactive setup & feature tour": ["onboarding", "welcome", "tour", "setup", "guide", "confetti", "getting started"];
+};
+
 pub fn is_power_tool_command(id: &str) -> bool {
     POWER_TOOL_COMMANDS.iter().any(|spec| spec.id == id)
 }
 
-/// Build a launcher `ResultRow` for a built-in native power-tool command ID.
 pub fn power_tool_row(id: &str) -> Option<ResultRow> {
     POWER_TOOL_COMMANDS
         .iter()
@@ -181,9 +79,6 @@ fn power_tool_row_from_spec(spec: &PowerToolSpec) -> ResultRow {
         detail: spec.detail.to_string(),
         kind: COMMAND_SECTION.to_string(),
         target: spec.id.to_string(),
-        needs_confirm: false,
-        is_dir: None,
-        arguments: Vec::new(),
         ..ResultRow::default()
     }
 }
@@ -236,15 +131,12 @@ fn static_builtin_commands() -> &'static [StaticBuiltinCommand] {
             .map(|command| {
                 let name = display_name(command);
                 let name_lower = name.to_lowercase();
-                let detail = pane_of(command)
-                    .map(|pane| pane.label())
-                    .unwrap_or(COMMAND_SECTION);
                 StaticBuiltinCommand {
                     command,
                     entry_id: command.entry_id(),
                     name,
                     name_lower,
-                    detail,
+                    detail: pane_of(command).map_or(COMMAND_SECTION, |p| p.label()),
                 }
             })
             .collect()
@@ -329,10 +221,6 @@ fn system_time_zone() -> &'static jiff::tz::TimeZone {
     TZ.get_or_init(jiff::tz::TimeZone::system)
 }
 
-/// The built-in commands this build can run.
-///
-/// The catalogue holds every built-in command; the launcher offers only the
-/// ones whose feature is in the build, so a row is never a dead end.
 const AVAILABLE_COMMANDS: [CommandId; 21] = [
     CommandId::ClipboardHistory,
     CommandId::PasteSequentially,
@@ -357,54 +245,53 @@ const AVAILABLE_COMMANDS: [CommandId; 21] = [
     CommandId::Quit,
 ];
 
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// One value a command asks for before it runs.
 #[derive(Debug, Clone, Serialize)]
 pub struct CommandArgument {
-    /// The name shown beside the field.
     pub name: String,
-    /// Whether the field may be left empty.
     pub is_optional: bool,
 }
 
-/// One row in the results list.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ResultRow {
-    /// The key the launcher opens the row by.
     pub id: String,
-    /// The name the row is shown under.
     pub name: String,
-    /// The line under the name: who publishes it, or where it came from.
     pub detail: String,
-    /// The section the row belongs to.
     pub kind: String,
-    /// What the launcher opens.
     pub target: String,
-    /// Whether the launcher has to ask before it does it.
     pub needs_confirm: bool,
-    /// The values the command asks for first.
     #[serde(default)]
     pub arguments: Vec<CommandArgument>,
-    /// Whether the row is a folder. Only the file rows say.
     #[serde(default)]
     pub is_dir: Option<bool>,
-    /// Optional left-side source pill badge on a calculator hero card (e.g. "US Dollar", "Expression").
     #[serde(default)]
     pub calc_source_badge: Option<String>,
-    /// Optional right-side target pill badge on a calculator hero card (e.g. "Days", "Indian Rupee").
     #[serde(default)]
     pub calc_badge: Option<String>,
-    /// Optional RGBA preview swatch for color calculator results.
     #[serde(default)]
     pub color_swatch: Option<[u8; 4]>,
 }
 
-/// A program, with the names the search matches against.
+fn custom_command_row(command: &CustomCommand) -> ResultRow {
+    let entry_id = command.entry_id();
+    ResultRow {
+        id: entry_id.clone(),
+        name: command.name.clone(),
+        detail: command.command.clone(),
+        kind: CUSTOM_COMMAND_SECTION.to_string(),
+        target: entry_id,
+        needs_confirm: command.requires_confirmation,
+        arguments: command
+            .arguments
+            .iter()
+            .map(|a| CommandArgument {
+                name: a.name.clone(),
+                is_optional: a.is_optional,
+            })
+            .collect(),
+        ..ResultRow::default()
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     program: Program,
@@ -412,45 +299,31 @@ struct Entry {
     signals: Signals,
 }
 
-/// The file search: the index, the home folder it ranks against, and the
-/// files the user has made a favorite of.
-///
-/// "Turn it on in Settings → File Search. It's off by default. While it's
-/// off, there's no command and no index on disk."
 pub struct FileSearch {
-    /// The index the rows come from.
-    ///
-    /// The lock is there because a SQLite connection cannot be shared between
-    /// threads on its own, and the launcher is read from more than one.
     store: Mutex<IndexStore>,
-    /// The user's home folder, which the ranking prefers.
     home: PathBuf,
-    /// The files the user has made a favorite of.
     favorites: Vec<String>,
 }
 
 impl FileSearch {
-    /// A file search over an index.
-    pub fn new(store: IndexStore, home: PathBuf, favorites: Vec<String>) -> FileSearch {
-        FileSearch {
+    pub fn new(store: IndexStore, home: PathBuf, favorites: Vec<String>) -> Self {
+        Self {
             store: Mutex::new(store),
             home,
             favorites,
         }
     }
 
-    /// Fast SQLite candidate search (FTS5 trigram for 3+ char words, indexed
-    /// LIKE for 1–2 char words) without loading the full table into memory.
     fn search_candidates(&self, query: &str, limit: usize) -> Vec<FileEntry> {
-        let store = lock_or_recover(&self.store);
-        store.search_candidates(query, limit).unwrap_or_default()
+        lock_or_recover(&self.store)
+            .search_candidates(query, limit)
+            .unwrap_or_default()
     }
 
-    /// Fast indexed lookup of the most recently modified files without
-    /// scanning the full index.
     fn recent_candidates(&self, limit: usize) -> Vec<FileEntry> {
-        let store = lock_or_recover(&self.store);
-        store.recent_candidates(limit).unwrap_or_default()
+        lock_or_recover(&self.store)
+            .recent_candidates(limit)
+            .unwrap_or_default()
     }
 }
 
@@ -458,17 +331,11 @@ impl Rankable for Entry {
     fn profile(&self) -> &SearchProfile {
         &self.profile
     }
-
     fn signals(&self) -> &Signals {
         &self.signals
     }
 }
 
-/// Cached rankable record referencing an entry in `LauncherState::entries`.
-///
-/// Avoids cloning every `Program`, `SearchProfile`, and `Signals` on each
-/// keystroke; usage signals are updated in-place only when the ranking store
-/// mutates, reloads, or the clock advances past the decay refresh window.
 struct CachedRankedEntry {
     entry_idx: usize,
     profile: SearchProfile,
@@ -479,13 +346,11 @@ impl Rankable for CachedRankedEntry {
     fn profile(&self) -> &SearchProfile {
         &self.profile
     }
-
     fn signals(&self) -> &Signals {
         &self.signals
     }
 }
 
-/// Learned ranking store paired with its pre-built rankable entry cache.
 struct RankingState {
     store: LauncherRankingStore,
     cached_entries: Vec<CachedRankedEntry>,
@@ -494,8 +359,6 @@ struct RankingState {
     dirty: bool,
 }
 
-/// Seconds between periodic frecency-decay refreshes when no visits occurred.
-/// Frecency has a 10-day half-life (864,000 s), so 60 s drift is < 0.005%.
 const RANKING_DECAY_REFRESH_SECS: f64 = 60.0;
 
 impl RankingState {
@@ -555,59 +418,39 @@ fn program_result_row(entry: &Entry) -> ResultRow {
             .unwrap_or_else(|| entry.program.source.label().to_string()),
         kind: "Applications".to_string(),
         target: entry.program.target.clone(),
-        needs_confirm: false,
-        is_dir: None,
-        arguments: Vec::new(),
         ..ResultRow::default()
     }
 }
 
-/// The launcher: the index, and what it has learned.
 pub struct LauncherState {
     entries: Vec<Entry>,
     ranking: Mutex<RankingState>,
     sensitivity: SearchSensitivity,
-    /// Whether the window commands are listed in the results. This is the
-    /// "Show in launcher" switch, and window management is off until it is
-    /// turned on - upstream's own default.
     show_window_commands: AtomicBool,
-    /// The built-in commands, and the switches that decide which of them exist.
     commands: CommandSettings,
-    /// Pre-filtered, pre-lowercased built-in commands synchronized with `commands`.
     folded_commands: Vec<FoldedBuiltinCommand>,
-    /// The user's own shell commands.
     custom_commands: Vec<CustomCommand>,
-    /// Pre-lowercased names parallel to `custom_commands`.
     custom_command_names_lower: Vec<String>,
-    /// The file search, when it is on.
     files: Mutex<Option<FileSearch>>,
-    /// Whether the files are listed in the launcher. This is the
-    /// "Show in launcher" switch under the File Search one.
     show_files: AtomicBool,
-    /// Live exchange rates snapshot (loaded from cache/bundled and refreshed in background).
     rates: Mutex<Arc<ExchangeRates>>,
-    /// Last copied/committed numeric calculator result, exposed as `ans` in subsequent queries.
     last_calc_answer: Mutex<Option<f64>>,
-    /// Base pixels per `1rem`/`1em` for CSS calculations (default 16.0).
     rem_px: f64,
 }
 
 impl LauncherState {
-    /// The index, built from the programs Windows knows about.
-    pub fn new(ranking_file: PathBuf) -> LauncherState {
-        LauncherState::from_programs(tc_platform_win::programs(), ranking_file)
+    pub fn new(ranking_file: PathBuf) -> Self {
+        Self::from_programs(tc_platform_win::programs(), ranking_file)
     }
 
-    /// The index, from a list of programs.
-    pub fn from_programs(programs: Vec<Program>, ranking_file: PathBuf) -> LauncherState {
+    pub fn from_programs(programs: Vec<Program>, ranking_file: PathBuf) -> Self {
         let entries = programs
             .into_iter()
             .map(|program| {
                 let profile = program.profile();
                 let signals = Signals {
                     alias: None,
-                    usage: tc_search::ranking::LauncherUsage::unused(),
-                    // Applications sit above the launcher's own commands.
+                    usage: LauncherUsage::unused(),
                     priority: 4,
                     title: program.name.clone(),
                     boosted_terms: Default::default(),
@@ -621,7 +464,7 @@ impl LauncherState {
             .collect();
         let commands = CommandSettings::new();
         let folded_commands = build_folded_builtin_commands(&commands);
-        LauncherState {
+        Self {
             entries,
             ranking: Mutex::new(RankingState::new(LauncherRankingStore::open(
                 ranking_file,
@@ -641,7 +484,6 @@ impl LauncherState {
         }
     }
 
-    /// Re-read the persisted learned ranking file from disk (e.g. after restoring a backup).
     pub fn reload_ranking(&self, ranking_file: PathBuf) {
         let loaded = LauncherRankingStore::open(ranking_file, now_seconds());
         let mut state = lock_or_recover(&self.ranking);
@@ -649,22 +491,18 @@ impl LauncherState {
         state.dirty = true;
     }
 
-    /// Replace the live currency & crypto exchange-rate snapshot (safe from any thread).
     pub fn set_rates(&self, rates: Arc<ExchangeRates>) {
         *lock_or_recover(&self.rates) = rates;
     }
 
-    /// Store the latest copied/committed numeric calculator answer for `ans` chaining.
     pub fn set_last_calc_answer(&self, value: Option<f64>) {
         *lock_or_recover(&self.last_calc_answer) = value.filter(|v| v.is_finite());
     }
 
-    /// Read the latest copied/committed numeric calculator answer for `ans` chaining.
     pub fn last_calc_answer(&self) -> Option<f64> {
         *lock_or_recover(&self.last_calc_answer)
     }
 
-    /// Evaluate a calculator query using the live exchange rates, `rem` base, and `ans`.
     pub fn evaluate_calc(&self, query: &str) -> Option<ResultRow> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -682,30 +520,25 @@ impl LauncherState {
         calculator_row_with_ctx(trimmed, &calc_ctx)
     }
 
-    /// Configure the CSS `1rem`/`1em` pixel base for the calculator.
     pub fn set_rem_px(&mut self, rem_px: f64) {
         if rem_px.is_finite() && rem_px > 0.0 {
             self.rem_px = rem_px;
         }
     }
 
-    /// Show or hide the files in the launcher (safe to toggle live from Settings).
     pub fn set_show_files(&self, show: bool) {
         self.show_files.store(show, Ordering::Relaxed);
     }
 
-    /// Show or hide the window commands in the results (safe to toggle live from Settings).
     pub fn set_show_window_commands(&self, show: bool) {
         self.show_window_commands.store(show, Ordering::Relaxed);
     }
 
-    /// The built-in commands, and the switches that decide which of them exist.
     pub fn set_command_settings(&mut self, settings: CommandSettings) {
         self.folded_commands = build_folded_builtin_commands(&settings);
         self.commands = settings;
     }
 
-    /// The user's own shell commands.
     pub fn set_custom_commands(&mut self, commands: Vec<CustomCommand>) {
         self.custom_command_names_lower = commands
             .iter()
@@ -714,20 +547,14 @@ impl LauncherState {
         self.custom_commands = commands;
     }
 
-    /// Turn the file search on, with its index (safe to attach live after background walk).
     pub fn set_file_search(&self, files: FileSearch) {
         *lock_or_recover(&self.files) = Some(files);
     }
 
-    /// Whether a file index store is currently attached.
     pub fn has_file_search(&self) -> bool {
         lock_or_recover(&self.files).is_some()
     }
 
-    /// The rows of the file-search screen.
-    ///
-    /// With nothing typed the list is the recent files; with something typed
-    /// it is the results. The filter narrows the search as it runs.
     pub fn file_screen_rows(&self, query: &str, filter: FileType) -> Vec<ResultRow> {
         let (entries, home) = {
             let guard = lock_or_recover(&self.files);
@@ -735,11 +562,9 @@ impl LauncherState {
                 return Vec::new();
             };
             let candidates = if query.trim().is_empty() {
-                let fetch_limit = if filter == FileType::All { 80 } else { 400 };
-                files.recent_candidates(fetch_limit)
+                files.recent_candidates(if filter == FileType::All { 80 } else { 400 })
             } else {
-                let fetch_limit = if filter == FileType::All { 400 } else { 800 };
-                files.search_candidates(query, fetch_limit)
+                files.search_candidates(query, if filter == FileType::All { 400 } else { 800 })
             };
             (candidates, files.home.clone())
         };
@@ -755,10 +580,6 @@ impl LauncherState {
         .collect()
     }
 
-    /// The files the launcher lists under its own rows.
-    ///
-    /// "When your search has three or more characters, a Files section lists
-    /// up to five matches."
     pub fn launcher_file_rows(&self, query: &str) -> Vec<ResultRow> {
         if query.trim().chars().count() < tc_palette::LAUNCHER_FILES_MIN_CHARS {
             return Vec::new();
@@ -780,11 +601,6 @@ impl LauncherState {
             .collect()
     }
 
-    /// Append built-in commands and native power tools whose name/keywords
-    /// match the pre-lowercased query `wanted`.
-    ///
-    /// "Commands are actions you can run by name from the launcher." A command
-    /// whose feature is off, or whose row checkbox is cleared, is not offered.
     fn extend_command_rows_folded(&self, wanted: &str, rows: &mut Vec<ResultRow>) {
         for command in &self.folded_commands {
             if command.name_lower.contains(wanted) {
@@ -794,9 +610,6 @@ impl LauncherState {
                     detail: command.detail.to_string(),
                     kind: COMMAND_SECTION.to_string(),
                     target: command.entry_id.to_string(),
-                    needs_confirm: false,
-                    is_dir: None,
-                    arguments: Vec::new(),
                     ..ResultRow::default()
                 });
             }
@@ -811,11 +624,6 @@ impl LauncherState {
         }
     }
 
-    /// Append user custom commands whose name matches the pre-lowercased query `wanted`.
-    ///
-    /// "Only the command's name is searchable, not the command itself." A
-    /// command that is switched off, or taken out of the main search, is not
-    /// offered.
     fn extend_custom_command_rows_folded(&self, wanted: &str, rows: &mut Vec<ResultRow>) {
         for (command, name_lower) in self
             .custom_commands
@@ -823,30 +631,11 @@ impl LauncherState {
             .zip(self.custom_command_names_lower.iter())
         {
             if command.is_enabled && command.shows_in_root_search && name_lower.contains(wanted) {
-                let entry_id = command.entry_id();
-                rows.push(ResultRow {
-                    id: entry_id.clone(),
-                    name: command.name.clone(),
-                    detail: command.command.clone(),
-                    kind: CUSTOM_COMMAND_SECTION.to_string(),
-                    target: entry_id,
-                    needs_confirm: command.requires_confirmation,
-                    is_dir: None,
-                    arguments: command
-                        .arguments
-                        .iter()
-                        .map(|argument| CommandArgument {
-                            name: argument.name.clone(),
-                            is_optional: argument.is_optional,
-                        })
-                        .collect(),
-                    ..ResultRow::default()
-                });
+                rows.push(custom_command_row(command));
             }
         }
     }
 
-    /// The custom command a row id names.
     pub fn custom_command_of(&self, id: &str) -> Option<&CustomCommand> {
         let uuid = CustomCommand::id_from_entry_id(id)?;
         self.custom_commands
@@ -854,22 +643,18 @@ impl LauncherState {
             .find(|command| command.id == uuid)
     }
 
-    /// The built-in command a row id names.
     pub fn command_of(id: &str) -> Option<CommandId> {
         CommandId::from_entry_id(id)
     }
 
-    /// Resolve a built-in native power-tool command row by its entry ID.
     pub fn power_tool_row(id: &str) -> Option<ResultRow> {
         power_tool_row(id)
     }
 
-    /// The programs the launcher knows about.
     pub fn program_count(&self) -> usize {
         self.entries.len()
     }
 
-    /// The rows that match the query, best first.
     pub fn search(&self, query: &str) -> Vec<ResultRow> {
         self.search_inner(query, self.show_files.load(Ordering::Relaxed))
     }
@@ -889,33 +674,19 @@ impl LauncherState {
                 .map(|cached| program_result_row(&self.entries[cached.entry_idx]))
                 .collect()
         };
-        // The calculator's answer comes first: a query that is a calculation is
-        // asking for the answer, not for a program.
         if let Some(row) = self.evaluate_calc(trimmed) {
             rows.insert(0, row);
         }
-        // The system actions are matched by their name, and they sit under the
-        // applications: a program is what the user is usually looking for.
         self.extend_system_actions_folded(&wanted, &mut rows);
-        // The window commands come next.
         self.extend_window_commands_folded(&wanted, &mut rows);
-        // The commands come after the applications, and the user's own commands
-        // after the built-in ones.
         self.extend_command_rows_folded(&wanted, &mut rows);
         self.extend_custom_command_rows_folded(&wanted, &mut rows);
-        // The files come last of all: "It sits below the apps and commands,
-        // so return still opens the top result."
         if include_files {
             rows.extend(self.launcher_file_rows(trimmed));
         }
         rows
     }
 
-    /// Append window commands whose name matches the pre-lowercased query `wanted`.
-    ///
-    /// The query has to appear in the name as a whole, the way the system
-    /// actions are found: "left" finds "Left Half" and "Top Left Quarter",
-    /// and "lhf" finds nothing at all.
     fn extend_window_commands_folded(&self, wanted: &str, rows: &mut Vec<ResultRow>) {
         if !self.show_window_commands.load(Ordering::Relaxed) {
             return;
@@ -928,26 +699,16 @@ impl LauncherState {
                     detail: command.detail.to_string(),
                     kind: WINDOW_COMMAND_SECTION.to_string(),
                     target: command.target.to_string(),
-                    needs_confirm: false,
-                    is_dir: None,
-                    arguments: Vec::new(),
                     ..ResultRow::default()
                 });
             }
         }
     }
 
-    /// The window command a row id names, if it names one.
     pub fn window_command_of(id: &str) -> Option<tc_windows::command::WindowCommandId> {
-        let rest = id.strip_prefix(WINDOW_COMMAND_PREFIX)?;
-        tc_windows::command::WindowCommandId::parse(rest)
+        tc_windows::command::WindowCommandId::parse(id.strip_prefix(WINDOW_COMMAND_PREFIX)?)
     }
 
-    /// Append system actions whose name matches the pre-lowercased query `wanted`.
-    ///
-    /// The query has to appear in the name as a whole, so a system action is
-    /// found by a word of its name and not by scattered letters: "lock" finds
-    /// "Lock Screen", and "vsc" finds no action at all.
     fn extend_system_actions_folded(&self, wanted: &str, rows: &mut Vec<ResultRow>) {
         for action in folded_system_actions() {
             if action.name_lower.contains(wanted) {
@@ -958,23 +719,16 @@ impl LauncherState {
                     kind: SYSTEM_ACTION_SECTION.to_string(),
                     target: action.target.to_string(),
                     needs_confirm: action.needs_confirm,
-                    is_dir: None,
-                    arguments: Vec::new(),
                     ..ResultRow::default()
                 });
             }
         }
     }
 
-    /// The system action a row id names, if it names one.
     pub fn system_action_of(id: &str) -> Option<SystemActionId> {
-        let rest = id.strip_prefix(SYSTEM_ACTION_PREFIX)?;
-        SystemActionId::parse(rest)
+        SystemActionId::parse(id.strip_prefix(SYSTEM_ACTION_PREFIX)?)
     }
 
-    /// Resolve a launcher row by its canonical entry id (applications,
-    /// built-in commands, custom commands, system actions, window commands,
-    /// and Windows Settings items). Used for alias-matched entries.
     pub fn row_for_entry_id(&self, id: &str) -> Option<ResultRow> {
         if let Some(entry) = self.entries.iter().find(|entry| entry.program.id == id) {
             return Some(program_result_row(entry));
@@ -987,8 +741,6 @@ impl LauncherState {
                 kind: SYSTEM_ACTION_SECTION.to_string(),
                 target: action.as_str().to_string(),
                 needs_confirm: action.confirmation() != tc_core::SystemActionConfirmation::None,
-                is_dir: None,
-                arguments: Vec::new(),
                 ..ResultRow::default()
             });
         }
@@ -1000,9 +752,6 @@ impl LauncherState {
                 detail: command.group.label().to_string(),
                 kind: WINDOW_COMMAND_SECTION.to_string(),
                 target: command.id.as_str().to_string(),
-                needs_confirm: false,
-                is_dir: None,
-                arguments: Vec::new(),
                 ..ResultRow::default()
             });
         }
@@ -1016,9 +765,6 @@ impl LauncherState {
                         .unwrap_or_else(|| COMMAND_SECTION.to_string()),
                     kind: COMMAND_SECTION.to_string(),
                     target: command.entry_id().to_string(),
-                    needs_confirm: false,
-                    is_dir: None,
-                    arguments: Vec::new(),
                     ..ResultRow::default()
                 });
             }
@@ -1026,37 +772,14 @@ impl LauncherState {
         if let Some(row) = Self::power_tool_row(id) {
             return Some(row);
         }
-        if let Some(command) = self.custom_command_of(id) {
-            if command.is_enabled {
-                return Some(ResultRow {
-                    id: command.entry_id(),
-                    name: command.name.clone(),
-                    detail: command.command.clone(),
-                    kind: CUSTOM_COMMAND_SECTION.to_string(),
-                    target: command.entry_id(),
-                    needs_confirm: command.requires_confirmation,
-                    is_dir: None,
-                    arguments: command
-                        .arguments
-                        .iter()
-                        .map(|argument| CommandArgument {
-                            name: argument.name.clone(),
-                            is_optional: argument.is_optional,
-                        })
-                        .collect(),
-                    ..ResultRow::default()
-                });
-            }
+        if let Some(command) = self.custom_command_of(id).filter(|c| c.is_enabled) {
+            return Some(custom_command_row(command));
         }
-        if let Some(setting_id) = id.strip_prefix(crate::win_settings::WIN_SETTING_PREFIX) {
-            if let Some(item) = crate::win_settings::find_by_id(setting_id) {
-                return Some(crate::win_settings::to_result_row(item));
-            }
-        }
-        None
+        id.strip_prefix(crate::win_settings::WIN_SETTING_PREFIX)
+            .and_then(crate::win_settings::find_by_id)
+            .map(crate::win_settings::to_result_row)
     }
 
-    /// The row's target, and the key the ranking learns under.
     pub fn target_of(&self, id: &str) -> Option<(String, String)> {
         self.entries
             .iter()
@@ -1064,14 +787,12 @@ impl LauncherState {
             .map(|entry| (entry.program.target.clone(), entry.program.name.clone()))
     }
 
-    /// Learn that the user opened an entry by a query.
     pub fn remember(&self, id: &str, query: &str) {
         let mut ranking = lock_or_recover(&self.ranking);
         ranking.store.visit(id, Some(query), now_seconds());
         let _ = ranking.store.save();
     }
 
-    /// The rows with nothing typed: what the user opens most, then the rest.
     pub fn suggestions(&self) -> Vec<ResultRow> {
         let mut ranking = lock_or_recover(&self.ranking);
         ranking.sync_entries(&self.entries, now_seconds());
@@ -1083,7 +804,6 @@ impl LauncherState {
     }
 }
 
-/// Filter pre-loaded directory entries in memory by `filter` and multi-word `query`.
 pub fn filter_directory_entries(
     entries: &[FileEntry],
     query: &str,
@@ -1099,8 +819,6 @@ pub fn filter_directory_entries(
         .collect()
 }
 
-/// List immediate children of `dir` for directory drill-down navigation,
-/// filtered by `filter` and optional multi-word `query`.
 #[cfg(test)]
 pub fn list_directory_rows(
     dir: &std::path::Path,
@@ -1112,10 +830,6 @@ pub fn list_directory_rows(
     filter_directory_entries(&entries, query, filter)
 }
 
-/// A file, as a row.
-///
-/// "Each row shows the name, the folder it's in, and whether it's a file or
-/// a folder."
 fn file_row(entry: FileEntry) -> ResultRow {
     ResultRow {
         id: format!("{FILE_PREFIX}{}", entry.path),
@@ -1123,14 +837,11 @@ fn file_row(entry: FileEntry) -> ResultRow {
         detail: entry.parent,
         kind: FILE_SECTION.to_string(),
         target: entry.path,
-        needs_confirm: false,
         is_dir: Some(entry.is_dir),
-        arguments: Vec::new(),
         ..ResultRow::default()
     }
 }
 
-/// The clock the ranking reads, in seconds since the epoch.
 pub fn now_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1138,28 +849,22 @@ pub fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Extract a finite leading numeric value from a calculator `copy_text` string
-/// (e.g. `"42"`, `"8440.00 INR"`, `"10000 m"`, `"$1,250.50"`) for `ans` chaining.
 pub fn parse_numeric_answer(text: &str) -> Option<f64> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let token = trimmed.split_whitespace().next()?;
-    let stripped = token
+    let token = text.split_whitespace().next()?;
+    token
         .trim_start_matches(['$', '€', '£', '¥', '₹', '₩'])
         .trim_end_matches('%')
-        .replace(',', "");
-    stripped.parse::<f64>().ok().filter(|v| v.is_finite())
+        .replace(',', "")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
-/// The calculator's answer to the query, using default live context.
 #[cfg(test)]
 fn calculator_row(query: &str) -> Option<ResultRow> {
     calculator_row_with_ctx(query, &CalcContext::live())
 }
 
-/// The calculator's answer to the query, as a row, using the provided context.
 fn calculator_row_with_ctx(query: &str, ctx: &CalcContext) -> Option<ResultRow> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -1171,30 +876,27 @@ fn calculator_row_with_ctx(query: &str, ctx: &CalcContext) -> Option<ResultRow> 
     let tc_calc::Payload::Value { display, copy_text } = &card.payload else {
         return None;
     };
-    // A query that only repeats itself is not a calculation.
     if display == trimmed {
         return None;
     }
-    let source_badge = card
-        .source_badge
-        .clone()
-        .unwrap_or_else(|| "Expression".to_string());
-    let target_badge = card
-        .target_badge
-        .clone()
-        .unwrap_or_else(|| "Result".to_string());
     Some(ResultRow {
         id: format!("{CALCULATOR_PREFIX}{copy_text}"),
         name: display.clone(),
         detail: card.expression.clone(),
         kind: CALCULATOR_SECTION.to_string(),
         target: copy_text.clone(),
-        needs_confirm: false,
-        is_dir: None,
-        arguments: Vec::new(),
-        calc_source_badge: Some(source_badge),
-        calc_badge: Some(target_badge),
+        calc_source_badge: Some(
+            card.source_badge
+                .clone()
+                .unwrap_or_else(|| "Expression".to_string()),
+        ),
+        calc_badge: Some(
+            card.target_badge
+                .clone()
+                .unwrap_or_else(|| "Result".to_string()),
+        ),
         color_swatch: card.color_swatch,
+        ..ResultRow::default()
     })
 }
 
@@ -1211,7 +913,6 @@ mod tests {
         LauncherState::from_programs(programs, PathBuf::from("unused-ranking.json"))
     }
 
-    /// An index over a handful of files, in memory.
     fn file_search(entries: &[FileEntry]) -> FileSearch {
         let mut store = tc_files::store::IndexStore::open_in_memory().expect("an in-memory index");
         tc_files::index::Backing::rewrite_entries(&mut store, "C:\\Users\\dabin", entries);
@@ -1388,8 +1089,6 @@ mod tests {
     #[test]
     fn the_window_commands_can_be_hidden_from_the_launcher() {
         let launcher = launcher(vec![]);
-        // Window management is off until it is turned on, so the commands are
-        // not in the results to begin with.
         assert!(launcher.search("left half").is_empty());
         launcher.set_show_window_commands(true);
         assert!(!launcher.search("left half").is_empty());
@@ -1412,7 +1111,6 @@ mod tests {
     fn a_window_command_is_found_by_a_word_of_its_name() {
         let launcher = launcher(vec![]);
         launcher.set_show_window_commands(true);
-        // "half" finds the halves, the quarters are not halves.
         let rows = launcher.search("half");
         assert!(rows.iter().any(|row| row.name == "Left Half"));
         assert!(rows.iter().all(|row| row.name.contains("Half")));
@@ -1487,8 +1185,6 @@ mod tests {
         assert!(launcher.search("").is_empty());
     }
 
-    // MARK: - The calculator's row
-
     #[test]
     fn a_calculation_is_a_row_of_its_own() {
         let row = calculator_row("10 km to m").expect("the query is a conversion");
@@ -1529,8 +1225,6 @@ mod tests {
         assert_eq!(row.name, "80.00 USD");
         assert_eq!(row.kind, CALCULATOR_SECTION);
     }
-
-    // MARK: - The commands
 
     #[test]
     fn a_built_in_command_is_found_by_its_name() {
@@ -1641,7 +1335,6 @@ mod tests {
         assert_eq!(first.kind, CALCULATOR_SECTION);
         assert_eq!(first.name, "84");
 
-        // Also extracts leading number from unit/currency answers.
         assert_eq!(parse_numeric_answer("8,440.50 INR"), Some(8440.5));
         assert_eq!(parse_numeric_answer("10000 m"), Some(10000.0));
         assert_eq!(parse_numeric_answer("#ff5733"), None);
@@ -1713,7 +1406,6 @@ mod tests {
 
         let visible = list_directory_rows(&dir, "", FileType::All, false);
         assert_eq!(visible.len(), 3);
-        // Directories come first.
         assert_eq!(visible[0].name, "SubFolder");
         assert_eq!(visible[0].is_dir, Some(true));
 

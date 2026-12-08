@@ -10,7 +10,8 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+use crate::win_helpers::RoMtaGuard;
 
 /// An installed Windows OCR recognizer language.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,48 +53,12 @@ pub enum OcrError {
     RecognitionFailed(String),
 }
 
-fn ensure_process_mta() {
-    use std::sync::Once;
-    use windows::Win32::System::Com::CoIncrementMTAUsage;
-
-    static MTA_KEEPALIVE: Once = Once::new();
-    MTA_KEEPALIVE.call_once(|| {
-        // SAFETY: Keeps the process-wide multithreaded apartment alive so `windows` crate's
-        // static `FactoryCache` pointers remain valid across short-lived MTA worker threads.
-        let _ = unsafe { CoIncrementMTAUsage() };
-    });
-}
-
-struct RoInitGuard {
-    initialized: bool,
-}
-
-impl RoInitGuard {
-    fn new() -> Self {
-        ensure_process_mta();
-        // SAFETY: Initializes the Windows Runtime multithreaded apartment on a freshly
-        // spawned worker thread before any WinRT objects are constructed.
-        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-        Self { initialized }
-    }
-}
-
-impl Drop for RoInitGuard {
-    fn drop(&mut self) {
-        if self.initialized {
-            // SAFETY: Paired with `RoInitialize` in `RoInitGuard::new`, and declared before
-            // the inner scope holding all WinRT objects so uninitialization happens last.
-            unsafe { RoUninitialize() };
-        }
-    }
-}
-
 /// Enumerate all OCR recognizer languages currently installed on Windows.
 pub fn available_ocr_languages() -> Vec<OcrLanguage> {
     let Ok(handle) = std::thread::Builder::new()
         .name("yal-winrt-ocr-langs".to_string())
         .spawn(|| {
-            let _ro_guard = RoInitGuard::new();
+            let _ro_guard = RoMtaGuard::init();
             {
                 let Ok(view) = OcrEngine::AvailableRecognizerLanguages() else {
                     return Vec::new();
@@ -152,7 +117,7 @@ pub fn recognize_rgba(
     let handle = std::thread::Builder::new()
         .name("yal-winrt-ocr".to_string())
         .spawn(move || -> Result<OcrRecognition, OcrError> {
-            let _ro_guard = RoInitGuard::new();
+            let _ro_guard = RoMtaGuard::init();
             recognize_in_mta(
                 &rgba_owned,
                 width,
@@ -172,6 +137,10 @@ pub fn recognize_rgba(
 /// Open Windows Settings -> Time & language -> Language & region.
 pub fn open_windows_language_settings() -> Result<(), String> {
     crate::launch::open("ms-settings:regionlanguage")
+}
+
+fn rec_err(ctx: &str, err: impl std::fmt::Display) -> OcrError {
+    OcrError::RecognitionFailed(format!("{ctx} failed: {err}"))
 }
 
 fn recognize_in_mta(
@@ -203,15 +172,13 @@ fn recognize_in_mta(
                 .to_string()
         });
 
-    let writer = DataWriter::new()
-        .map_err(|e| OcrError::RecognitionFailed(format!("DataWriter::new failed: {e}")))?;
+    let writer = DataWriter::new().map_err(|e| rec_err("DataWriter::new", e))?;
     writer
         .WriteBytes(rgba)
-        .map_err(|e| OcrError::RecognitionFailed(format!("DataWriter::WriteBytes failed: {e}")))?;
-    let buffer = writer.DetachBuffer().map_err(|e| {
-        OcrError::RecognitionFailed(format!("DataWriter::DetachBuffer failed: {e}"))
-    })?;
-
+        .map_err(|e| rec_err("DataWriter::WriteBytes", e))?;
+    let buffer = writer
+        .DetachBuffer()
+        .map_err(|e| rec_err("DataWriter::DetachBuffer", e))?;
     let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
         BitmapPixelFormat::Rgba8,
@@ -219,22 +186,13 @@ fn recognize_in_mta(
         bmp_height,
         BitmapAlphaMode::Premultiplied,
     )
-    .map_err(|e| {
-        OcrError::RecognitionFailed(format!(
-            "SoftwareBitmap::CreateCopyWithAlphaFromBuffer failed: {e}"
-        ))
-    })?;
-
-    let async_op = engine
+    .map_err(|e| rec_err("SoftwareBitmap::CreateCopyWithAlphaFromBuffer", e))?;
+    let result = engine
         .RecognizeAsync(&bitmap)
-        .map_err(|e| OcrError::RecognitionFailed(format!("RecognizeAsync failed: {e}")))?;
-    let result = async_op
+        .map_err(|e| rec_err("RecognizeAsync", e))?
         .join()
-        .map_err(|e| OcrError::RecognitionFailed(format!("RecognizeAsync::join failed: {e}")))?;
-
-    let ocr_lines = result
-        .Lines()
-        .map_err(|e| OcrError::RecognitionFailed(format!("OcrResult::Lines failed: {e}")))?;
+        .map_err(|e| rec_err("RecognizeAsync::join", e))?;
+    let ocr_lines = result.Lines().map_err(|e| rec_err("OcrResult::Lines", e))?;
 
     let mut lines = Vec::new();
     let mut line_boxes = Vec::new();

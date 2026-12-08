@@ -10,36 +10,114 @@
 //! All watchers block in `WaitForMultipleObjects` with `INFINITE` timeout plus
 //! a private stop event (0% idle CPU, immediate clean shutdown on drop).
 
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenEventW, ResetEvent, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE,
-    INFINITE,
+    OpenEventW, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE,
 };
 
 use crate::handle::{OwnedHandle, SharedHandle};
+use crate::win_helpers::{create_event, lock_or_recover, to_wide};
 
-/// The name of the event that asks the running instance to quit.
 const QUIT_EVENT_NAME: &str = r"Local\YAL-quit";
-
-/// The name of the event that asks the running instance to toggle its palette.
 const SHOW_EVENT_NAME: &str = r"Local\YAL-show";
-
-/// The name of the event that asks the running instance to show onboarding.
 const ONBOARDING_EVENT_NAME: &str = r"Local\YAL-onboarding";
 
-/// Multiplexes `Local\YAL-quit`, `Local\YAL-show`, and `Local\YAL-onboarding`
-/// onto a **single** OS thread using `WaitForMultipleObjects` (0% idle CPU,
-/// 2 fewer OS threads and 2 fewer kernel event handles than running 3 separate watchers).
+/// Shared background event-loop runner with clean stop-event signaling and thread join on drop.
 #[derive(Debug)]
-pub struct InstanceSignals {
+struct EventWatcher {
     stop_event: Mutex<Option<OwnedHandle>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
+
+impl EventWatcher {
+    /// Wait on `events` alongside a private stop event on a dedicated OS thread.
+    /// `on_signal(index)` receives the 0-based index into `events` and returns `true`
+    /// to continue waiting or `false` to exit.
+    fn spawn_wait(
+        thread_name: &str,
+        label: &str,
+        events: Vec<OwnedHandle>,
+        mut on_signal: impl FnMut(usize) -> bool + Send + 'static,
+    ) -> Result<Self, String> {
+        let stop_event = create_event(None, true, false, &format!("{label} stop event"))?;
+        let stop_shared = SharedHandle(stop_event.raw());
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+
+        let thread = std::thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                let mut handles = Vec::with_capacity(events.len() + 1);
+                handles.push(stop_shared.raw());
+                handles.extend(events.iter().map(OwnedHandle::raw));
+                let _ = ready_tx.send(());
+                loop {
+                    // SAFETY: All handles are valid kernel events; `stop_shared` remains open
+                    // until `EventWatcher::drop` joins this thread.
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    match wait.0.checked_sub(WAIT_OBJECT_0.0) {
+                        Some(idx) if idx >= 1 && (idx as usize) <= events.len() => {
+                            if !on_signal((idx - 1) as usize) {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                drop(events);
+            })
+            .map_err(|error| format!("the {label} thread could not be started: {error}"))?;
+
+        let _ = ready_rx.recv();
+        Ok(Self {
+            stop_event: Mutex::new(Some(stop_event)),
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    fn spawn_single(
+        name: &str,
+        thread_name: &str,
+        label: &str,
+        one_shot: bool,
+        on_signal: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        let signal_event =
+            create_event(Some(name), one_shot, one_shot, &format!("{label} signal"))?;
+        Self::spawn_wait(
+            thread_name,
+            &format!("{label} watcher"),
+            vec![signal_event],
+            move |_| {
+                on_signal();
+                !one_shot
+            },
+        )
+    }
+}
+
+impl Drop for EventWatcher {
+    fn drop(&mut self) {
+        if let Some(stop) = lock_or_recover(&self.stop_event).take() {
+            // SAFETY: `stop` is a valid event handle owned by this watcher.
+            unsafe {
+                let _ = SetEvent(stop.raw());
+            }
+            if let Some(thread) = lock_or_recover(&self.thread).take() {
+                let _ = thread.join();
+            }
+            drop(stop);
+        }
+    }
+}
+
+/// Multiplexes `Local\YAL-quit`, `Local\YAL-show`, and `Local\YAL-onboarding`
+/// onto a **single** OS thread using `WaitForMultipleObjects` (0% idle CPU).
+#[derive(Debug)]
+pub struct InstanceSignals(#[allow(dead_code)] EventWatcher);
 
 impl InstanceSignals {
     /// Create all three named cross-process events and watch them on one thread.
@@ -66,359 +144,83 @@ impl InstanceSignals {
         on_show: impl Fn() + Send + 'static,
         on_onboarding: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        let quit_event = create_named_event(quit_name, true, true, "quit")?;
-        let show_event = create_named_event(show_name, false, false, "show")?;
-        let onboarding_event = create_named_event(onboarding_name, false, false, "onboarding")?;
-
-        // SAFETY: Creating an unnamed manual-reset event has no pointer preconditions.
-        let raw_stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|error| format!("instance signal stop event could not be created: {error}"))?;
-        let stop_event = OwnedHandle(raw_stop);
-        let stop_shared = SharedHandle(stop_event.raw());
-
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
-
-        let thread = std::thread::Builder::new()
-            .name("yal-instance-signals".to_string())
-            .spawn(move || {
-                let handles = [
-                    stop_shared.raw(),
-                    quit_event.raw(),
-                    show_event.raw(),
-                    onboarding_event.raw(),
-                ];
-                let _ = ready_tx.send(());
-                loop {
-                    // SAFETY: All four handles are valid kernel event handles;
-                    // `stop_shared` remains open until `InstanceSignals::drop` joins this thread.
-                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                    match wait.0.checked_sub(WAIT_OBJECT_0.0) {
-                        Some(0) => break,
-                        Some(1) => {
-                            on_quit();
-                            break;
-                        }
-                        Some(2) => on_show(),
-                        Some(3) => on_onboarding(),
-                        _ => break,
-                    }
+        let events = vec![
+            create_event(Some(quit_name), true, true, "quit signal")?,
+            create_event(Some(show_name), false, false, "show signal")?,
+            create_event(Some(onboarding_name), false, false, "onboarding signal")?,
+        ];
+        EventWatcher::spawn_wait(
+            "yal-instance-signals",
+            "instance signals",
+            events,
+            move |idx| match idx {
+                0 => {
+                    on_quit();
+                    false
                 }
-                drop((quit_event, show_event, onboarding_event));
-            })
-            .map_err(|error| format!("instance signals thread could not be started: {error}"))?;
-
-        let _ = ready_rx.recv();
-        Ok(Self {
-            stop_event: Mutex::new(Some(stop_event)),
-            thread: Mutex::new(Some(thread)),
-        })
+                1 => {
+                    on_show();
+                    true
+                }
+                _ => {
+                    on_onboarding();
+                    true
+                }
+            },
+        )
+        .map(Self)
     }
-}
-
-impl Drop for InstanceSignals {
-    fn drop(&mut self) {
-        let stop = self
-            .stop_event
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(stop) = stop {
-            // SAFETY: `stop` is a valid event handle owned by this watcher.
-            unsafe {
-                let _ = SetEvent(stop.raw());
-            }
-            let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(thread) = thread {
-                let _ = thread.join();
-            }
-            drop(stop);
-        }
-    }
-}
-
-fn create_named_event(
-    name: &str,
-    manual_reset: bool,
-    reset_if_existing: bool,
-    label: &str,
-) -> Result<OwnedHandle, String> {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wide` is a NUL-terminated UTF-16 event name valid for the duration of `CreateEventW`.
-    let raw = unsafe { CreateEventW(None, manual_reset, false, PCWSTR(wide.as_ptr())) }
-        .map_err(|error| format!("the {label} signal could not be created: {error}"))?;
-    if raw.is_invalid() {
-        return Err(format!("the {label} signal could not be created"));
-    }
-    if reset_if_existing {
-        // SAFETY: `GetLastError` reads this thread's last Win32 error immediately after `CreateEventW`.
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            // SAFETY: `raw` is a valid event handle returned by `CreateEventW` above.
-            unsafe {
-                let _ = ResetEvent(raw);
-            }
-        }
-    }
-    Ok(OwnedHandle(raw))
 }
 
 /// Watches a named event and invokes a callback once when signaled.
 #[derive(Debug)]
-pub struct QuitWatcher {
-    stop_event: Mutex<Option<OwnedHandle>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-}
+pub struct QuitWatcher(#[allow(dead_code)] EventWatcher);
 
 impl QuitWatcher {
     /// Create the `Local\YAL-quit` event and watch for a quit request.
-    pub fn spawn(on_quit: impl Fn() + Send + 'static) -> Result<QuitWatcher, String> {
+    pub fn spawn(on_quit: impl Fn() + Send + 'static) -> Result<Self, String> {
         Self::spawn_named(QUIT_EVENT_NAME, on_quit)
     }
 
-    fn spawn_named(name: &str, on_quit: impl Fn() + Send + 'static) -> Result<QuitWatcher, String> {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` is a NUL-terminated UTF-16 event name valid for the duration of `CreateEventW`.
-        let raw_signal = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }
-            .map_err(|error| format!("the quit signal could not be created: {error}"))?;
-        if raw_signal.is_invalid() {
-            return Err("the quit signal could not be created".to_string());
-        }
-        // If a rapid restart attached to an already-signaled event, reset it so
-        // the new instance does not immediately self-terminate.
-        // SAFETY: `GetLastError` reads this thread's last Win32 error code immediately after `CreateEventW`.
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            // SAFETY: `raw_signal` is a valid event handle returned by `CreateEventW` above.
-            unsafe {
-                let _ = ResetEvent(raw_signal);
-            }
-        }
-        let signal_event = OwnedHandle(raw_signal);
-
-        // SAFETY: Creating an unnamed manual-reset event has no pointer preconditions.
-        let raw_stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|error| format!("the watcher stop event could not be created: {error}"))?;
-        let stop_event = OwnedHandle(raw_stop);
-        let stop_shared = SharedHandle(stop_event.0);
-
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
-
-        let thread = std::thread::Builder::new()
-            .name("yal-quit-watcher".to_string())
-            .spawn(move || {
-                let signal_event = signal_event;
-                let stop_shared = stop_shared;
-                let handles = [signal_event.0, stop_shared.0];
-                let _ = ready_tx.send(());
-                // SAFETY: Both handles are valid event handles; `stop_shared` remains open until
-                // `QuitWatcher::drop` joins this thread.
-                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                if wait == WAIT_OBJECT_0 {
-                    on_quit();
-                }
-                drop(signal_event);
-            })
-            .map_err(|error| format!("the quit watcher thread could not be started: {error}"))?;
-
-        let _ = ready_rx.recv();
-        Ok(QuitWatcher {
-            stop_event: Mutex::new(Some(stop_event)),
-            thread: Mutex::new(Some(thread)),
-        })
+    fn spawn_named(name: &str, on_quit: impl Fn() + Send + 'static) -> Result<Self, String> {
+        EventWatcher::spawn_single(name, "yal-quit-watcher", "quit", true, on_quit).map(Self)
     }
 }
 
-impl Drop for QuitWatcher {
-    fn drop(&mut self) {
-        let stop = self
-            .stop_event
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(stop) = stop {
-            // SAFETY: `stop.0` is a valid event handle owned by this watcher.
-            unsafe {
-                let _ = SetEvent(stop.0);
-            }
-            let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(thread) = thread {
-                let _ = thread.join();
-            }
-            drop(stop);
-        }
-    }
-}
-
-/// Watches `Local\YAL-show` (auto-reset) and calls `on_show` every time a
-/// second instance launches.
+/// Watches `Local\YAL-show` (auto-reset) and calls `on_show` every time a second instance launches.
 #[derive(Debug)]
-pub struct ShowWatcher {
-    stop_event: Mutex<Option<OwnedHandle>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-}
+pub struct ShowWatcher(#[allow(dead_code)] EventWatcher);
 
 impl ShowWatcher {
     /// Create the `Local\YAL-show` event and invoke `on_show` on every signal.
-    pub fn spawn(on_show: impl Fn() + Send + 'static) -> Result<ShowWatcher, String> {
+    pub fn spawn(on_show: impl Fn() + Send + 'static) -> Result<Self, String> {
         Self::spawn_named(SHOW_EVENT_NAME, on_show)
     }
 
-    fn spawn_named(name: &str, on_show: impl Fn() + Send + 'static) -> Result<ShowWatcher, String> {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        // Auto-reset event (`false`) so repeated second launches each fire cleanly.
-        // SAFETY: `wide` is a NUL-terminated UTF-16 event name valid for the duration of `CreateEventW`.
-        let raw_signal = unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }
-            .map_err(|error| format!("the show signal could not be created: {error}"))?;
-        if raw_signal.is_invalid() {
-            return Err("the show signal could not be created".to_string());
-        }
-        let signal_event = OwnedHandle(raw_signal);
-
-        // SAFETY: Creating an unnamed manual-reset event has no pointer preconditions.
-        let raw_stop =
-            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|error| {
-                format!("the show watcher stop event could not be created: {error}")
-            })?;
-        let stop_event = OwnedHandle(raw_stop);
-        let stop_shared = SharedHandle(stop_event.0);
-
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
-
-        let thread = std::thread::Builder::new()
-            .name("yal-show-watcher".to_string())
-            .spawn(move || {
-                let signal_event = signal_event;
-                let stop_shared = stop_shared;
-                let handles = [signal_event.0, stop_shared.0];
-                let _ = ready_tx.send(());
-                loop {
-                    // SAFETY: Both handles are valid event handles; `stop_shared` remains open
-                    // until `ShowWatcher::drop` joins this thread.
-                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                    if wait == WAIT_OBJECT_0 {
-                        on_show();
-                    } else {
-                        break;
-                    }
-                }
-                drop(signal_event);
-            })
-            .map_err(|error| format!("the show watcher thread could not be started: {error}"))?;
-
-        let _ = ready_rx.recv();
-        Ok(ShowWatcher {
-            stop_event: Mutex::new(Some(stop_event)),
-            thread: Mutex::new(Some(thread)),
-        })
+    fn spawn_named(name: &str, on_show: impl Fn() + Send + 'static) -> Result<Self, String> {
+        EventWatcher::spawn_single(name, "yal-show-watcher", "show", false, on_show).map(Self)
     }
 }
 
-impl Drop for ShowWatcher {
-    fn drop(&mut self) {
-        let stop = self
-            .stop_event
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(stop) = stop {
-            // SAFETY: `stop.0` is a valid event handle owned by this watcher.
-            unsafe {
-                let _ = SetEvent(stop.0);
-            }
-            let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(thread) = thread {
-                let _ = thread.join();
-            }
-            drop(stop);
-        }
-    }
-}
-
-/// Watches `Local\YAL-onboarding` (auto-reset) and calls `on_onboarding` every
-/// time a signal requests the onboarding flow.
+/// Watches `Local\YAL-onboarding` (auto-reset) and calls `on_onboarding` on every signal.
 #[derive(Debug)]
-pub struct OnboardingWatcher {
-    stop_event: Mutex<Option<OwnedHandle>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-}
+pub struct OnboardingWatcher(#[allow(dead_code)] EventWatcher);
 
 impl OnboardingWatcher {
     /// Create the `Local\YAL-onboarding` event and invoke `on_onboarding` on every signal.
-    pub fn spawn(on_onboarding: impl Fn() + Send + 'static) -> Result<OnboardingWatcher, String> {
+    pub fn spawn(on_onboarding: impl Fn() + Send + 'static) -> Result<Self, String> {
         Self::spawn_named(ONBOARDING_EVENT_NAME, on_onboarding)
     }
 
-    fn spawn_named(
-        name: &str,
-        on_onboarding: impl Fn() + Send + 'static,
-    ) -> Result<OnboardingWatcher, String> {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        // Auto-reset event (`false`) so repeated onboarding requests each fire cleanly.
-        // SAFETY: `wide` is a NUL-terminated UTF-16 event name valid for the duration of `CreateEventW`.
-        let raw_signal = unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }
-            .map_err(|error| format!("the onboarding signal could not be created: {error}"))?;
-        if raw_signal.is_invalid() {
-            return Err("the onboarding signal could not be created".to_string());
-        }
-        let signal_event = OwnedHandle(raw_signal);
-
-        // SAFETY: Creating an unnamed manual-reset event has no pointer preconditions.
-        let raw_stop =
-            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|error| {
-                format!("the onboarding watcher stop event could not be created: {error}")
-            })?;
-        let stop_event = OwnedHandle(raw_stop);
-        let stop_shared = SharedHandle(stop_event.0);
-
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
-
-        let thread = std::thread::Builder::new()
-            .name("yal-onboarding-watcher".to_string())
-            .spawn(move || {
-                let signal_event = signal_event;
-                let stop_shared = stop_shared;
-                let handles = [signal_event.0, stop_shared.0];
-                let _ = ready_tx.send(());
-                loop {
-                    // SAFETY: Both handles are valid event handles; `stop_shared` remains open
-                    // until `OnboardingWatcher::drop` joins this thread.
-                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                    if wait == WAIT_OBJECT_0 {
-                        on_onboarding();
-                    } else {
-                        break;
-                    }
-                }
-                drop(signal_event);
-            })
-            .map_err(|error| {
-                format!("the onboarding watcher thread could not be started: {error}")
-            })?;
-
-        let _ = ready_rx.recv();
-        Ok(OnboardingWatcher {
-            stop_event: Mutex::new(Some(stop_event)),
-            thread: Mutex::new(Some(thread)),
-        })
-    }
-}
-
-impl Drop for OnboardingWatcher {
-    fn drop(&mut self) {
-        let stop = self
-            .stop_event
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(stop) = stop {
-            // SAFETY: `stop.0` is a valid event handle owned by this watcher.
-            unsafe {
-                let _ = SetEvent(stop.0);
-            }
-            let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(thread) = thread {
-                let _ = thread.join();
-            }
-            drop(stop);
-        }
+    fn spawn_named(name: &str, on_onboarding: impl Fn() + Send + 'static) -> Result<Self, String> {
+        EventWatcher::spawn_single(
+            name,
+            "yal-onboarding-watcher",
+            "onboarding",
+            false,
+            on_onboarding,
+        )
+        .map(Self)
     }
 }
 
@@ -442,7 +244,7 @@ fn signal_named(name: &str) -> bool {
 }
 
 fn signal_named_result(name: &str) -> Result<(), String> {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = to_wide(name);
     // SAFETY: `wide` is a NUL-terminated UTF-16 event name valid for the duration of `OpenEventW`.
     let raw_event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) }
         .map_err(|error| format!("could not open event '{name}': {error}"))?;
@@ -450,8 +252,8 @@ fn signal_named_result(name: &str) -> Result<(), String> {
         return Err(format!("could not open event '{name}': invalid handle"));
     }
     let event = OwnedHandle(raw_event);
-    // SAFETY: `event.0` is a valid event handle opened with `EVENT_MODIFY_STATE`.
-    unsafe { SetEvent(event.0) }
+    // SAFETY: `event` is a valid event handle opened with `EVENT_MODIFY_STATE`.
+    unsafe { SetEvent(event.raw()) }
         .map_err(|error| format!("could not signal event '{name}': {error}"))?;
     Ok(())
 }

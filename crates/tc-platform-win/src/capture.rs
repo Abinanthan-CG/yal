@@ -7,13 +7,14 @@
 use std::ffi::c_void;
 
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, GdiFlush, GetDC, ReleaseDC, SelectObject,
+    CAPTUREBLT, DIB_RGB_COLORS, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+
+use crate::win_helpers::{top_down_32bpp_bmi, OwnedGdiObj, OwnedMemDc};
 
 /// A captured bitmap of the full Windows virtual desktop in physical pixels.
 #[derive(Debug, Clone)]
@@ -32,30 +33,6 @@ impl Drop for ScreenDcGuard {
             // SAFETY: `self.0` was obtained from `GetDC(None)` and is released once on drop.
             unsafe {
                 let _ = ReleaseDC(None, self.0);
-            }
-        }
-    }
-}
-
-struct MemDcGuard(HDC);
-impl Drop for MemDcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: `self.0` came from `CreateCompatibleDC` and has its original object restored.
-            unsafe {
-                let _ = DeleteDC(self.0);
-            }
-        }
-    }
-}
-
-struct BitmapGuard(HBITMAP);
-impl Drop for BitmapGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: `self.0` came from `CreateDIBSection` and is deselected before drop.
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.0 .0));
             }
         }
     }
@@ -97,7 +74,7 @@ impl ScreenSnapshot {
 
         let width = raw_width as u32;
         let height = raw_height as u32;
-        let top_down_height = raw_height
+        raw_height
             .checked_neg()
             .ok_or_else(|| "virtual desktop height overflowed top-down DIB header".to_string())?;
 
@@ -118,21 +95,9 @@ impl ScreenSnapshot {
         if raw_mem_dc.is_invalid() {
             return Err("CreateCompatibleDC failed for virtual screen capture".to_string());
         }
-        let mem_dc = MemDcGuard(raw_mem_dc);
+        let mem_dc = OwnedMemDc(raw_mem_dc);
 
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: raw_width,
-                biHeight: top_down_height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let bmi = top_down_32bpp_bmi(raw_width, raw_height);
         let mut bits_ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `screen_dc.0` is valid, `bmi` describes a top-down 32-bit BI_RGB DIB,
         // and `bits_ptr` receives the GDI-allocated pixel buffer valid while `dib` lives.
@@ -148,22 +113,16 @@ impl ScreenSnapshot {
         }
         .map_err(|error| format!("CreateDIBSection failed: {error}"))?;
 
+        let dib = OwnedGdiObj(HGDIOBJ(raw_hbmp.0));
         if raw_hbmp.is_invalid() || bits_ptr.is_null() {
-            if !raw_hbmp.is_invalid() {
-                // SAFETY: Clean up the handle if GDI returned a handle with a null buffer pointer.
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(raw_hbmp.0));
-                }
-            }
             return Err(
                 "CreateDIBSection returned an invalid bitmap or null pixel buffer".to_string(),
             );
         }
-        let dib = BitmapGuard(raw_hbmp);
 
         {
             // SAFETY: Both `mem_dc.0` and `dib.0` are valid GDI handles of matching format.
-            let prev_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(dib.0 .0)) };
+            let prev_obj = unsafe { SelectObject(mem_dc.0, dib.0) };
             if prev_obj.is_invalid() {
                 return Err(
                     "SelectObject failed when selecting capture DIB into memory DC".to_string(),

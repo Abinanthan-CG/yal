@@ -25,6 +25,7 @@ pub mod secrets;
 mod single_instance;
 mod system_actions;
 pub mod tray;
+mod win_helpers;
 pub mod window_control;
 mod windows;
 
@@ -196,19 +197,9 @@ fn read_settings_map(path: &std::path::Path) -> Option<BTreeMap<String, String>>
     })
 }
 
-fn path_to_wide(path: &std::path::Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
 impl WindowsSettings {
     fn lock_values(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
-        self.values
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        win_helpers::lock_or_recover(&self.values)
     }
 
     /// Load the settings, recovering from sibling `<file>.bak` if the primary file
@@ -234,12 +225,6 @@ impl WindowsSettings {
 
     /// Atomically update and persist multiple settings keys under a single lock.
     pub fn set_batch(&self, entries: &[(&str, &str)]) -> Result<(), String> {
-        use ::windows::core::PCWSTR;
-        use ::windows::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        use std::io::Write;
-
         let mut guard = self.lock_values();
         let mut next = guard.clone();
         for &(key, value) in entries {
@@ -254,40 +239,18 @@ impl WindowsSettings {
         }
 
         let tmp_path = temp_file_path(&self.file);
-        let write_result = (|| -> Result<(), String> {
-            let mut file = std::fs::File::create(&tmp_path)
-                .map_err(|error| format!("{}: {error}", tmp_path.display()))?;
-            file.write_all(text.as_bytes())
-                .map_err(|error| format!("{}: {error}", tmp_path.display()))?;
-            file.sync_all()
-                .map_err(|error| format!("{}: {error}", tmp_path.display()))?;
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(error);
-        }
+        let mut tmp_guard = win_helpers::TempFileGuard::new(tmp_path.clone());
+        win_helpers::write_file_synced(&tmp_path, text.as_bytes())
+            .map_err(|error| format!("{}: {error}", tmp_path.display()))?;
 
         let bak_path = backup_file_path(&self.file);
         if self.file.exists() && read_settings_map(&self.file).is_some() {
             let _ = std::fs::copy(&self.file, &bak_path);
         }
 
-        let wide_tmp = path_to_wide(&tmp_path);
-        let wide_dst = path_to_wide(&self.file);
-        // SAFETY: `wide_tmp` and `wide_dst` are valid NUL-terminated UTF-16 paths
-        // that remain live for the duration of `MoveFileExW`.
-        let move_res = unsafe {
-            MoveFileExW(
-                PCWSTR(wide_tmp.as_ptr()),
-                PCWSTR(wide_dst.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if let Err(error) = move_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("{}: {error}", self.file.display()));
-        }
+        win_helpers::replace_file_atomic(&tmp_path, &self.file)
+            .map_err(|error| format!("{}: {error}", self.file.display()))?;
+        tmp_guard.dismiss();
 
         if !bak_path.exists() {
             let _ = std::fs::copy(&self.file, &bak_path);

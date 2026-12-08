@@ -13,93 +13,50 @@ use crate::launcher::{
 use crate::tools::OcrPreviewState;
 use crate::win_settings::WIN_SETTING_SECTION;
 
-/// Stable action identifiers dispatched by the `Ctrl+K` Action Panel.
 pub mod id {
-    pub const OPEN: &str = "open";
-    pub const RUN_ADMIN: &str = "run_admin";
-    pub const REVEAL: &str = "reveal";
-    pub const OPEN_TERMINAL: &str = "open_terminal";
-    pub const COPY_PATH: &str = "copy_path";
-    pub const COPY_FILE: &str = "copy_file";
-    pub const PROPERTIES: &str = "properties";
-    pub const TOGGLE_PIN: &str = "toggle_pin";
-    pub const RECYCLE: &str = "recycle";
-
-    pub const CALC_COPY_ANSWER: &str = "calc_copy_answer";
-    pub const CALC_COPY_EXPR: &str = "calc_copy_expr";
-    pub const CALC_SWAP_UNITS: &str = "calc_swap_units";
-    pub const CALC_PUT_IN_SEARCH: &str = "calc_put_in_search";
-    pub const CALC_OPEN_HISTORY: &str = "calc_open_history";
-    pub const CALC_REFRESH_FX: &str = "calc_refresh_fx";
-
-    pub const CLIP_PASTE: &str = "clip_paste";
-    pub const CLIP_COPY: &str = "clip_copy";
-    pub const CLIP_COPY_PLAIN: &str = "clip_copy_plain";
-    pub const CLIP_EDIT: &str = "clip.edit";
-    pub const CLIP_TOGGLE_PIN: &str = "clip_toggle_pin";
-    pub const CLIP_CYCLE_FILTER: &str = "clip_cycle_filter";
-    pub const CLIP_QUEUE_ADD: &str = "clip_queue_add";
-    pub const CLIP_QUEUE_PASTE_NEXT: &str = "clip_queue_paste_next";
-    pub const CLIP_QUEUE_CLEAR: &str = "clip_queue_clear";
-    pub const CLIP_OCR: &str = "clip.ocr";
-    pub const CLIP_TRANSLATE_IMAGE: &str = "clip.translate_image";
-    pub const CLIP_DELETE: &str = "clip_delete";
-    pub const CLIP_CLEAR_UNPINNED: &str = "clip_clear_unpinned";
-
-    pub const SET_HOTKEY: &str = "set_hotkey";
-    pub const CLEAR_HOTKEY: &str = "clear_hotkey";
-    pub const SET_ALIAS: &str = "set_alias";
-    pub const CLEAR_ALIAS: &str = "clear_alias";
-
-    pub const SNIPPET_PASTE: &str = "snippet_paste";
-    pub const SNIPPET_COPY: &str = "snippet_copy";
-    pub const SNIPPET_COPY_RAW: &str = "snippet_copy_raw";
-    pub const SNIPPET_CREATE: &str = "snippet_create";
-    pub const SNIPPET_DELETE: &str = "snippet_delete";
-
-    pub const QL_OPEN: &str = "ql_open";
-    pub const QL_FILL_ARGS: &str = "ql_fill_args";
-    pub const QL_COPY_URL: &str = "ql_copy_url";
-    pub const QL_CREATE: &str = "ql_create";
-    pub const QL_DELETE: &str = "ql_delete";
-
-    pub const WS_OPEN: &str = "ws_open";
-    pub const WS_COPY_URI: &str = "ws_copy_uri";
-
-    pub const NOTE_COPY: &str = "note_copy";
-    pub const NOTE_OPEN_FILE: &str = "note_open_file";
-    pub const NOTE_REVEAL: &str = "note_reveal";
-    pub const NOTE_CREATE: &str = "note_create";
-    pub const NOTE_DELETE: &str = "note_delete";
-
-    pub const CALCHIST_COPY: &str = "calchist_copy";
-    pub const CALCHIST_PASTE: &str = "calchist_paste";
-    pub const CALCHIST_COPY_EXPR: &str = "calchist_copy_expr";
-    pub const CALCHIST_USE_IN_LAUNCHER: &str = "calchist_use_in_launcher";
-    pub const CALCHIST_DELETE: &str = "calchist_delete";
-
-    pub const RUN_PRIMARY: &str = "run_primary";
-    pub const COPY_TEXT: &str = "copy_text";
-    pub const TOGGLE_DETAIL: &str = "toggle_detail";
-    pub const EMOJI_PASTE: &str = "emoji_paste";
-    pub const EMOJI_COPY: &str = "emoji_copy";
-    pub const EMOJI_COPY_NAME: &str = "emoji_copy_name";
-    pub const EMOJI_TOGGLE_PIN: &str = "emoji_toggle_pin";
-
-    pub const COLOR_COPY_DEFAULT: &str = "color.copy.default";
-    pub const COLOR_COPY_HEX: &str = "color.copy.hex";
-    pub const COLOR_COPY_RGB: &str = "color.copy.rgb";
-    pub const COLOR_COPY_HSL: &str = "color.copy.hsl";
-    pub const COLOR_COPY_OKLCH: &str = "color.copy.oklch";
-    pub const COLOR_PICK_NEW: &str = "color.pick.new";
-    pub const COLOR_TOGGLE_PIN: &str = "color.toggle.pin";
-    pub const COLOR_DELETE: &str = "color.delete";
-    pub const COLOR_CLEAR_UNPINNED: &str = "color.clear.unpinned";
-
-    pub const OCR_COPY: &str = "ocr.copy";
-    pub const OCR_TOGGLE_MODE: &str = "ocr.toggle.mode";
-    pub const OCR_CAPTURE_AGAIN: &str = "ocr.capture.again";
+    macro_rules! ids {
+        ($($name:ident = $val:literal;)*) => { $(pub const $name: &str = $val;)* };
+    }
+    ids! {
+        OPEN = "open"; RUN_ADMIN = "run_admin"; REVEAL = "reveal";
+        OPEN_TERMINAL = "open_terminal"; COPY_PATH = "copy_path"; COPY_FILE = "copy_file";
+        PROPERTIES = "properties"; TOGGLE_PIN = "toggle_pin"; RECYCLE = "recycle";
+        CALC_COPY_ANSWER = "calc_copy_answer"; CALC_COPY_EXPR = "calc_copy_expr";
+        CALC_SWAP_UNITS = "calc_swap_units"; CALC_PUT_IN_SEARCH = "calc_put_in_search";
+        CALC_OPEN_HISTORY = "calc_open_history"; CALC_REFRESH_FX = "calc_refresh_fx";
+        CLIP_PASTE = "clip_paste"; CLIP_COPY = "clip_copy"; CLIP_COPY_PLAIN = "clip_copy_plain";
+        CLIP_EDIT = "clip.edit"; CLIP_TOGGLE_PIN = "clip_toggle_pin";
+        CLIP_CYCLE_FILTER = "clip_cycle_filter"; CLIP_QUEUE_ADD = "clip_queue_add";
+        CLIP_QUEUE_PASTE_NEXT = "clip_queue_paste_next"; CLIP_QUEUE_CLEAR = "clip_queue_clear";
+        CLIP_OCR = "clip.ocr"; CLIP_TRANSLATE_IMAGE = "clip.translate_image";
+        CLIP_DELETE = "clip_delete"; CLIP_CLEAR_UNPINNED = "clip_clear_unpinned";
+        SET_HOTKEY = "set_hotkey"; CLEAR_HOTKEY = "clear_hotkey";
+        SET_ALIAS = "set_alias"; CLEAR_ALIAS = "clear_alias";
+        SNIPPET_PASTE = "snippet_paste"; SNIPPET_COPY = "snippet_copy";
+        SNIPPET_COPY_RAW = "snippet_copy_raw"; SNIPPET_CREATE = "snippet_create";
+        SNIPPET_DELETE = "snippet_delete";
+        QL_OPEN = "ql_open"; QL_FILL_ARGS = "ql_fill_args"; QL_COPY_URL = "ql_copy_url";
+        QL_CREATE = "ql_create"; QL_DELETE = "ql_delete";
+        WS_OPEN = "ws_open"; WS_COPY_URI = "ws_copy_uri";
+        NOTE_COPY = "note_copy"; NOTE_OPEN_FILE = "note_open_file"; NOTE_REVEAL = "note_reveal";
+        NOTE_CREATE = "note_create"; NOTE_DELETE = "note_delete";
+        CALCHIST_COPY = "calchist_copy"; CALCHIST_PASTE = "calchist_paste";
+        CALCHIST_COPY_EXPR = "calchist_copy_expr";
+        CALCHIST_USE_IN_LAUNCHER = "calchist_use_in_launcher"; CALCHIST_DELETE = "calchist_delete";
+        RUN_PRIMARY = "run_primary"; COPY_TEXT = "copy_text"; TOGGLE_DETAIL = "toggle_detail";
+        EMOJI_PASTE = "emoji_paste"; EMOJI_COPY = "emoji_copy";
+        EMOJI_COPY_NAME = "emoji_copy_name"; EMOJI_TOGGLE_PIN = "emoji_toggle_pin";
+        COLOR_COPY_DEFAULT = "color.copy.default"; COLOR_COPY_HEX = "color.copy.hex";
+        COLOR_COPY_RGB = "color.copy.rgb"; COLOR_COPY_HSL = "color.copy.hsl";
+        COLOR_COPY_OKLCH = "color.copy.oklch"; COLOR_PICK_NEW = "color.pick.new";
+        COLOR_TOGGLE_PIN = "color.toggle.pin"; COLOR_DELETE = "color.delete";
+        COLOR_CLEAR_UNPINNED = "color.clear.unpinned";
+        OCR_COPY = "ocr.copy"; OCR_TOGGLE_MODE = "ocr.toggle.mode";
+        OCR_CAPTURE_AGAIN = "ocr.capture.again";
+    }
 }
+
+use id::*;
 
 fn build_menu(title: impl Into<String>, items: Vec<ActionMenuItem>) -> ActionMenuModel {
     ActionMenuModel {
@@ -119,7 +76,23 @@ fn non_empty_title(primary: &str, fallback: &str) -> String {
     }
 }
 
-/// Metadata describing contextual launcher row capabilities for the Action Panel.
+fn mi(id: &str, title: impl Into<String>, section: &str, glyph: &str, sc: &str) -> ActionMenuItem {
+    let m = ActionMenuItem::new(id, title, section).with_glyph(glyph);
+    if sc.is_empty() {
+        m
+    } else {
+        m.with_shortcut(sc)
+    }
+}
+
+fn dmi(id: &str, title: &str, section: &str, glyph: &str, sc: &str) -> ActionMenuItem {
+    mi(id, title, section, glyph, sc).destructive()
+}
+
+fn toggle_detail_item() -> ActionMenuItem {
+    mi(TOGGLE_DETAIL, "Toggle Preview Pane", "View", "◧", "Ctrl+I")
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LauncherActionMeta {
     pub is_favorite: bool,
@@ -129,496 +102,308 @@ pub struct LauncherActionMeta {
 }
 
 fn push_shortcut_actions(items: &mut Vec<ActionMenuItem>, has_hotkey: bool, has_alias: bool) {
-    let hotkey_label = if has_hotkey {
+    let hk_label = if has_hotkey {
         "Change Hotkey"
     } else {
         "Assign Hotkey"
     };
-    items.push(ActionMenuItem::new(id::SET_HOTKEY, hotkey_label, "Shortcuts").with_glyph("⌨"));
+    items.push(mi(SET_HOTKEY, hk_label, "Shortcuts", "⌨", ""));
     if has_hotkey {
-        items.push(
-            ActionMenuItem::new(id::CLEAR_HOTKEY, "Clear Hotkey", "Shortcuts").with_glyph("✕"),
-        );
+        items.push(mi(CLEAR_HOTKEY, "Clear Hotkey", "Shortcuts", "✕", ""));
     }
     let alias_label = if has_alias {
         "Change Alias"
     } else {
         "Set Alias"
     };
-    items.push(ActionMenuItem::new(id::SET_ALIAS, alias_label, "Shortcuts").with_glyph("⌘"));
+    items.push(mi(SET_ALIAS, alias_label, "Shortcuts", "⌘", ""));
     if has_alias {
-        items
-            .push(ActionMenuItem::new(id::CLEAR_ALIAS, "Clear Alias", "Shortcuts").with_glyph("✕"));
+        items.push(mi(CLEAR_ALIAS, "Clear Alias", "Shortcuts", "✕", ""));
     }
 }
 
-/// Build the context-sensitive Action Panel for a row in the main Launcher.
+macro_rules! items {
+    ($($id:ident, $title:expr, $sec:literal, $glyph:expr $(, $sc:literal)? $(=> $dest:ident)?);* $(;)?) => {
+        vec![$(items!(@one $id, $title, $sec, $glyph $(, $sc)? $(=> $dest)?)),*]
+    };
+    (@one $id:ident, $title:expr, $sec:literal, $glyph:expr) => {
+        mi($id, $title, $sec, $glyph, "")
+    };
+    (@one $id:ident, $title:expr, $sec:literal, $glyph:expr, $sc:literal) => {
+        mi($id, $title, $sec, $glyph, $sc)
+    };
+    (@one $id:ident, $title:expr, $sec:literal, $glyph:expr, $sc:literal => danger) => {
+        dmi($id, $title, $sec, $glyph, $sc)
+    };
+}
+
+fn snippet_menu(title: String, in_screen: bool, has_hk: bool, has_alias: bool) -> ActionMenuModel {
+    let mut list = items! {
+        SNIPPET_PASTE, "Paste Snippet", "Primary", "↳", "↵";
+        SNIPPET_COPY, "Copy Expanded", "Copy", "⧉", "Ctrl+↵";
+        SNIPPET_COPY_RAW, "Copy Template", "Copy", "≡", "Alt+C";
+    };
+    if in_screen {
+        list.push(mi(SNIPPET_CREATE, "Create New Snippet", "Manage", "+", ""));
+        list.push(toggle_detail_item());
+    }
+    push_shortcut_actions(&mut list, has_hk, has_alias);
+    list.push(dmi(
+        SNIPPET_DELETE,
+        "Delete Snippet",
+        "Danger",
+        "✕",
+        "Ctrl+D",
+    ));
+    build_menu(title, list)
+}
+
+fn quicklink_menu(
+    title: String,
+    needs_args: bool,
+    in_screen: bool,
+    has_hk: bool,
+    has_alias: bool,
+) -> ActionMenuModel {
+    let mut list = vec![mi(QL_OPEN, "Open Quicklink", "Primary", "↗", "↵")];
+    if needs_args {
+        list.push(mi(QL_FILL_ARGS, "Fill Arguments", "Primary", "✎", "Tab"));
+    }
+    list.push(mi(QL_COPY_URL, "Copy URL", "Copy", "⧉", "Alt+C"));
+    if in_screen {
+        list.push(mi(QL_CREATE, "Create New Quicklink", "Manage", "+", ""));
+        list.push(toggle_detail_item());
+    } else {
+        push_shortcut_actions(&mut list, has_hk, has_alias);
+    }
+    list.push(dmi(QL_DELETE, "Delete Quicklink", "Danger", "✕", "Ctrl+D"));
+    build_menu(title, list)
+}
+
 pub fn for_launcher_row(row: &ResultRow, query: &str, meta: LauncherActionMeta) -> ActionMenuModel {
     let title = non_empty_title(&row.name, &row.kind);
     match row.kind.as_str() {
         "Applications" => {
-            let (pin_label, pin_glyph) = if meta.is_favorite {
+            let (pin_lbl, pin_g) = if meta.is_favorite {
                 ("Unpin Favorite", "★")
             } else {
                 ("Pin Favorite", "☆")
             };
-            let mut items = vec![
-                ActionMenuItem::new(id::OPEN, "Open", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("↗"),
-                ActionMenuItem::new(id::RUN_ADMIN, "Run as Administrator", "Primary")
-                    .with_shortcut("Alt+↵")
-                    .with_glyph("⚡"),
-                ActionMenuItem::new(id::REVEAL, "Open File Location", "File")
-                    .with_shortcut("Shift+↵")
-                    .with_glyph("▤"),
-                ActionMenuItem::new(id::OPEN_TERMINAL, "Open Parent in Terminal", "File")
-                    .with_glyph(">"),
-                ActionMenuItem::new(id::COPY_PATH, "Copy Path", "File")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
-                ActionMenuItem::new(id::PROPERTIES, "Properties", "File").with_glyph("ℹ"),
-                ActionMenuItem::new(id::TOGGLE_PIN, pin_label, "Organize")
-                    .with_shortcut("Ctrl+P")
-                    .with_glyph(pin_glyph),
-            ];
-            push_shortcut_actions(&mut items, meta.has_hotkey, meta.has_alias);
-            build_menu(title, items)
+            let mut list = items! {
+                OPEN, "Open", "Primary", "↗", "↵";
+                RUN_ADMIN, "Run as Administrator", "Primary", "⚡", "Alt+↵";
+                REVEAL, "Open File Location", "File", "▤", "Shift+↵";
+                OPEN_TERMINAL, "Open Parent in Terminal", "File", ">";
+                COPY_PATH, "Copy Path", "File", "⧉", "Alt+C";
+                PROPERTIES, "Properties", "File", "ℹ";
+                TOGGLE_PIN, pin_lbl, "Organize", pin_g, "Ctrl+P";
+            };
+            push_shortcut_actions(&mut list, meta.has_hotkey, meta.has_alias);
+            build_menu(title, list)
         }
         FILE_SECTION => for_file_row(row),
         CALCULATOR_SECTION => {
-            let mut items = vec![
-                ActionMenuItem::new(id::CALC_COPY_ANSWER, "Copy Answer", "Calculator")
-                    .with_shortcut("↵")
-                    .with_glyph("⧉"),
-                ActionMenuItem::new(id::CALC_COPY_EXPR, "Copy Expression", "Calculator")
-                    .with_shortcut("Ctrl+↵")
-                    .with_glyph("≡"),
-            ];
+            let mut list = items! {
+                CALC_COPY_ANSWER, "Copy Answer", "Calculator", "⧉", "↵";
+                CALC_COPY_EXPR, "Copy Expression", "Calculator", "≡", "Ctrl+↵";
+            };
             if tc_calc::swap_units_query(query).is_some() {
-                items.push(
-                    ActionMenuItem::new(id::CALC_SWAP_UNITS, "Swap Units", "Calculator")
-                        .with_shortcut("Ctrl+Shift+S")
-                        .with_glyph("⇄"),
-                );
-            }
-            items.push(
-                ActionMenuItem::new(
-                    id::CALC_PUT_IN_SEARCH,
-                    "Put Answer in Search Bar",
+                list.push(mi(
+                    CALC_SWAP_UNITS,
+                    "Swap Units",
                     "Calculator",
-                )
-                .with_shortcut("Tab")
-                .with_glyph("↰"),
-            );
-            items.push(
-                ActionMenuItem::new(id::CALC_OPEN_HISTORY, "Open Calculator History", "Tools")
-                    .with_glyph("◷"),
-            );
-            items.push(
-                ActionMenuItem::new(id::CALC_REFRESH_FX, "Refresh Exchange Rates", "Tools")
-                    .with_shortcut("Ctrl+R")
-                    .with_glyph("↻"),
-            );
-            build_menu(title, items)
-        }
-        "Snippets" => {
-            let mut items = vec![
-                ActionMenuItem::new(id::SNIPPET_PASTE, "Paste Snippet", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("↳"),
-                ActionMenuItem::new(id::SNIPPET_COPY, "Copy Expanded", "Copy")
-                    .with_shortcut("Ctrl+↵")
-                    .with_glyph("⧉"),
-                ActionMenuItem::new(id::SNIPPET_COPY_RAW, "Copy Template", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("≡"),
-            ];
-            push_shortcut_actions(&mut items, meta.has_hotkey, meta.has_alias);
-            items.push(
-                ActionMenuItem::new(id::SNIPPET_DELETE, "Delete Snippet", "Danger")
-                    .with_shortcut("Ctrl+D")
-                    .with_glyph("✕")
-                    .destructive(),
-            );
-            build_menu(title, items)
-        }
-        "Quicklinks" => {
-            let mut items = vec![
-                ActionMenuItem::new(id::QL_OPEN, "Open Quicklink", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("↗"),
-            ];
-            if meta.quicklink_needs_args {
-                items.push(
-                    ActionMenuItem::new(id::QL_FILL_ARGS, "Fill Arguments", "Primary")
-                        .with_shortcut("Tab")
-                        .with_glyph("✎"),
-                );
+                    "⇄",
+                    "Ctrl+Shift+S",
+                ));
             }
-            items.push(
-                ActionMenuItem::new(id::QL_COPY_URL, "Copy URL", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
-            );
-            push_shortcut_actions(&mut items, meta.has_hotkey, meta.has_alias);
-            items.push(
-                ActionMenuItem::new(id::QL_DELETE, "Delete Quicklink", "Danger")
-                    .with_shortcut("Ctrl+D")
-                    .with_glyph("✕")
-                    .destructive(),
-            );
-            build_menu(title, items)
+            list.extend(items! {
+                CALC_PUT_IN_SEARCH, "Put Answer in Search Bar", "Calculator", "↰", "Tab";
+                CALC_OPEN_HISTORY, "Open Calculator History", "Tools", "◷";
+                CALC_REFRESH_FX, "Refresh Exchange Rates", "Tools", "↻", "Ctrl+R";
+            });
+            build_menu(title, list)
         }
-        WIN_SETTING_SECTION => {
-            let mut items = vec![
-                ActionMenuItem::new(id::WS_OPEN, "Open Setting", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("⚙"),
-                ActionMenuItem::new(id::WS_COPY_URI, "Copy URI", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
+        "Snippets" => snippet_menu(title, false, meta.has_hotkey, meta.has_alias),
+        "Quicklinks" => quicklink_menu(
+            title,
+            meta.quicklink_needs_args,
+            false,
+            meta.has_hotkey,
+            meta.has_alias,
+        ),
+        WIN_SETTING_SECTION
+        | WINDOW_COMMAND_SECTION
+        | SYSTEM_ACTION_SECTION
+        | COMMAND_SECTION
+        | CUSTOM_COMMAND_SECTION => {
+            let (p_id, p_lbl, p_g, c_id, c_lbl) = match row.kind.as_str() {
+                WIN_SETTING_SECTION => (WS_OPEN, "Open Setting", "⚙", WS_COPY_URI, "Copy URI"),
+                WINDOW_COMMAND_SECTION => (
+                    RUN_PRIMARY,
+                    "Apply Window Layout",
+                    "⊞",
+                    COPY_TEXT,
+                    "Copy Command Name",
+                ),
+                SYSTEM_ACTION_SECTION => (
+                    RUN_PRIMARY,
+                    "Run System Action",
+                    "⚡",
+                    COPY_TEXT,
+                    "Copy Action Name",
+                ),
+                _ => (RUN_PRIMARY, "Run Command", "›", COPY_TEXT, "Copy Name"),
+            };
+            let mut list = vec![
+                mi(p_id, p_lbl, "Primary", p_g, "↵"),
+                mi(c_id, c_lbl, "Copy", "⧉", "Alt+C"),
             ];
-            push_shortcut_actions(&mut items, meta.has_hotkey, meta.has_alias);
-            build_menu(title, items)
-        }
-        WINDOW_COMMAND_SECTION => {
-            let mut items = vec![
-                ActionMenuItem::new(id::RUN_PRIMARY, "Apply Window Layout", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("⊞"),
-                ActionMenuItem::new(id::COPY_TEXT, "Copy Command Name", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
-            ];
-            push_shortcut_actions(&mut items, meta.has_hotkey, meta.has_alias);
-            build_menu(title, items)
-        }
-        SYSTEM_ACTION_SECTION => {
-            let mut items = vec![
-                ActionMenuItem::new(id::RUN_PRIMARY, "Run System Action", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("⚡"),
-                ActionMenuItem::new(id::COPY_TEXT, "Copy Action Name", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
-            ];
-            push_shortcut_actions(&mut items, meta.has_hotkey, meta.has_alias);
-            build_menu(title, items)
-        }
-        COMMAND_SECTION | CUSTOM_COMMAND_SECTION => {
-            let mut items = vec![
-                ActionMenuItem::new(id::RUN_PRIMARY, "Run Command", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("›"),
-                ActionMenuItem::new(id::COPY_TEXT, "Copy Name", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
-            ];
-            push_shortcut_actions(&mut items, meta.has_hotkey, meta.has_alias);
-            build_menu(title, items)
+            push_shortcut_actions(&mut list, meta.has_hotkey, meta.has_alias);
+            build_menu(title, list)
         }
         _ if row.id.starts_with(crate::screens::FALLBACK_URL_PREFIX) => build_menu(
             title,
-            vec![
-                ActionMenuItem::new(id::OPEN, "Open in Browser", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("↗"),
-                ActionMenuItem::new(id::QL_COPY_URL, "Copy URL", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
-            ],
+            items! { OPEN, "Open in Browser", "Primary", "↗", "↵"; QL_COPY_URL, "Copy URL", "Copy", "⧉", "Alt+C" },
         ),
         _ if row.id.starts_with(crate::screens::FALLBACK_CMD_PREFIX) => build_menu(
             title,
-            vec![
-                ActionMenuItem::new(id::RUN_PRIMARY, "Run with Query", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("›"),
-                ActionMenuItem::new(id::COPY_TEXT, "Copy Query", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
-            ],
+            items! { RUN_PRIMARY, "Run with Query", "Primary", "›", "↵"; COPY_TEXT, "Copy Query", "Copy", "⧉", "Alt+C" },
         ),
         _ => build_menu(
             title,
-            vec![
-                ActionMenuItem::new(id::RUN_PRIMARY, "Open", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("↗"),
-                ActionMenuItem::new(id::COPY_TEXT, "Copy Name", "Copy")
-                    .with_shortcut("Alt+C")
-                    .with_glyph("⧉"),
-            ],
+            items! { RUN_PRIMARY, "Open", "Primary", "↗", "↵"; COPY_TEXT, "Copy Name", "Copy", "⧉", "Alt+C" },
         ),
     }
 }
 
-/// Build the Action Panel for a file or folder row (Launcher or File Search screen).
 pub fn for_file_row(row: &ResultRow) -> ActionMenuModel {
-    let title = non_empty_title(&row.name, FILE_SECTION);
     build_menu(
-        title,
-        vec![
-            ActionMenuItem::new(id::OPEN, "Open", "Primary")
-                .with_shortcut("↵")
-                .with_glyph("↗"),
-            ActionMenuItem::new(id::REVEAL, "Show in Explorer", "File")
-                .with_shortcut("Shift+↵")
-                .with_glyph("▤"),
-            ActionMenuItem::new(id::OPEN_TERMINAL, "Open in Terminal", "File").with_glyph(">"),
-            ActionMenuItem::new(id::COPY_PATH, "Copy Path", "Copy")
-                .with_shortcut("Alt+C")
-                .with_glyph("⧉"),
-            ActionMenuItem::new(id::COPY_FILE, "Copy File to Clipboard", "Copy").with_glyph("◫"),
-            ActionMenuItem::new(id::PROPERTIES, "Properties", "File")
-                .with_shortcut("Alt+↵")
-                .with_glyph("ℹ"),
-            ActionMenuItem::new(id::TOGGLE_DETAIL, "Toggle Preview Pane", "View")
-                .with_shortcut("Ctrl+I")
-                .with_glyph("◧"),
-            ActionMenuItem::new(id::RECYCLE, "Move to Recycle Bin", "Danger")
-                .with_shortcut("Ctrl+D")
-                .with_glyph("✕")
-                .destructive(),
-        ],
+        non_empty_title(&row.name, FILE_SECTION),
+        items! {
+            OPEN, "Open", "Primary", "↗", "↵";
+            REVEAL, "Show in Explorer", "File", "▤", "Shift+↵";
+            OPEN_TERMINAL, "Open in Terminal", "File", ">";
+            COPY_PATH, "Copy Path", "Copy", "⧉", "Alt+C";
+            COPY_FILE, "Copy File to Clipboard", "Copy", "◫";
+            PROPERTIES, "Properties", "File", "ℹ", "Alt+↵";
+            TOGGLE_DETAIL, "Toggle Preview Pane", "View", "◧", "Ctrl+I";
+            RECYCLE, "Move to Recycle Bin", "Danger", "✕", "Ctrl+D" => danger;
+        },
     )
 }
 
-/// Build the Action Panel for a Clipboard History entry.
-pub fn for_clipboard_item(item: &ClipboardItem, queue_len: usize) -> ActionMenuModel {
-    let (pin_label, pin_glyph) = if item.is_pinned() {
+pub fn for_clipboard_item(clip: &ClipboardItem, queue_len: usize) -> ActionMenuModel {
+    let (pin_lbl, pin_g) = if clip.is_pinned() {
         ("Unpin Entry", "★")
     } else {
         ("Pin Entry", "☆")
     };
-    let paste_next_label = if queue_len > 0 {
+    let next_lbl = if queue_len > 0 {
         format!("Paste Next in Queue ({queue_len})")
     } else {
         "Paste Next in Queue".to_string()
     };
-    let mut items = vec![
-        ActionMenuItem::new(id::CLIP_PASTE, "Paste to Active App", "Primary")
-            .with_shortcut("↵")
-            .with_glyph("↳"),
-        ActionMenuItem::new(id::CLIP_COPY, "Copy to Clipboard", "Copy")
-            .with_shortcut("Ctrl+↵")
-            .with_glyph("⧉"),
-        ActionMenuItem::new(id::CLIP_COPY_PLAIN, "Copy Plain Text", "Copy")
-            .with_shortcut("Alt+C")
-            .with_glyph("≡"),
-    ];
-    if item.kind == ItemKind::Text {
-        items.push(
-            ActionMenuItem::new(id::CLIP_EDIT, "Edit Entry…", "Edit")
-                .with_shortcut("Ctrl+E")
-                .with_glyph("✎"),
-        );
+    let mut list = items! {
+        CLIP_PASTE, "Paste to Active App", "Primary", "↳", "↵";
+        CLIP_COPY, "Copy to Clipboard", "Copy", "⧉", "Ctrl+↵";
+        CLIP_COPY_PLAIN, "Copy Plain Text", "Copy", "≡", "Alt+C";
+    };
+    if clip.kind == ItemKind::Text {
+        list.push(mi(CLIP_EDIT, "Edit Entry…", "Edit", "✎", "Ctrl+E"));
     }
-    if item.kind == ItemKind::Image {
-        items.push(
-            ActionMenuItem::new(id::CLIP_OCR, "Extract Text / QR (OCR)", "Image")
-                .with_shortcut("Ctrl+Shift+O")
-                .with_glyph("⌖"),
-        );
-        items.push(
-            ActionMenuItem::new(id::CLIP_TRANSLATE_IMAGE, "Translate Image (Lens)", "Image")
-                .with_shortcut("Ctrl+Shift+T")
-                .with_glyph("🌐"),
-        );
+    if clip.kind == ItemKind::Image {
+        list.extend(items! {
+            CLIP_OCR, "Extract Text / QR (OCR)", "Image", "⌖", "Ctrl+Shift+O";
+            CLIP_TRANSLATE_IMAGE, "Translate Image (Lens)", "Image", "🌐", "Ctrl+Shift+T";
+        });
     }
-    items.extend([
-        ActionMenuItem::new(id::CLIP_TOGGLE_PIN, pin_label, "Organize")
-            .with_shortcut("Ctrl+P")
-            .with_glyph(pin_glyph),
-        ActionMenuItem::new(id::CLIP_CYCLE_FILTER, "Cycle Filter", "View")
-            .with_shortcut("Tab")
-            .with_glyph("⏷"),
-        ActionMenuItem::new(id::TOGGLE_DETAIL, "Toggle Preview Pane", "View")
-            .with_shortcut("Ctrl+I")
-            .with_glyph("◧"),
-        ActionMenuItem::new(id::CLIP_QUEUE_ADD, "Add to Paste Queue", "Paste Queue")
-            .with_glyph("+"),
-        ActionMenuItem::new(id::CLIP_QUEUE_PASTE_NEXT, paste_next_label, "Paste Queue")
-            .with_glyph("⏭"),
-    ]);
+    list.extend(items! {
+        CLIP_TOGGLE_PIN, pin_lbl, "Organize", pin_g, "Ctrl+P";
+        CLIP_CYCLE_FILTER, "Cycle Filter", "View", "⏷", "Tab";
+        TOGGLE_DETAIL, "Toggle Preview Pane", "View", "◧", "Ctrl+I";
+        CLIP_QUEUE_ADD, "Add to Paste Queue", "Paste Queue", "+";
+        CLIP_QUEUE_PASTE_NEXT, next_lbl, "Paste Queue", "⏭";
+    });
     if queue_len > 0 {
-        items.push(
-            ActionMenuItem::new(id::CLIP_QUEUE_CLEAR, "Clear Paste Queue", "Paste Queue")
-                .with_glyph("⊘")
-                .destructive(),
-        );
+        list.push(dmi(
+            CLIP_QUEUE_CLEAR,
+            "Clear Paste Queue",
+            "Paste Queue",
+            "⊘",
+            "",
+        ));
     }
-    items.push(
-        ActionMenuItem::new(id::CLIP_DELETE, "Delete Entry", "Danger")
-            .with_shortcut("Ctrl+D")
-            .with_glyph("✕")
-            .destructive(),
-    );
-    items.push(
-        ActionMenuItem::new(id::CLIP_CLEAR_UNPINNED, "Clear Unpinned History", "Danger")
-            .with_glyph("⊘")
-            .destructive(),
-    );
-    build_menu("Clipboard Entry", items)
+    list.extend(items! {
+        CLIP_DELETE, "Delete Entry", "Danger", "✕", "Ctrl+D" => danger;
+        CLIP_CLEAR_UNPINNED, "Clear Unpinned History", "Danger", "⊘", "" => danger;
+    });
+    build_menu("Clipboard Entry", list)
 }
 
-/// Build the Action Panel for a Snippet entry.
 pub fn for_snippet(
     record: &StoredSnippet,
     in_snippets_screen: bool,
     has_hotkey: bool,
     has_alias: bool,
 ) -> ActionMenuModel {
-    let title = non_empty_title(&record.snippet.name, "Snippet");
-    let mut items = vec![
-        ActionMenuItem::new(id::SNIPPET_PASTE, "Paste Snippet", "Primary")
-            .with_shortcut("↵")
-            .with_glyph("↳"),
-        ActionMenuItem::new(id::SNIPPET_COPY, "Copy Expanded", "Copy")
-            .with_shortcut("Ctrl+↵")
-            .with_glyph("⧉"),
-        ActionMenuItem::new(id::SNIPPET_COPY_RAW, "Copy Template", "Copy")
-            .with_shortcut("Alt+C")
-            .with_glyph("≡"),
-    ];
-    if in_snippets_screen {
-        items.push(
-            ActionMenuItem::new(id::SNIPPET_CREATE, "Create New Snippet", "Manage").with_glyph("+"),
-        );
-        items.push(
-            ActionMenuItem::new(id::TOGGLE_DETAIL, "Toggle Preview Pane", "View")
-                .with_shortcut("Ctrl+I")
-                .with_glyph("◧"),
-        );
-    }
-    push_shortcut_actions(&mut items, has_hotkey, has_alias);
-    items.push(
-        ActionMenuItem::new(id::SNIPPET_DELETE, "Delete Snippet", "Danger")
-            .with_shortcut("Ctrl+D")
-            .with_glyph("✕")
-            .destructive(),
-    );
-    build_menu(title, items)
+    snippet_menu(
+        non_empty_title(&record.snippet.name, "Snippet"),
+        in_snippets_screen,
+        has_hotkey,
+        has_alias,
+    )
 }
 
-/// Build the Action Panel for a Quicklink entry.
 pub fn for_quicklink(link: &Quicklink, in_quicklinks_screen: bool) -> ActionMenuModel {
-    let title = non_empty_title(&link.name, "Quicklink");
-    let mut items = vec![
-        ActionMenuItem::new(id::QL_OPEN, "Open Quicklink", "Primary")
-            .with_shortcut("↵")
-            .with_glyph("↗"),
-    ];
-    if link.needs_query() {
-        items.push(
-            ActionMenuItem::new(id::QL_FILL_ARGS, "Fill Arguments", "Primary")
-                .with_shortcut("Tab")
-                .with_glyph("✎"),
-        );
-    }
-    items.push(
-        ActionMenuItem::new(id::QL_COPY_URL, "Copy URL", "Copy")
-            .with_shortcut("Alt+C")
-            .with_glyph("⧉"),
-    );
-    if in_quicklinks_screen {
-        items.push(
-            ActionMenuItem::new(id::QL_CREATE, "Create New Quicklink", "Manage").with_glyph("+"),
-        );
-        items.push(
-            ActionMenuItem::new(id::TOGGLE_DETAIL, "Toggle Preview Pane", "View")
-                .with_shortcut("Ctrl+I")
-                .with_glyph("◧"),
-        );
-    }
-    items.push(
-        ActionMenuItem::new(id::QL_DELETE, "Delete Quicklink", "Danger")
-            .with_shortcut("Ctrl+D")
-            .with_glyph("✕")
-            .destructive(),
-    );
-    build_menu(title, items)
+    quicklink_menu(
+        non_empty_title(&link.name, "Quicklink"),
+        link.needs_query(),
+        in_quicklinks_screen,
+        false,
+        false,
+    )
 }
 
-/// Build the Action Panel for a Quick Note entry.
 pub fn for_note(note: &NoteItem) -> ActionMenuModel {
-    let title = non_empty_title(&note.title, "Note");
     build_menu(
-        title,
-        vec![
-            ActionMenuItem::new(id::NOTE_COPY, "Copy Note Text", "Primary")
-                .with_shortcut("↵")
-                .with_glyph("⧉"),
-            ActionMenuItem::new(id::NOTE_OPEN_FILE, "Open Markdown File", "File")
-                .with_shortcut("Ctrl+↵")
-                .with_glyph("↗"),
-            ActionMenuItem::new(id::NOTE_REVEAL, "Show in Explorer", "File")
-                .with_shortcut("Shift+↵")
-                .with_glyph("▤"),
-            ActionMenuItem::new(id::NOTE_CREATE, "Create New Note", "Manage").with_glyph("+"),
-            ActionMenuItem::new(id::TOGGLE_DETAIL, "Toggle Preview Pane", "View")
-                .with_shortcut("Ctrl+I")
-                .with_glyph("◧"),
-            ActionMenuItem::new(id::NOTE_DELETE, "Delete Note", "Danger")
-                .with_shortcut("Ctrl+D")
-                .with_glyph("✕")
-                .destructive(),
-        ],
+        non_empty_title(&note.title, "Note"),
+        items! {
+            NOTE_COPY, "Copy Note Text", "Primary", "⧉", "↵";
+            NOTE_OPEN_FILE, "Open Markdown File", "File", "↗", "Ctrl+↵";
+            NOTE_REVEAL, "Show in Explorer", "File", "▤", "Shift+↵";
+            NOTE_CREATE, "Create New Note", "Manage", "+";
+            TOGGLE_DETAIL, "Toggle Preview Pane", "View", "◧", "Ctrl+I";
+            NOTE_DELETE, "Delete Note", "Danger", "✕", "Ctrl+D" => danger;
+        },
     )
 }
 
-/// Build the Action Panel for a Calculator History entry.
 pub fn for_calc_history(entry: &CalcHistoryEntry) -> ActionMenuModel {
-    let title = non_empty_title(&entry.display, &entry.expression);
     build_menu(
-        title,
-        vec![
-            ActionMenuItem::new(id::CALCHIST_COPY, "Copy Answer", "Primary")
-                .with_shortcut("↵")
-                .with_glyph("⧉"),
-            ActionMenuItem::new(id::CALCHIST_PASTE, "Paste Answer", "Primary")
-                .with_shortcut("Ctrl+↵")
-                .with_glyph("↳"),
-            ActionMenuItem::new(id::CALCHIST_COPY_EXPR, "Copy Expression", "Copy")
-                .with_shortcut("Alt+C")
-                .with_glyph("≡"),
-            ActionMenuItem::new(
-                id::CALCHIST_USE_IN_LAUNCHER,
-                "Put Answer in Search Bar",
-                "Calculator",
-            )
-            .with_shortcut("Tab")
-            .with_glyph("↰"),
-            ActionMenuItem::new(id::TOGGLE_DETAIL, "Toggle Preview Pane", "View")
-                .with_shortcut("Ctrl+I")
-                .with_glyph("◧"),
-            ActionMenuItem::new(id::CALCHIST_DELETE, "Remove Entry", "Danger")
-                .with_shortcut("Ctrl+D")
-                .with_glyph("✕")
-                .destructive(),
-        ],
+        non_empty_title(&entry.display, &entry.expression),
+        items! {
+            CALCHIST_COPY, "Copy Answer", "Primary", "⧉", "↵";
+            CALCHIST_PASTE, "Paste Answer", "Primary", "↳", "Ctrl+↵";
+            CALCHIST_COPY_EXPR, "Copy Expression", "Copy", "≡", "Alt+C";
+            CALCHIST_USE_IN_LAUNCHER, "Put Answer in Search Bar", "Calculator", "↰", "Tab";
+            TOGGLE_DETAIL, "Toggle Preview Pane", "View", "◧", "Ctrl+I";
+            CALCHIST_DELETE, "Remove Entry", "Danger", "✕", "Ctrl+D" => danger;
+        },
     )
 }
 
-/// Build the Action Panel for a Switch Windows entry.
 pub fn for_window(title: &str) -> ActionMenuModel {
     build_menu(
         non_empty_title(title, "Window"),
-        vec![
-            ActionMenuItem::new(id::RUN_PRIMARY, "Focus Window", "Primary")
-                .with_shortcut("↵")
-                .with_glyph("↗"),
-            ActionMenuItem::new(id::COPY_TEXT, "Copy Window Title", "Copy")
-                .with_shortcut("Alt+C")
-                .with_glyph("⧉"),
-        ],
+        items! {
+            RUN_PRIMARY, "Focus Window", "Primary", "↗", "↵";
+            COPY_TEXT, "Copy Window Title", "Copy", "⧉", "Alt+C";
+        },
     )
 }
 
-/// Build the Action Panel for an Emoji Picker cell.
 pub fn for_emoji(glyph: &str, name: &str, pinned: bool) -> ActionMenuModel {
-    let (pin_label, pin_glyph) = if pinned {
+    let (pin_lbl, pin_g) = if pinned {
         ("Unpin Emoji", "★")
     } else {
         ("Pin Emoji", "☆")
@@ -631,24 +416,15 @@ pub fn for_emoji(glyph: &str, name: &str, pinned: bool) -> ActionMenuModel {
     };
     build_menu(
         title,
-        vec![
-            ActionMenuItem::new(id::EMOJI_PASTE, "Paste Emoji", "Primary")
-                .with_shortcut("↵")
-                .with_glyph("↳"),
-            ActionMenuItem::new(id::EMOJI_COPY, "Copy Emoji", "Copy")
-                .with_shortcut("Ctrl+↵")
-                .with_glyph("⧉"),
-            ActionMenuItem::new(id::EMOJI_COPY_NAME, "Copy Name", "Copy")
-                .with_shortcut("Alt+C")
-                .with_glyph("≡"),
-            ActionMenuItem::new(id::EMOJI_TOGGLE_PIN, pin_label, "Organize")
-                .with_shortcut("Ctrl+P")
-                .with_glyph(pin_glyph),
-        ],
+        items! {
+            EMOJI_PASTE, "Paste Emoji", "Primary", "↳", "↵";
+            EMOJI_COPY, "Copy Emoji", "Copy", "⧉", "Ctrl+↵";
+            EMOJI_COPY_NAME, "Copy Name", "Copy", "≡", "Alt+C";
+            EMOJI_TOGGLE_PIN, pin_lbl, "Organize", pin_g, "Ctrl+P";
+        },
     )
 }
 
-/// Build the Action Panel for the Color Inspector / Color Picker History screen.
 pub fn for_color_history(
     entry: Option<&ColorHistoryEntry>,
     default_format: PickerColorFormat,
@@ -656,70 +432,40 @@ pub fn for_color_history(
     let Some(entry) = entry else {
         return build_menu(
             "Color Inspector",
-            vec![
-                ActionMenuItem::new(id::COLOR_PICK_NEW, "Pick New Color", "Primary")
-                    .with_shortcut("↵")
-                    .with_glyph("⌖"),
-            ],
+            vec![mi(COLOR_PICK_NEW, "Pick New Color", "Primary", "⌖", "↵")],
         );
     };
-
-    let (pin_label, pin_glyph) = if entry.pinned {
+    let (pin_lbl, pin_g) = if entry.pinned {
         ("Unpin Color", "★")
     } else {
         ("Pin Color", "☆")
     };
-    let title = non_empty_title(&entry.hex, "Color");
     build_menu(
-        title,
-        vec![
-            ActionMenuItem::new(
-                id::COLOR_COPY_DEFAULT,
-                format!("Copy {}", default_format.label()),
-                "Primary",
-            )
-            .with_shortcut("↵")
-            .with_glyph("⧉"),
-            ActionMenuItem::new(id::COLOR_COPY_HEX, "Copy HEX", "Copy").with_glyph("#"),
-            ActionMenuItem::new(id::COLOR_COPY_RGB, "Copy RGB", "Copy").with_glyph("◉"),
-            ActionMenuItem::new(id::COLOR_COPY_HSL, "Copy HSL", "Copy").with_glyph("◐"),
-            ActionMenuItem::new(id::COLOR_COPY_OKLCH, "Copy OKLCH", "Copy").with_glyph("◈"),
-            ActionMenuItem::new(id::COLOR_PICK_NEW, "Pick New Color", "Color Picker")
-                .with_shortcut("Ctrl+Alt+X")
-                .with_glyph("⌖"),
-            ActionMenuItem::new(id::COLOR_TOGGLE_PIN, pin_label, "Organize")
-                .with_shortcut("Ctrl+P")
-                .with_glyph(pin_glyph),
-            ActionMenuItem::new(id::TOGGLE_DETAIL, "Toggle Preview Pane", "View")
-                .with_shortcut("Ctrl+I")
-                .with_glyph("◧"),
-            ActionMenuItem::new(id::COLOR_DELETE, "Delete Color", "Danger")
-                .with_shortcut("Ctrl+D")
-                .with_glyph("✕")
-                .destructive(),
-            ActionMenuItem::new(id::COLOR_CLEAR_UNPINNED, "Clear Unpinned Colors", "Danger")
-                .with_glyph("⊘")
-                .destructive(),
-        ],
+        non_empty_title(&entry.hex, "Color"),
+        items! {
+            COLOR_COPY_DEFAULT, format!("Copy {}", default_format.label()), "Primary", "⧉", "↵";
+            COLOR_COPY_HEX, "Copy HEX", "Copy", "#";
+            COLOR_COPY_RGB, "Copy RGB", "Copy", "◉";
+            COLOR_COPY_HSL, "Copy HSL", "Copy", "◐";
+            COLOR_COPY_OKLCH, "Copy OKLCH", "Copy", "◈";
+            COLOR_PICK_NEW, "Pick New Color", "Color Picker", "⌖", "Ctrl+Alt+X";
+            COLOR_TOGGLE_PIN, pin_lbl, "Organize", pin_g, "Ctrl+P";
+            TOGGLE_DETAIL, "Toggle Preview Pane", "View", "◧", "Ctrl+I";
+            COLOR_DELETE, "Delete Color", "Danger", "✕", "Ctrl+D" => danger;
+            COLOR_CLEAR_UNPINNED, "Clear Unpinned Colors", "Danger", "⊘", "" => danger;
+        },
     )
 }
 
-/// Build the Action Panel for the Screen OCR Preview screen.
 pub fn for_ocr_preview(state: &OcrPreviewState) -> ActionMenuModel {
-    let toggle_label = format!("Switch to {}", state.mode.toggle().label());
+    let toggle_lbl = format!("Switch to {}", state.mode.toggle().label());
     build_menu(
         format!("OCR Preview · {}", state.mode.label()),
-        vec![
-            ActionMenuItem::new(id::OCR_COPY, "Copy Extracted Text", "Primary")
-                .with_shortcut("↵")
-                .with_glyph("⧉"),
-            ActionMenuItem::new(id::OCR_TOGGLE_MODE, toggle_label, "Format")
-                .with_shortcut("Tab")
-                .with_glyph("⇄"),
-            ActionMenuItem::new(id::OCR_CAPTURE_AGAIN, "Capture Again", "OCR")
-                .with_shortcut("Ctrl+Alt+T")
-                .with_glyph("⌖"),
-        ],
+        items! {
+            OCR_COPY, "Copy Extracted Text", "Primary", "⧉", "↵";
+            OCR_TOGGLE_MODE, toggle_lbl, "Format", "⇄", "Tab";
+            OCR_CAPTURE_AGAIN, "Capture Again", "OCR", "⌖", "Ctrl+Alt+T";
+        },
     )
 }
 

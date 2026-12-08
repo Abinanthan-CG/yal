@@ -5,7 +5,6 @@
 //! shortcut work without resolving it to an executable first.
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
     SHFileOperationW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
@@ -13,24 +12,24 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::win_helpers::{to_wide, ComStaGuard};
+
+fn shell_execute(verb: PCWSTR, file: PCWSTR, args: PCWSTR, dir: PCWSTR) -> bool {
+    // SAFETY: Caller passes valid static or live NUL-terminated UTF-16 pointers.
+    let result = unsafe { ShellExecuteW(None, verb, file, args, dir, SW_SHOWNORMAL) };
+    result.0 as isize > 32
+}
+
 /// Open a program, Store app (`shell:AppsFolder\<AUMID>`), file, URL, or folder.
 pub fn open(target: &str) -> Result<(), String> {
+    let _com = ComStaGuard::init();
     let wide = to_wide(target);
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if com_ok {
-        unsafe { CoUninitialize() };
-    }
-    if result.0 as isize <= 32 {
+    if !shell_execute(
+        w!("open"),
+        PCWSTR(wide.as_ptr()),
+        PCWSTR::null(),
+        PCWSTR::null(),
+    ) {
         return Err(format!("Windows could not open `{target}`"));
     }
     Ok(())
@@ -38,22 +37,14 @@ pub fn open(target: &str) -> Result<(), String> {
 
 /// Show a file in File Explorer, with the file selected.
 pub fn reveal(target: &str) -> Result<(), String> {
+    let _com = ComStaGuard::init();
     let args = to_wide(&format!("/select,\"{target}\""));
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("explorer.exe"),
-            PCWSTR(args.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if com_ok {
-        unsafe { CoUninitialize() };
-    }
-    if result.0 as isize <= 32 {
+    if !shell_execute(
+        w!("open"),
+        w!("explorer.exe"),
+        PCWSTR(args.as_ptr()),
+        PCWSTR::null(),
+    ) {
         return Err(format!("Windows could not show `{target}`"));
     }
     Ok(())
@@ -61,22 +52,14 @@ pub fn reveal(target: &str) -> Result<(), String> {
 
 /// Launch an application or executable elevated (`runas` UAC prompt).
 pub fn run_as_admin(target: &str) -> Result<(), String> {
+    let _com = ComStaGuard::init();
     let wide = to_wide(target);
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if com_ok {
-        unsafe { CoUninitialize() };
-    }
-    if result.0 as isize <= 32 {
+    if !shell_execute(
+        w!("runas"),
+        PCWSTR(wide.as_ptr()),
+        PCWSTR::null(),
+        PCWSTR::null(),
+    ) {
         return Err(format!("Windows could not run `{target}` as administrator"));
     }
     Ok(())
@@ -84,8 +67,8 @@ pub fn run_as_admin(target: &str) -> Result<(), String> {
 
 /// Show the native Windows File/Folder Properties dialog (`properties` shell verb).
 pub fn show_properties(target: &str) -> Result<(), String> {
+    let _com = ComStaGuard::init();
     let wide = to_wide(target);
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_INVOKEIDLIST,
@@ -94,11 +77,7 @@ pub fn show_properties(target: &str) -> Result<(), String> {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    let ok = unsafe { ShellExecuteExW(&mut info) }.is_ok();
-    if com_ok {
-        unsafe { CoUninitialize() };
-    }
-    if !ok {
+    if unsafe { ShellExecuteExW(&mut info) }.is_err() {
         return Err(format!("Windows could not show properties for `{target}`"));
     }
     Ok(())
@@ -117,51 +96,30 @@ pub fn open_in_terminal(dir_or_file: &str) -> Result<(), String> {
     };
     let dir_str = dir.to_string_lossy();
     let wt_args = to_wide(&format!("-d \"{dir_str}\""));
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("wt.exe"),
-            PCWSTR(wt_args.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if res.0 as isize <= 32 {
-        let dir_wide = to_wide(&dir_str);
-        let fallback = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                w!("powershell.exe"),
-                w!("-NoExit"),
-                PCWSTR(dir_wide.as_ptr()),
-                SW_SHOWNORMAL,
-            )
-        };
-        if com_ok {
-            unsafe { CoUninitialize() };
-        }
-        if fallback.0 as isize <= 32 {
-            return Err(format!("could not open terminal in `{dir_str}`"));
-        }
+    let _com = ComStaGuard::init();
+    if shell_execute(
+        w!("open"),
+        w!("wt.exe"),
+        PCWSTR(wt_args.as_ptr()),
+        PCWSTR::null(),
+    ) {
         return Ok(());
     }
-    if com_ok {
-        unsafe { CoUninitialize() };
+    let dir_wide = to_wide(&dir_str);
+    if !shell_execute(
+        w!("open"),
+        w!("powershell.exe"),
+        w!("-NoExit"),
+        PCWSTR(dir_wide.as_ptr()),
+    ) {
+        return Err(format!("could not open terminal in `{dir_str}`"));
     }
     Ok(())
 }
 
 /// Move a file or a folder to the Recycle Bin.
-///
-/// Upstream's Trash is the Finder's; Windows' is the Recycle Bin, and a file
-/// in it can be put back. The `FOF_ALLOWUNDO` flag is what asks for that:
-/// without it the shell would delete the thing outright.
 pub fn recycle(target: &str) -> Result<(), String> {
-    // The list of paths the shell works on ends with two nulls, so the list
-    // itself is closed.
+    // The list of paths the shell works on ends with two nulls, so the list itself is closed.
     let mut paths = to_wide(target);
     paths.push(0);
     let mut operation = SHFILEOPSTRUCTW {
@@ -170,8 +128,7 @@ pub fn recycle(target: &str) -> Result<(), String> {
         fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
         ..Default::default()
     };
-    // SAFETY: the struct is filled in, and the path list is null-terminated
-    // twice, which is what the shell expects.
+    // SAFETY: `operation` is initialized and `paths` is double-NUL-terminated.
     let code = unsafe { SHFileOperationW(&mut operation) };
     if code != 0 {
         return Err(format!(
@@ -184,11 +141,6 @@ pub fn recycle(target: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// A string, wide and null-terminated.
-fn to_wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

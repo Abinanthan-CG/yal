@@ -7,6 +7,7 @@
 //! named CSS color expressions (`tomato at 50%`, `rebeccapurple as oklch`).
 //! Bare CSS color names alone return `None` so app search is never polluted.
 
+use crate::helpers::{parse_finite_f64, stack_lower};
 use crate::result::{CalcResult, Payload};
 
 /// Canonical internal color in sRGB (`0.0..=1.0` per channel, linear alpha).
@@ -80,58 +81,37 @@ impl ColorFormat {
             return None;
         }
         if !t.contains(char::is_whitespace) {
-            return Some(if t.eq_ignore_ascii_case("hex") {
-                Self::Hex
-            } else if t.eq_ignore_ascii_case("hexa") || t.eq_ignore_ascii_case("hex8") {
-                Self::HexAlpha
-            } else if t.eq_ignore_ascii_case("rgb") {
-                Self::Rgb
-            } else if t.eq_ignore_ascii_case("rgba") {
-                Self::Rgba
-            } else if t.eq_ignore_ascii_case("hsl") {
-                Self::Hsl
-            } else if t.eq_ignore_ascii_case("hsla") {
-                Self::Hsla
-            } else if t.eq_ignore_ascii_case("hwb") {
-                Self::Hwb
-            } else if t.eq_ignore_ascii_case("hsv") {
-                Self::Hsv
-            } else if t.eq_ignore_ascii_case("hsb") {
-                Self::Hsb
-            } else if t.eq_ignore_ascii_case("lab") || t.eq_ignore_ascii_case("cielab") {
-                Self::Lab
-            } else if t.eq_ignore_ascii_case("lch") || t.eq_ignore_ascii_case("cielch") {
-                Self::Lch
-            } else if t.eq_ignore_ascii_case("oklab") {
-                Self::Oklab
-            } else if t.eq_ignore_ascii_case("oklch") {
-                Self::Oklch
-            } else if t.eq_ignore_ascii_case("cmyk") {
-                Self::Cmyk
-            } else {
-                return None;
-            });
+            let lower = stack_lower::<12>(t)?;
+            return match_map!(lower.as_str();
+                "hex" => Self::Hex,
+                "hexa" | "hex8" => Self::HexAlpha,
+                "rgb" => Self::Rgb,
+                "rgba" => Self::Rgba,
+                "hsl" => Self::Hsl,
+                "hsla" => Self::Hsla,
+                "hwb" => Self::Hwb,
+                "hsv" => Self::Hsv,
+                "hsb" => Self::Hsb,
+                "lab" | "cielab" => Self::Lab,
+                "lch" | "cielch" => Self::Lch,
+                "oklab" => Self::Oklab,
+                "oklch" => Self::Oklch,
+                "cmyk" => Self::Cmyk,
+            );
         }
         let mut words = t.split_whitespace();
-        let w1 = words.next()?;
-        let w2 = words.next()?;
-        match words.next() {
-            None => {
-                if w1.eq_ignore_ascii_case("hex") && w2.eq_ignore_ascii_case("alpha") {
-                    Some(Self::HexAlpha)
-                } else {
-                    None
-                }
+        match (words.next(), words.next(), words.next(), words.next()) {
+            (Some(a), Some(b), None, None)
+                if a.eq_ignore_ascii_case("hex") && b.eq_ignore_ascii_case("alpha") =>
+            {
+                Some(Self::HexAlpha)
             }
-            Some(w3) if words.next().is_none() => {
-                if w1.eq_ignore_ascii_case("hex")
-                    && w2.eq_ignore_ascii_case("with")
-                    && w3.eq_ignore_ascii_case("alpha")
-                {
-                    Some(Self::HexAlpha)
-                } else {
-                    None
-                }
+            (Some(a), Some(b), Some(c), None)
+                if a.eq_ignore_ascii_case("hex")
+                    && b.eq_ignore_ascii_case("with")
+                    && c.eq_ignore_ascii_case("alpha") =>
+            {
+                Some(Self::HexAlpha)
             }
             _ => None,
         }
@@ -176,49 +156,41 @@ pub fn evaluate(query: &str) -> Option<CalcResult> {
     if let Some((lhs, target)) = split_target_format(trimmed) {
         let (color, source_label) = parse_color_expression(lhs, true)?;
         let formatted = format_color(color, target);
-        let swatch = color.to_u8();
-        let mut card = CalcResult::with_badges(
-            lhs.trim().to_string(),
-            source_label,
-            target.label(),
-            Payload::text(&formatted),
-        )
-        .with_color_swatch(swatch);
-        card.can_chain = false;
-        return Some(card);
+        return Some(
+            CalcResult::with_badges(
+                lhs.trim().to_string(),
+                source_label,
+                target.label(),
+                Payload::text(&formatted),
+            )
+            .with_color_swatch(color.to_u8())
+            .unchained(),
+        );
     }
 
     // 2. Direct preview without explicit conversion target.
     // Bare CSS color names alone (like "red" or "orange") are NOT matched.
     let (color, source_label) = parse_color_expression(trimmed, false)?;
     let swatch = color.to_u8();
-    let (display, default_target) = if source_label == "Hex" || source_label == "Hex (Alpha)" {
-        let target = if swatch[3] < 255 {
-            ColorFormat::Rgba
-        } else {
-            ColorFormat::Rgb
-        };
-        (format_color(color, target), target.label())
-    } else {
-        let target = if swatch[3] < 255 {
-            ColorFormat::HexAlpha
-        } else {
-            ColorFormat::Hex
-        };
-        (format_color(color, target), target.label())
+    let target = match (source_label, swatch[3] < 255) {
+        ("Hex" | "Hex (Alpha)", true) => ColorFormat::Rgba,
+        ("Hex" | "Hex (Alpha)", false) => ColorFormat::Rgb,
+        (_, true) => ColorFormat::HexAlpha,
+        (_, false) => ColorFormat::Hex,
     };
+    let display = format_color(color, target);
+    let target_badge = nearest_css_name(swatch[0], swatch[1], swatch[2]).unwrap_or(target.label());
 
-    let target_badge = nearest_css_name(swatch[0], swatch[1], swatch[2]).unwrap_or(default_target);
-
-    let mut card = CalcResult::with_badges(
-        trimmed.to_string(),
-        source_label,
-        target_badge,
-        Payload::text(&display),
+    Some(
+        CalcResult::with_badges(
+            trimmed.to_string(),
+            source_label,
+            target_badge,
+            Payload::text(&display),
+        )
+        .with_color_swatch(swatch)
+        .unchained(),
     )
-    .with_color_swatch(swatch);
-    card.can_chain = false;
-    Some(card)
 }
 
 #[inline]
@@ -228,22 +200,7 @@ fn has_color_target_or_alpha(s: &str) -> bool {
         return true;
     }
     // Check `<named_color> at <pct>%`
-    last_word.ends_with('%') || contains_ascii_ci(s, " at ")
-}
-
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if hb.len() < nb.len() {
-        return false;
-    }
-    for i in 0..=hb.len() - nb.len() {
-        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
-            return true;
-        }
-    }
-    false
+    last_word.ends_with('%') || rfind_ascii_ci(s, " at ").is_some()
 }
 
 fn split_target_format(input: &str) -> Option<(&str, ColorFormat)> {
@@ -431,251 +388,187 @@ fn parse_single_color(input: &str, allow_named: bool) -> Option<(Rgba, &'static 
 }
 
 fn parse_hex(hex: &str) -> Option<(Rgba, &'static str)> {
-    let bytes = hex.as_bytes();
-    if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+    if !hex.is_ascii() {
         return None;
     }
-    let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
-        let s = [hi, lo];
-        u8::from_str_radix(std::str::from_utf8(&s).ok()?, 16).ok()
-    };
-    let nibble = |ch: u8| -> Option<u8> {
-        let v = (ch as char).to_digit(16)? as u8;
-        Some(v * 17)
-    };
-    match bytes.len() {
-        3 => Some((
-            Rgba::from_u8(nibble(bytes[0])?, nibble(bytes[1])?, nibble(bytes[2])?, 255),
+    let b = hex.as_bytes();
+    let nib = |c: u8| -> Option<u8> { (c as char).to_digit(16).map(|v| v as u8) };
+    let byte = |hi: u8, lo: u8| -> Option<u8> { Some((nib(hi)? << 4) | nib(lo)?) };
+    let (r, g, bl, a, label) = match b.len() {
+        3 => (
+            nib(b[0])? * 17,
+            nib(b[1])? * 17,
+            nib(b[2])? * 17,
+            255,
             "Hex",
-        )),
-        4 => Some((
-            Rgba::from_u8(
-                nibble(bytes[0])?,
-                nibble(bytes[1])?,
-                nibble(bytes[2])?,
-                nibble(bytes[3])?,
-            ),
+        ),
+        4 => (
+            nib(b[0])? * 17,
+            nib(b[1])? * 17,
+            nib(b[2])? * 17,
+            nib(b[3])? * 17,
             "Hex (Alpha)",
-        )),
-        6 => Some((
-            Rgba::from_u8(
-                hex_byte(bytes[0], bytes[1])?,
-                hex_byte(bytes[2], bytes[3])?,
-                hex_byte(bytes[4], bytes[5])?,
-                255,
-            ),
+        ),
+        6 => (
+            byte(b[0], b[1])?,
+            byte(b[2], b[3])?,
+            byte(b[4], b[5])?,
+            255,
             "Hex",
-        )),
-        8 => Some((
-            Rgba::from_u8(
-                hex_byte(bytes[0], bytes[1])?,
-                hex_byte(bytes[2], bytes[3])?,
-                hex_byte(bytes[4], bytes[5])?,
-                hex_byte(bytes[6], bytes[7])?,
-            ),
+        ),
+        8 => (
+            byte(b[0], b[1])?,
+            byte(b[2], b[3])?,
+            byte(b[4], b[5])?,
+            byte(b[6], b[7])?,
             "Hex (Alpha)",
-        )),
-        _ => None,
-    }
+        ),
+        _ => return None,
+    };
+    Some((Rgba::from_u8(r, g, bl, a), label))
 }
 
 /// Split functional color arguments supporting both comma syntax
 /// `rgb(255, 99, 99, 0.5)` and CSS4 space/slash syntax `rgb(255 99 99 / 50%)`.
 fn split_func_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
-    if let Some((lhs, rhs)) = inner.split_once('/') {
-        let parts: Vec<&str> = lhs
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|t| !t.is_empty())
-            .collect();
-        let alpha = rhs.trim();
-        if alpha.is_empty() {
-            return None;
+    let (lhs, alpha) = match inner.split_once('/') {
+        Some((l, r)) => {
+            let a = r.trim();
+            if a.is_empty() {
+                return None;
+            }
+            (l, Some(a))
         }
-        return Some((parts, Some(alpha)));
-    }
-    let parts: Vec<&str> = inner
+        None => (inner, None),
+    };
+    let parts = lhs
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|t| !t.is_empty())
         .collect();
-    Some((parts, None))
+    Some((parts, alpha))
 }
 
 fn parse_function(func: &str, inner: &str) -> Option<(Rgba, &'static str)> {
     let (args, slash_alpha) = split_func_args(inner)?;
-    match func {
-        "rgb" | "rgba" => {
-            if args.len() != 3 && !(args.len() == 4 && slash_alpha.is_none()) {
-                return None;
-            }
-            let r = parse_rgb_channel(args[0])?;
-            let g = parse_rgb_channel(args[1])?;
-            let b = parse_rgb_channel(args[2])?;
-            let a = match slash_alpha.or_else(|| args.get(3).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let label = if func == "rgba" || a < 1.0 {
+    let arity = match func {
+        "cmyk" | "device-cmyk" => 4,
+        "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "hsv" | "hsb" | "lab" | "lch" | "oklab"
+        | "oklch" => 3,
+        _ => return None,
+    };
+    if args.len() != arity && !(args.len() == arity + 1 && slash_alpha.is_none()) {
+        return None;
+    }
+    let a = match slash_alpha.or_else(|| args.get(arity).copied()) {
+        Some(t) => parse_alpha(t)?,
+        None => 1.0,
+    };
+    let polar = |c_s: &str, h_s: &str| -> Option<(f64, f64)> {
+        let c = parse_finite_f64(c_s)?.max(0.0);
+        let rad = parse_angle_deg(h_s)?.to_radians();
+        Some((c * rad.cos(), c * rad.sin()))
+    };
+    let ((r, g, b), label) = match func {
+        "rgb" | "rgba" => (
+            (
+                parse_rgb_channel(args[0])?,
+                parse_rgb_channel(args[1])?,
+                parse_rgb_channel(args[2])?,
+            ),
+            if func == "rgba" || a < 1.0 {
                 "RGBA"
             } else {
                 "RGB"
-            };
-            Some((Rgba { r, g, b, a }.clamped(), label))
-        }
-        "hsl" | "hsla" => {
-            if args.len() != 3 && !(args.len() == 4 && slash_alpha.is_none()) {
-                return None;
-            }
-            let h = parse_angle_deg(args[0])?;
-            let s = parse_percent_or_unit(args[1])?;
-            let l = parse_percent_or_unit(args[2])?;
-            let a = match slash_alpha.or_else(|| args.get(3).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let (r, g, b) = hsl_to_srgb(h, s, l);
-            let label = if func == "hsla" || a < 1.0 {
+            },
+        ),
+        "hsl" | "hsla" => (
+            hsl_to_srgb(
+                parse_angle_deg(args[0])?,
+                parse_percent_or_unit(args[1])?,
+                parse_percent_or_unit(args[2])?,
+            ),
+            if func == "hsla" || a < 1.0 {
                 "HSLA"
             } else {
                 "HSL"
-            };
-            Some((Rgba { r, g, b, a }.clamped(), label))
-        }
-        "hwb" => {
-            if args.len() != 3 && !(args.len() == 4 && slash_alpha.is_none()) {
-                return None;
-            }
-            let h = parse_angle_deg(args[0])?;
-            let w = parse_percent_or_unit(args[1])?;
-            let bl = parse_percent_or_unit(args[2])?;
-            let a = match slash_alpha.or_else(|| args.get(3).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let (r, g, b) = hwb_to_srgb(h, w, bl);
-            Some((Rgba { r, g, b, a }.clamped(), "HWB"))
-        }
-        "hsv" | "hsb" => {
-            if args.len() != 3 && !(args.len() == 4 && slash_alpha.is_none()) {
-                return None;
-            }
-            let h = parse_angle_deg(args[0])?;
-            let s = parse_percent_or_unit(args[1])?;
-            let v = parse_percent_or_unit(args[2])?;
-            let a = match slash_alpha.or_else(|| args.get(3).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let (r, g, b) = hsv_to_srgb(h, s, v);
-            let label = if func == "hsb" { "HSB" } else { "HSV" };
-            Some((Rgba { r, g, b, a }.clamped(), label))
-        }
-        "lab" => {
-            if args.len() != 3 && !(args.len() == 4 && slash_alpha.is_none()) {
-                return None;
-            }
-            let l = parse_lab_l(args[0])?;
-            let a_ch = parse_number(args[1])?;
-            let b_ch = parse_number(args[2])?;
-            let alpha = match slash_alpha.or_else(|| args.get(3).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let (r, g, b) = lab_to_srgb(l, a_ch, b_ch);
-            Some((Rgba { r, g, b, a: alpha }.clamped(), "Lab"))
-        }
+            },
+        ),
+        "hwb" => (
+            hwb_to_srgb(
+                parse_angle_deg(args[0])?,
+                parse_percent_or_unit(args[1])?,
+                parse_percent_or_unit(args[2])?,
+            ),
+            "HWB",
+        ),
+        "hsv" | "hsb" => (
+            hsv_to_srgb(
+                parse_angle_deg(args[0])?,
+                parse_percent_or_unit(args[1])?,
+                parse_percent_or_unit(args[2])?,
+            ),
+            if func == "hsb" { "HSB" } else { "HSV" },
+        ),
+        "lab" => (
+            lab_to_srgb(
+                parse_lab_l(args[0])?,
+                parse_finite_f64(args[1])?,
+                parse_finite_f64(args[2])?,
+            ),
+            "Lab",
+        ),
         "lch" => {
-            if args.len() != 3 && !(args.len() == 4 && slash_alpha.is_none()) {
-                return None;
-            }
             let l = parse_lab_l(args[0])?;
-            let c = parse_number(args[1])?.max(0.0);
-            let h = parse_angle_deg(args[2])?;
-            let alpha = match slash_alpha.or_else(|| args.get(3).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let rad = h.to_radians();
-            let (r, g, b) = lab_to_srgb(l, c * rad.cos(), c * rad.sin());
-            Some((Rgba { r, g, b, a: alpha }.clamped(), "LCH"))
+            let (a_ch, b_ch) = polar(args[1], args[2])?;
+            (lab_to_srgb(l, a_ch, b_ch), "LCH")
         }
-        "oklab" => {
-            if args.len() != 3 && !(args.len() == 4 && slash_alpha.is_none()) {
-                return None;
-            }
-            let l = parse_percent_or_unit(args[0])?;
-            let a_ch = parse_number(args[1])?;
-            let b_ch = parse_number(args[2])?;
-            let alpha = match slash_alpha.or_else(|| args.get(3).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let (r, g, b) = oklab_to_srgb(l, a_ch, b_ch);
-            Some((Rgba { r, g, b, a: alpha }.clamped(), "OKLab"))
-        }
+        "oklab" => (
+            oklab_to_srgb(
+                parse_percent_or_unit(args[0])?,
+                parse_finite_f64(args[1])?,
+                parse_finite_f64(args[2])?,
+            ),
+            "OKLab",
+        ),
         "oklch" => {
-            if args.len() != 3 && !(args.len() == 4 && slash_alpha.is_none()) {
-                return None;
-            }
             let l = parse_percent_or_unit(args[0])?;
-            let c = parse_number(args[1])?.max(0.0);
-            let h = parse_angle_deg(args[2])?;
-            let alpha = match slash_alpha.or_else(|| args.get(3).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let rad = h.to_radians();
-            let (r, g, b) = oklab_to_srgb(l, c * rad.cos(), c * rad.sin());
-            Some((Rgba { r, g, b, a: alpha }.clamped(), "OKLCH"))
+            let (a_ch, b_ch) = polar(args[1], args[2])?;
+            (oklab_to_srgb(l, a_ch, b_ch), "OKLCH")
         }
         "cmyk" | "device-cmyk" => {
-            if args.len() != 4 && !(args.len() == 5 && slash_alpha.is_none()) {
-                return None;
-            }
-            let c = parse_percent_or_unit(args[0])?;
-            let m = parse_percent_or_unit(args[1])?;
-            let y = parse_percent_or_unit(args[2])?;
-            let k = parse_percent_or_unit(args[3])?;
-            let alpha = match slash_alpha.or_else(|| args.get(4).copied()) {
-                Some(t) => parse_alpha(t)?,
-                None => 1.0,
-            };
-            let r = (1.0 - c) * (1.0 - k);
-            let g = (1.0 - m) * (1.0 - k);
-            let b = (1.0 - y) * (1.0 - k);
-            Some((Rgba { r, g, b, a: alpha }.clamped(), "CMYK"))
+            let (c, m, y, k) = (
+                parse_percent_or_unit(args[0])?,
+                parse_percent_or_unit(args[1])?,
+                parse_percent_or_unit(args[2])?,
+                parse_percent_or_unit(args[3])?,
+            );
+            let inv_k = 1.0 - k;
+            (
+                ((1.0 - c) * inv_k, (1.0 - m) * inv_k, (1.0 - y) * inv_k),
+                "CMYK",
+            )
         }
-        _ => None,
-    }
-}
-
-fn parse_number(s: &str) -> Option<f64> {
-    let v = s.trim().parse::<f64>().ok()?;
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
+        _ => return None,
+    };
+    Some((Rgba { r, g, b, a }.clamped(), label))
 }
 
 fn parse_rgb_channel(s: &str) -> Option<f64> {
     let t = s.trim();
     if let Some(p) = t.strip_suffix('%') {
-        Some((parse_number(p)? / 100.0).clamp(0.0, 1.0))
+        Some((parse_finite_f64(p)? / 100.0).clamp(0.0, 1.0))
     } else {
-        let v = parse_number(t)?;
-        if !(0.0..=255.0).contains(&v) {
-            return None;
-        }
-        Some(v / 255.0)
+        let v = parse_finite_f64(t)?;
+        (0.0..=255.0).contains(&v).then_some(v / 255.0)
     }
 }
 
 fn parse_percent_or_unit(s: &str) -> Option<f64> {
     let t = s.trim();
     if let Some(p) = t.strip_suffix('%') {
-        Some((parse_number(p)? / 100.0).clamp(0.0, 1.0))
+        Some((parse_finite_f64(p)? / 100.0).clamp(0.0, 1.0))
     } else {
-        let v = parse_number(t)?;
+        let v = parse_finite_f64(t)?;
         if v > 1.0 && v <= 100.0 {
             Some(v / 100.0)
         } else if (0.0..=1.0).contains(&v) {
@@ -688,55 +581,36 @@ fn parse_percent_or_unit(s: &str) -> Option<f64> {
 
 fn parse_lab_l(s: &str) -> Option<f64> {
     let t = s.trim();
-    let v = if let Some(p) = t.strip_suffix('%') {
-        parse_number(p)?
-    } else {
-        parse_number(t)?
-    };
+    let v = parse_finite_f64(t.strip_suffix('%').unwrap_or(t))?;
     Some(v.clamp(0.0, 100.0))
 }
 
 fn parse_alpha(s: &str) -> Option<f64> {
     let t = s.trim();
     if let Some(p) = t.strip_suffix('%') {
-        let v = parse_number(p)?;
-        if (0.0..=100.0).contains(&v) {
-            Some(v / 100.0)
-        } else {
-            None
-        }
+        let v = parse_finite_f64(p)?;
+        (0.0..=100.0).contains(&v).then_some(v / 100.0)
     } else {
-        let v = parse_number(t)?;
-        if (0.0..=1.0).contains(&v) {
-            Some(v)
-        } else {
-            None
-        }
+        let v = parse_finite_f64(t)?;
+        (0.0..=1.0).contains(&v).then_some(v)
     }
 }
 
 fn parse_angle_deg(s: &str) -> Option<f64> {
     let t = s.trim().to_ascii_lowercase();
     let deg = if let Some(v) = t.strip_suffix("deg") {
-        parse_number(v)?
+        parse_finite_f64(v)?
     } else if let Some(v) = t.strip_suffix("rad") {
-        parse_number(v)?.to_degrees()
+        parse_finite_f64(v)?.to_degrees()
     } else if let Some(v) = t.strip_suffix("grad") {
-        parse_number(v)? * 0.9
+        parse_finite_f64(v)? * 0.9
     } else if let Some(v) = t.strip_suffix("turn") {
-        parse_number(v)? * 360.0
+        parse_finite_f64(v)? * 360.0
     } else {
-        parse_number(&t)?
+        parse_finite_f64(&t)?
     };
-    if !deg.is_finite() {
-        return None;
-    }
-    let wrapped = deg.rem_euclid(360.0);
-    if wrapped.is_finite() {
-        Some(wrapped)
-    } else {
-        None
-    }
+    let wrapped = deg.is_finite().then(|| deg.rem_euclid(360.0))?;
+    wrapped.is_finite().then_some(wrapped)
 }
 
 fn fmt_f(v: f64, decimals: usize) -> String {
@@ -752,75 +626,85 @@ fn fmt_f(v: f64, decimals: usize) -> String {
     s
 }
 
+fn fmt_rgb_like(
+    name: &str,
+    c1: impl std::fmt::Display,
+    c2: impl std::fmt::Display,
+    c3: impl std::fmt::Display,
+    alpha: Option<f64>,
+) -> String {
+    match alpha {
+        Some(a) => format!("{name}a({c1}, {c2}, {c3}, {})", fmt_f(a, 2)),
+        None => format!("{name}({c1}, {c2}, {c3})"),
+    }
+}
+
+fn fmt_css4(
+    name: &str,
+    c1: impl std::fmt::Display,
+    c2: impl std::fmt::Display,
+    c3: impl std::fmt::Display,
+    alpha: Option<f64>,
+    alpha_pct: bool,
+) -> String {
+    match alpha {
+        Some(a) if alpha_pct => format!("{name}({c1} {c2} {c3} / {}%)", fmt_f(a * 100.0, 0)),
+        Some(a) => format!("{name}({c1} {c2} {c3} / {})", fmt_f(a, 2)),
+        None => format!("{name}({c1} {c2} {c3})"),
+    }
+}
+
+fn lab_chroma_hue(a: f64, b: f64, eps: f64) -> (f64, f64) {
+    let ch = (a * a + b * b).sqrt();
+    let h = if ch < eps {
+        0.0
+    } else {
+        b.atan2(a).to_degrees().rem_euclid(360.0)
+    };
+    (ch, h)
+}
+
 fn format_color(color: Rgba, target: ColorFormat) -> String {
     let c = color.clamped();
     let [r8, g8, b8, a8] = c.to_u8();
     let has_alpha = a8 < 255;
+    let alpha = has_alpha.then_some(c.a);
 
     match target {
-        ColorFormat::Hex => {
-            if has_alpha {
+        ColorFormat::Hex | ColorFormat::HexAlpha => {
+            if has_alpha || target == ColorFormat::HexAlpha {
                 format!("#{r8:02X}{g8:02X}{b8:02X}{a8:02X}")
             } else {
                 format!("#{r8:02X}{g8:02X}{b8:02X}")
             }
         }
-        ColorFormat::HexAlpha => format!("#{r8:02X}{g8:02X}{b8:02X}{a8:02X}"),
-        ColorFormat::Rgb => {
-            if has_alpha {
-                format!("rgba({r8}, {g8}, {b8}, {})", fmt_f(c.a, 2))
-            } else {
-                format!("rgb({r8}, {g8}, {b8})")
-            }
-        }
-        ColorFormat::Rgba => format!("rgba({r8}, {g8}, {b8}, {})", fmt_f(c.a, 2)),
-        ColorFormat::Hsl => {
+        ColorFormat::Rgb | ColorFormat::Rgba => fmt_rgb_like(
+            "rgb",
+            r8,
+            g8,
+            b8,
+            (has_alpha || target == ColorFormat::Rgba).then_some(c.a),
+        ),
+        ColorFormat::Hsl | ColorFormat::Hsla => {
             let (h, s, l) = srgb_to_hsl(c.r, c.g, c.b);
-            if has_alpha {
-                format!(
-                    "hsla({}, {}%, {}%, {})",
-                    fmt_f(h, 0),
-                    fmt_f(s * 100.0, 0),
-                    fmt_f(l * 100.0, 0),
-                    fmt_f(c.a, 2)
-                )
-            } else {
-                format!(
-                    "hsl({}, {}%, {}%)",
-                    fmt_f(h, 0),
-                    fmt_f(s * 100.0, 0),
-                    fmt_f(l * 100.0, 0)
-                )
-            }
-        }
-        ColorFormat::Hsla => {
-            let (h, s, l) = srgb_to_hsl(c.r, c.g, c.b);
-            format!(
-                "hsla({}, {}%, {}%, {})",
+            fmt_rgb_like(
+                "hsl",
                 fmt_f(h, 0),
-                fmt_f(s * 100.0, 0),
-                fmt_f(l * 100.0, 0),
-                fmt_f(c.a, 2)
+                format!("{}%", fmt_f(s * 100.0, 0)),
+                format!("{}%", fmt_f(l * 100.0, 0)),
+                (has_alpha || target == ColorFormat::Hsla).then_some(c.a),
             )
         }
         ColorFormat::Hwb => {
             let (h, w, bl) = srgb_to_hwb(c.r, c.g, c.b);
-            if has_alpha {
-                format!(
-                    "hwb({} {}% {}% / {}%)",
-                    fmt_f(h, 0),
-                    fmt_f(w * 100.0, 0),
-                    fmt_f(bl * 100.0, 0),
-                    fmt_f(c.a * 100.0, 0)
-                )
-            } else {
-                format!(
-                    "hwb({} {}% {}%)",
-                    fmt_f(h, 0),
-                    fmt_f(w * 100.0, 0),
-                    fmt_f(bl * 100.0, 0)
-                )
-            }
+            fmt_css4(
+                "hwb",
+                fmt_f(h, 0),
+                format!("{}%", fmt_f(w * 100.0, 0)),
+                format!("{}%", fmt_f(bl * 100.0, 0)),
+                alpha,
+                true,
+            )
         }
         ColorFormat::Hsv | ColorFormat::Hsb => {
             let (h, s, v) = srgb_to_hsv(c.r, c.g, c.b);
@@ -838,81 +722,49 @@ fn format_color(color: Rgba, target: ColorFormat) -> String {
         }
         ColorFormat::Lab => {
             let (l, a_ch, b_ch) = srgb_to_lab(c.r, c.g, c.b);
-            if has_alpha {
-                format!(
-                    "lab({}% {} {} / {})",
-                    fmt_f(l, 2),
-                    fmt_f(a_ch, 2),
-                    fmt_f(b_ch, 2),
-                    fmt_f(c.a, 2)
-                )
-            } else {
-                format!(
-                    "lab({}% {} {})",
-                    fmt_f(l, 2),
-                    fmt_f(a_ch, 2),
-                    fmt_f(b_ch, 2)
-                )
-            }
+            fmt_css4(
+                "lab",
+                format!("{}%", fmt_f(l, 2)),
+                fmt_f(a_ch, 2),
+                fmt_f(b_ch, 2),
+                alpha,
+                false,
+            )
         }
         ColorFormat::Lch => {
             let (l, a_ch, b_ch) = srgb_to_lab(c.r, c.g, c.b);
-            let ch = (a_ch * a_ch + b_ch * b_ch).sqrt();
-            let h = if ch < 1e-4 {
-                0.0
-            } else {
-                b_ch.atan2(a_ch).to_degrees().rem_euclid(360.0)
-            };
-            if has_alpha {
-                format!(
-                    "lch({}% {} {} / {})",
-                    fmt_f(l, 2),
-                    fmt_f(ch, 2),
-                    fmt_f(h, 2),
-                    fmt_f(c.a, 2)
-                )
-            } else {
-                format!("lch({}% {} {})", fmt_f(l, 2), fmt_f(ch, 2), fmt_f(h, 2))
-            }
+            let (ch, h) = lab_chroma_hue(a_ch, b_ch, 1e-4);
+            fmt_css4(
+                "lch",
+                format!("{}%", fmt_f(l, 2)),
+                fmt_f(ch, 2),
+                fmt_f(h, 2),
+                alpha,
+                false,
+            )
         }
         ColorFormat::Oklab => {
             let (l, a_ch, b_ch) = srgb_to_oklab(c.r, c.g, c.b);
-            if has_alpha {
-                format!(
-                    "oklab({} {} {} / {})",
-                    fmt_f(l, 4),
-                    fmt_f(a_ch, 4),
-                    fmt_f(b_ch, 4),
-                    fmt_f(c.a, 2)
-                )
-            } else {
-                format!(
-                    "oklab({} {} {})",
-                    fmt_f(l, 4),
-                    fmt_f(a_ch, 4),
-                    fmt_f(b_ch, 4)
-                )
-            }
+            fmt_css4(
+                "oklab",
+                fmt_f(l, 4),
+                fmt_f(a_ch, 4),
+                fmt_f(b_ch, 4),
+                alpha,
+                false,
+            )
         }
         ColorFormat::Oklch => {
             let (l, a_ch, b_ch) = srgb_to_oklab(c.r, c.g, c.b);
-            let ch = (a_ch * a_ch + b_ch * b_ch).sqrt();
-            let h = if ch < 1e-5 {
-                0.0
-            } else {
-                b_ch.atan2(a_ch).to_degrees().rem_euclid(360.0)
-            };
-            if has_alpha {
-                format!(
-                    "oklch({} {} {} / {})",
-                    fmt_f(l, 4),
-                    fmt_f(ch, 4),
-                    fmt_f(h, 2),
-                    fmt_f(c.a, 2)
-                )
-            } else {
-                format!("oklch({} {} {})", fmt_f(l, 4), fmt_f(ch, 4), fmt_f(h, 2))
-            }
+            let (ch, h) = lab_chroma_hue(a_ch, b_ch, 1e-5);
+            fmt_css4(
+                "oklch",
+                fmt_f(l, 4),
+                fmt_f(ch, 4),
+                fmt_f(h, 2),
+                alpha,
+                false,
+            )
         }
         ColorFormat::Cmyk => {
             let (cy, m, y, k) = srgb_to_cmyk(c.r, c.g, c.b);
@@ -948,6 +800,33 @@ fn linear_to_srgb(c: f64) -> f64 {
     }
 }
 
+fn rgb_hue(r: f64, g: f64, b: f64, max: f64, d: f64) -> f64 {
+    if d < 1e-9 {
+        return 0.0;
+    }
+    let h = if (max - r).abs() < 1e-9 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-9 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    h.rem_euclid(360.0)
+}
+
+fn hcm_to_srgb(h: f64, c: f64, m: f64) -> (f64, f64, f64) {
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match (h.rem_euclid(360.0) / 60.0).floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r1 + m, g1 + m, b1 + m)
+}
+
 fn srgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
@@ -957,61 +836,32 @@ fn srgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
         return (0.0, 0.0, l);
     }
     let s = d / (1.0 - (2.0 * l - 1.0).abs());
-    let h = if (max - r).abs() < 1e-9 {
-        60.0 * (((g - b) / d).rem_euclid(6.0))
-    } else if (max - g).abs() < 1e-9 {
-        60.0 * (((b - r) / d) + 2.0)
-    } else {
-        60.0 * (((r - g) / d) + 4.0)
-    };
-    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+    (
+        rgb_hue(r, g, b, max, d),
+        s.clamp(0.0, 1.0),
+        l.clamp(0.0, 1.0),
+    )
 }
 
 fn hsl_to_srgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = l - c / 2.0;
-    let (r1, g1, b1) = match (h.rem_euclid(360.0) / 60.0).floor() as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    (r1 + m, g1 + m, b1 + m)
+    hcm_to_srgb(h, c, l - c / 2.0)
 }
 
 fn srgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
+    let d = max - r.min(g).min(b);
     let s = if max < 1e-9 { 0.0 } else { d / max };
-    let h = if d < 1e-9 {
-        0.0
-    } else if (max - r).abs() < 1e-9 {
-        60.0 * (((g - b) / d).rem_euclid(6.0))
-    } else if (max - g).abs() < 1e-9 {
-        60.0 * (((b - r) / d) + 2.0)
-    } else {
-        60.0 * (((r - g) / d) + 4.0)
-    };
-    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+    (
+        rgb_hue(r, g, b, max, d),
+        s.clamp(0.0, 1.0),
+        max.clamp(0.0, 1.0),
+    )
 }
 
 fn hsv_to_srgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
     let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r1, g1, b1) = match (h.rem_euclid(360.0) / 60.0).floor() as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    (r1 + m, g1 + m, b1 + m)
+    hcm_to_srgb(h, c, v - c)
 }
 
 fn srgb_to_hwb(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
@@ -1123,160 +973,101 @@ fn oklab_to_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
 // Standard CSS Color Module Level 4 Named Colors (148 W3C standard names)
 // ---------------------------------------------------------------------------
 
-const CSS_COLORS: &[(&str, &str, (u8, u8, u8))] = &[
-    ("aliceblue", "Alice Blue", (240, 248, 255)),
-    ("antiquewhite", "Antique White", (250, 235, 215)),
-    ("aqua", "Aqua", (0, 255, 255)),
-    ("aquamarine", "Aquamarine", (127, 255, 212)),
-    ("azure", "Azure", (240, 255, 255)),
-    ("beige", "Beige", (245, 245, 220)),
-    ("bisque", "Bisque", (255, 228, 196)),
-    ("black", "Black", (0, 0, 0)),
-    ("blanchedalmond", "Blanched Almond", (255, 235, 205)),
-    ("blue", "Blue", (0, 0, 255)),
-    ("blueviolet", "Blue Violet", (138, 43, 226)),
-    ("brown", "Brown", (165, 42, 42)),
-    ("burlywood", "Burlywood", (222, 184, 135)),
-    ("cadetblue", "Cadet Blue", (95, 158, 160)),
-    ("chartreuse", "Chartreuse", (127, 255, 0)),
-    ("chocolate", "Chocolate", (210, 105, 30)),
-    ("coral", "Coral", (255, 127, 80)),
-    ("cornflowerblue", "Cornflower Blue", (100, 149, 237)),
-    ("cornsilk", "Cornsilk", (255, 248, 220)),
-    ("crimson", "Crimson", (220, 20, 60)),
-    ("cyan", "Cyan", (0, 255, 255)),
-    ("darkblue", "Dark Blue", (0, 0, 139)),
-    ("darkcyan", "Dark Cyan", (0, 139, 139)),
-    ("darkgoldenrod", "Dark Goldenrod", (184, 134, 11)),
-    ("darkgray", "Dark Gray", (169, 169, 169)),
-    ("darkgreen", "Dark Green", (0, 100, 0)),
-    ("darkgrey", "Dark Grey", (169, 169, 169)),
-    ("darkkhaki", "Dark Khaki", (189, 183, 107)),
-    ("darkmagenta", "Dark Magenta", (139, 0, 139)),
-    ("darkolivegreen", "Dark Olive Green", (85, 107, 47)),
-    ("darkorange", "Dark Orange", (255, 140, 0)),
-    ("darkorchid", "Dark Orchid", (153, 50, 204)),
-    ("darkred", "Dark Red", (139, 0, 0)),
-    ("darksalmon", "Dark Salmon", (233, 150, 122)),
-    ("darkseagreen", "Dark Sea Green", (143, 188, 143)),
-    ("darkslateblue", "Dark Slate Blue", (72, 61, 139)),
-    ("darkslategray", "Dark Slate Gray", (47, 79, 79)),
-    ("darkslategrey", "Dark Slate Grey", (47, 79, 79)),
-    ("darkturquoise", "Dark Turquoise", (0, 206, 209)),
-    ("darkviolet", "Dark Violet", (148, 0, 211)),
-    ("deeppink", "Deep Pink", (255, 20, 147)),
-    ("deepskyblue", "Deep Sky Blue", (0, 191, 255)),
-    ("dimgray", "Dim Gray", (105, 105, 105)),
-    ("dimgrey", "Dim Grey", (105, 105, 105)),
-    ("dodgerblue", "Dodger Blue", (30, 144, 255)),
-    ("firebrick", "Firebrick", (178, 34, 34)),
-    ("floralwhite", "Floral White", (255, 250, 240)),
-    ("forestgreen", "Forest Green", (34, 139, 34)),
-    ("fuchsia", "Fuchsia", (255, 0, 255)),
-    ("gainsboro", "Gainsboro", (220, 220, 220)),
-    ("ghostwhite", "Ghost White", (248, 248, 255)),
-    ("gold", "Gold", (255, 215, 0)),
-    ("goldenrod", "Goldenrod", (218, 165, 32)),
-    ("gray", "Gray", (128, 128, 128)),
-    ("green", "Green", (0, 128, 0)),
-    ("greenyellow", "Green Yellow", (173, 255, 47)),
-    ("grey", "Grey", (128, 128, 128)),
-    ("honeydew", "Honeydew", (240, 255, 240)),
-    ("hotpink", "Hot Pink", (255, 105, 180)),
-    ("indianred", "Indian Red", (205, 92, 92)),
-    ("indigo", "Indigo", (75, 0, 130)),
-    ("ivory", "Ivory", (255, 255, 240)),
-    ("khaki", "Khaki", (240, 230, 140)),
-    ("lavender", "Lavender", (230, 230, 250)),
-    ("lavenderblush", "Lavender Blush", (255, 240, 245)),
-    ("lawngreen", "Lawn Green", (124, 252, 0)),
-    ("lemonchiffon", "Lemon Chiffon", (255, 250, 205)),
-    ("lightblue", "Light Blue", (173, 216, 230)),
-    ("lightcoral", "Light Coral", (240, 128, 128)),
-    ("lightcyan", "Light Cyan", (224, 255, 255)),
-    (
-        "lightgoldenrodyellow",
-        "Light Goldenrod Yellow",
-        (250, 250, 210),
-    ),
-    ("lightgray", "Light Gray", (211, 211, 211)),
-    ("lightgreen", "Light Green", (144, 238, 144)),
-    ("lightgrey", "Light Grey", (211, 211, 211)),
-    ("lightpink", "Light Pink", (255, 182, 193)),
-    ("lightsalmon", "Light Salmon", (255, 160, 122)),
-    ("lightseagreen", "Light Sea Green", (32, 178, 170)),
-    ("lightskyblue", "Light Sky Blue", (135, 206, 250)),
-    ("lightslategray", "Light Slate Gray", (119, 136, 153)),
-    ("lightslategrey", "Light Slate Grey", (119, 136, 153)),
-    ("lightsteelblue", "Light Steel Blue", (176, 196, 222)),
-    ("lightyellow", "Light Yellow", (255, 255, 224)),
-    ("lime", "Lime", (0, 255, 0)),
-    ("limegreen", "Lime Green", (50, 205, 50)),
-    ("linen", "Linen", (250, 240, 230)),
-    ("magenta", "Magenta", (255, 0, 255)),
-    ("maroon", "Maroon", (128, 0, 0)),
-    ("mediumaquamarine", "Medium Aquamarine", (102, 205, 170)),
-    ("mediumblue", "Medium Blue", (0, 0, 205)),
-    ("mediumorchid", "Medium Orchid", (186, 85, 211)),
-    ("mediumpurple", "Medium Purple", (147, 112, 219)),
-    ("mediumseagreen", "Medium Sea Green", (60, 179, 113)),
-    ("mediumslateblue", "Medium Slate Blue", (123, 104, 238)),
-    ("mediumspringgreen", "Medium Spring Green", (0, 250, 154)),
-    ("mediumturquoise", "Medium Turquoise", (72, 209, 204)),
-    ("mediumvioletred", "Medium Violet Red", (199, 21, 133)),
-    ("midnightblue", "Midnight Blue", (25, 25, 112)),
-    ("mintcream", "Mint Cream", (245, 255, 250)),
-    ("mistyrose", "Misty Rose", (255, 228, 225)),
-    ("moccasin", "Moccasin", (255, 228, 181)),
-    ("navajowhite", "Navajo White", (255, 222, 173)),
-    ("navy", "Navy", (0, 0, 128)),
-    ("oldlace", "Old Lace", (253, 245, 230)),
-    ("olive", "Olive", (128, 128, 0)),
-    ("olivedrab", "Olive Drab", (107, 142, 35)),
-    ("orange", "Orange", (255, 165, 0)),
-    ("orangered", "Orange Red", (255, 69, 0)),
-    ("orchid", "Orchid", (218, 112, 214)),
-    ("palegoldenrod", "Pale Goldenrod", (238, 232, 170)),
-    ("palegreen", "Pale Green", (152, 251, 152)),
-    ("paleturquoise", "Pale Turquoise", (175, 238, 238)),
-    ("palevioletred", "Pale Violet Red", (219, 112, 147)),
-    ("papayawhip", "Papaya Whip", (255, 239, 213)),
-    ("peachpuff", "Peach Puff", (255, 218, 185)),
-    ("peru", "Peru", (205, 133, 63)),
-    ("pink", "Pink", (255, 192, 203)),
-    ("plum", "Plum", (221, 160, 221)),
-    ("powderblue", "Powder Blue", (176, 224, 230)),
-    ("purple", "Purple", (128, 0, 128)),
-    ("rebeccapurple", "Rebecca Purple", (102, 51, 153)),
-    ("red", "Red", (255, 0, 0)),
-    ("rosybrown", "Rosy Brown", (188, 143, 143)),
-    ("royalblue", "Royal Blue", (65, 105, 225)),
-    ("saddlebrown", "Saddle Brown", (139, 69, 19)),
-    ("salmon", "Salmon", (250, 128, 114)),
-    ("sandybrown", "Sandy Brown", (244, 164, 96)),
-    ("seagreen", "Sea Green", (46, 139, 87)),
-    ("seashell", "Seashell", (255, 245, 238)),
-    ("sienna", "Sienna", (160, 82, 45)),
-    ("silver", "Silver", (192, 192, 192)),
-    ("skyblue", "Sky Blue", (135, 206, 235)),
-    ("slateblue", "Slate Blue", (106, 90, 205)),
-    ("slategray", "Slate Gray", (112, 128, 144)),
-    ("slategrey", "Slate Grey", (112, 128, 144)),
-    ("snow", "Snow", (255, 250, 250)),
-    ("springgreen", "Spring Green", (0, 255, 127)),
-    ("steelblue", "Steel Blue", (70, 130, 180)),
-    ("tan", "Tan", (210, 180, 140)),
-    ("teal", "Teal", (0, 128, 128)),
-    ("thistle", "Thistle", (216, 191, 216)),
-    ("tomato", "Tomato", (255, 99, 71)),
-    ("turquoise", "Turquoise", (64, 224, 208)),
-    ("violet", "Violet", (238, 130, 238)),
-    ("wheat", "Wheat", (245, 222, 179)),
-    ("white", "White", (255, 255, 255)),
-    ("whitesmoke", "White Smoke", (245, 245, 245)),
-    ("yellow", "Yellow", (255, 255, 0)),
-    ("yellowgreen", "Yellow Green", (154, 205, 50)),
-];
+macro_rules! css_colors {
+    ($($k:literal => $d:literal ($r:expr, $g:expr, $b:expr)),* $(,)?) => {
+        &[$(($k, $d, ($r, $g, $b))),*]
+    };
+}
+
+const CSS_COLORS: &[(&str, &str, (u8, u8, u8))] = css_colors!(
+    "aliceblue" => "Alice Blue" (240, 248, 255), "antiquewhite" => "Antique White" (250, 235, 215),
+    "aqua" => "Aqua" (0, 255, 255), "aquamarine" => "Aquamarine" (127, 255, 212),
+    "azure" => "Azure" (240, 255, 255), "beige" => "Beige" (245, 245, 220),
+    "bisque" => "Bisque" (255, 228, 196), "black" => "Black" (0, 0, 0),
+    "blanchedalmond" => "Blanched Almond" (255, 235, 205), "blue" => "Blue" (0, 0, 255),
+    "blueviolet" => "Blue Violet" (138, 43, 226), "brown" => "Brown" (165, 42, 42),
+    "burlywood" => "Burlywood" (222, 184, 135), "cadetblue" => "Cadet Blue" (95, 158, 160),
+    "chartreuse" => "Chartreuse" (127, 255, 0), "chocolate" => "Chocolate" (210, 105, 30),
+    "coral" => "Coral" (255, 127, 80), "cornflowerblue" => "Cornflower Blue" (100, 149, 237),
+    "cornsilk" => "Cornsilk" (255, 248, 220), "crimson" => "Crimson" (220, 20, 60),
+    "cyan" => "Cyan" (0, 255, 255), "darkblue" => "Dark Blue" (0, 0, 139),
+    "darkcyan" => "Dark Cyan" (0, 139, 139), "darkgoldenrod" => "Dark Goldenrod" (184, 134, 11),
+    "darkgray" => "Dark Gray" (169, 169, 169), "darkgreen" => "Dark Green" (0, 100, 0),
+    "darkgrey" => "Dark Grey" (169, 169, 169), "darkkhaki" => "Dark Khaki" (189, 183, 107),
+    "darkmagenta" => "Dark Magenta" (139, 0, 139),
+    "darkolivegreen" => "Dark Olive Green" (85, 107, 47),
+    "darkorange" => "Dark Orange" (255, 140, 0), "darkorchid" => "Dark Orchid" (153, 50, 204),
+    "darkred" => "Dark Red" (139, 0, 0), "darksalmon" => "Dark Salmon" (233, 150, 122),
+    "darkseagreen" => "Dark Sea Green" (143, 188, 143),
+    "darkslateblue" => "Dark Slate Blue" (72, 61, 139),
+    "darkslategray" => "Dark Slate Gray" (47, 79, 79),
+    "darkslategrey" => "Dark Slate Grey" (47, 79, 79),
+    "darkturquoise" => "Dark Turquoise" (0, 206, 209), "darkviolet" => "Dark Violet" (148, 0, 211),
+    "deeppink" => "Deep Pink" (255, 20, 147), "deepskyblue" => "Deep Sky Blue" (0, 191, 255),
+    "dimgray" => "Dim Gray" (105, 105, 105), "dimgrey" => "Dim Grey" (105, 105, 105),
+    "dodgerblue" => "Dodger Blue" (30, 144, 255), "firebrick" => "Firebrick" (178, 34, 34),
+    "floralwhite" => "Floral White" (255, 250, 240), "forestgreen" => "Forest Green" (34, 139, 34),
+    "fuchsia" => "Fuchsia" (255, 0, 255), "gainsboro" => "Gainsboro" (220, 220, 220),
+    "ghostwhite" => "Ghost White" (248, 248, 255), "gold" => "Gold" (255, 215, 0),
+    "goldenrod" => "Goldenrod" (218, 165, 32), "gray" => "Gray" (128, 128, 128),
+    "green" => "Green" (0, 128, 0), "greenyellow" => "Green Yellow" (173, 255, 47),
+    "grey" => "Grey" (128, 128, 128), "honeydew" => "Honeydew" (240, 255, 240),
+    "hotpink" => "Hot Pink" (255, 105, 180), "indianred" => "Indian Red" (205, 92, 92),
+    "indigo" => "Indigo" (75, 0, 130), "ivory" => "Ivory" (255, 255, 240),
+    "khaki" => "Khaki" (240, 230, 140), "lavender" => "Lavender" (230, 230, 250),
+    "lavenderblush" => "Lavender Blush" (255, 240, 245),
+    "lawngreen" => "Lawn Green" (124, 252, 0),
+    "lemonchiffon" => "Lemon Chiffon" (255, 250, 205), "lightblue" => "Light Blue" (173, 216, 230),
+    "lightcoral" => "Light Coral" (240, 128, 128), "lightcyan" => "Light Cyan" (224, 255, 255),
+    "lightgoldenrodyellow" => "Light Goldenrod Yellow" (250, 250, 210),
+    "lightgray" => "Light Gray" (211, 211, 211), "lightgreen" => "Light Green" (144, 238, 144),
+    "lightgrey" => "Light Grey" (211, 211, 211), "lightpink" => "Light Pink" (255, 182, 193),
+    "lightsalmon" => "Light Salmon" (255, 160, 122),
+    "lightseagreen" => "Light Sea Green" (32, 178, 170),
+    "lightskyblue" => "Light Sky Blue" (135, 206, 250),
+    "lightslategray" => "Light Slate Gray" (119, 136, 153),
+    "lightslategrey" => "Light Slate Grey" (119, 136, 153),
+    "lightsteelblue" => "Light Steel Blue" (176, 196, 222),
+    "lightyellow" => "Light Yellow" (255, 255, 224), "lime" => "Lime" (0, 255, 0),
+    "limegreen" => "Lime Green" (50, 205, 50), "linen" => "Linen" (250, 240, 230),
+    "magenta" => "Magenta" (255, 0, 255), "maroon" => "Maroon" (128, 0, 0),
+    "mediumaquamarine" => "Medium Aquamarine" (102, 205, 170),
+    "mediumblue" => "Medium Blue" (0, 0, 205), "mediumorchid" => "Medium Orchid" (186, 85, 211),
+    "mediumpurple" => "Medium Purple" (147, 112, 219),
+    "mediumseagreen" => "Medium Sea Green" (60, 179, 113),
+    "mediumslateblue" => "Medium Slate Blue" (123, 104, 238),
+    "mediumspringgreen" => "Medium Spring Green" (0, 250, 154),
+    "mediumturquoise" => "Medium Turquoise" (72, 209, 204),
+    "mediumvioletred" => "Medium Violet Red" (199, 21, 133),
+    "midnightblue" => "Midnight Blue" (25, 25, 112), "mintcream" => "Mint Cream" (245, 255, 250),
+    "mistyrose" => "Misty Rose" (255, 228, 225), "moccasin" => "Moccasin" (255, 228, 181),
+    "navajowhite" => "Navajo White" (255, 222, 173), "navy" => "Navy" (0, 0, 128),
+    "oldlace" => "Old Lace" (253, 245, 230), "olive" => "Olive" (128, 128, 0),
+    "olivedrab" => "Olive Drab" (107, 142, 35), "orange" => "Orange" (255, 165, 0),
+    "orangered" => "Orange Red" (255, 69, 0), "orchid" => "Orchid" (218, 112, 214),
+    "palegoldenrod" => "Pale Goldenrod" (238, 232, 170),
+    "palegreen" => "Pale Green" (152, 251, 152),
+    "paleturquoise" => "Pale Turquoise" (175, 238, 238),
+    "palevioletred" => "Pale Violet Red" (219, 112, 147),
+    "papayawhip" => "Papaya Whip" (255, 239, 213), "peachpuff" => "Peach Puff" (255, 218, 185),
+    "peru" => "Peru" (205, 133, 63), "pink" => "Pink" (255, 192, 203),
+    "plum" => "Plum" (221, 160, 221), "powderblue" => "Powder Blue" (176, 224, 230),
+    "purple" => "Purple" (128, 0, 128), "rebeccapurple" => "Rebecca Purple" (102, 51, 153),
+    "red" => "Red" (255, 0, 0), "rosybrown" => "Rosy Brown" (188, 143, 143),
+    "royalblue" => "Royal Blue" (65, 105, 225), "saddlebrown" => "Saddle Brown" (139, 69, 19),
+    "salmon" => "Salmon" (250, 128, 114), "sandybrown" => "Sandy Brown" (244, 164, 96),
+    "seagreen" => "Sea Green" (46, 139, 87), "seashell" => "Seashell" (255, 245, 238),
+    "sienna" => "Sienna" (160, 82, 45), "silver" => "Silver" (192, 192, 192),
+    "skyblue" => "Sky Blue" (135, 206, 235), "slateblue" => "Slate Blue" (106, 90, 205),
+    "slategray" => "Slate Gray" (112, 128, 144), "slategrey" => "Slate Grey" (112, 128, 144),
+    "snow" => "Snow" (255, 250, 250), "springgreen" => "Spring Green" (0, 255, 127),
+    "steelblue" => "Steel Blue" (70, 130, 180), "tan" => "Tan" (210, 180, 140),
+    "teal" => "Teal" (0, 128, 128), "thistle" => "Thistle" (216, 191, 216),
+    "tomato" => "Tomato" (255, 99, 71), "turquoise" => "Turquoise" (64, 224, 208),
+    "violet" => "Violet" (238, 130, 238), "wheat" => "Wheat" (245, 222, 179),
+    "white" => "White" (255, 255, 255), "whitesmoke" => "White Smoke" (245, 245, 245),
+    "yellow" => "Yellow" (255, 255, 0), "yellowgreen" => "Yellow Green" (154, 205, 50),
+);
 
 fn lookup_css_named(key: &str) -> Option<&'static (u8, u8, u8)> {
     CSS_COLORS

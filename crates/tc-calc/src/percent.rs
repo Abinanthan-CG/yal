@@ -22,10 +22,12 @@
 
 use crate::catalog::Catalog;
 use crate::formatter::Formatter;
-use crate::parser::Parser;
+use crate::helpers::{
+    amount_payload, gcd_u64, operands_of_pat, scalar_of, value_of, wrap_binary, Pat,
+};
 use crate::result::{CalcResult, Payload};
-use crate::token::{operands_of, Operator, Token};
-use crate::value::{ParseError, UnsupportedArea, Value};
+use crate::token::{Operator, Token};
+use crate::value::{UnsupportedArea, Value};
 
 /// The words that name a percentage without changing it: `20% discount off 100`
 /// is `20% off 100`.
@@ -38,16 +40,6 @@ const TAX_WORDS: [&str; 3] = ["tax", "vat", "gst"];
 
 /// The relations a comment word may stand between.
 const RELATIONS: [&str; 4] = ["of", "on", "off", "in"];
-
-/// A word token.
-fn word(text: &str) -> Token {
-    Token::Ident(text.to_string())
-}
-
-/// The `%` token.
-fn percent() -> Token {
-    Token::Op(Operator::Percent)
-}
 
 /// The card of a percentage query.
 ///
@@ -85,32 +77,34 @@ pub fn evaluate(
 fn without_comment(tokens: &[Token], catalog: &dyn Catalog) -> Vec<Token> {
     let mut tokens = tokens.to_vec();
     // "sales tax" is one name: the "sales" is the comment.
-    if let Some(sales) = tokens.iter().position(|token| *token == word("sales")) {
-        if sales + 1 < tokens.len() && tokens[sales + 1] == word("tax") {
+    if let Some(sales) = tokens.iter().position(|token| token.is_ident("sales")) {
+        if tokens.get(sales + 1).is_some_and(|t| t.is_ident("tax")) {
             tokens.remove(sales);
         }
     }
-    let Some(index) = tokens.iter().position(|token| *token == percent()) else {
+    let Some(index) = tokens
+        .iter()
+        .position(|token| *token == Token::Op(Operator::Percent))
+    else {
         return tokens;
     };
     if index + 2 >= tokens.len() {
         return tokens;
     }
-    let Token::Ident(name) = tokens[index + 1].clone() else {
+    let Token::Ident(ref name) = tokens[index + 1] else {
         return tokens;
     };
-    if KEPT_WORDS.contains(&name.as_str()) {
+    if KEPT_WORDS.contains(&name.as_str())
+        || catalog.unit(name).is_some()
+        || catalog.currency(name).is_some()
+    {
         return tokens;
     }
-    if catalog.unit(&name).is_some() || catalog.currency(&name).is_some() {
+    let relation = &tokens[index + 2];
+    if TAX_WORDS.contains(&name.as_str()) && relation.is_ident("in") {
         return tokens;
     }
-    let relation = tokens[index + 2].clone();
-    let names_included_tax = TAX_WORDS.contains(&name.as_str()) && relation == word("in");
-    if names_included_tax {
-        return tokens;
-    }
-    if !RELATIONS.iter().any(|text| relation == word(text)) {
+    if !RELATIONS.iter().any(|text| relation.is_ident(text)) {
         return tokens;
     }
     tokens.remove(index + 1);
@@ -120,7 +114,7 @@ fn without_comment(tokens: &[Token], catalog: &dyn Catalog) -> Vec<Token> {
 /// An amount scaled by a percentage.
 struct Adjustment {
     /// The shape the query has to have.
-    pattern: Vec<Option<Token>>,
+    pattern: &'static [Pat],
     /// The label the card carries.
     badge: &'static str,
     /// Which of the two operands is the amount.
@@ -129,202 +123,40 @@ struct Adjustment {
     factor: fn(f64) -> f64,
 }
 
-/// The adjustments, in upstream's order.
-fn adjustments() -> Vec<Adjustment> {
-    let mut table: Vec<Adjustment> = vec![
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word("tip")),
-                Some(word("on")),
-                None,
-            ],
-            badge: "Tip",
-            amount_index: 1,
-            factor: |percentage| percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word("tip")),
-                Some(word("of")),
-                None,
-            ],
-            badge: "Tip",
-            amount_index: 1,
-            factor: |percentage| percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![None, Some(percent()), Some(word("off")), None],
-            badge: "Discounted",
-            amount_index: 1,
-            factor: |percentage| 1.0 - percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word("decrease")),
-                Some(word("from")),
-                None,
-            ],
-            badge: "Discounted",
-            amount_index: 1,
-            factor: |percentage| 1.0 - percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word("increase")),
-                Some(word("from")),
-                None,
-            ],
-            badge: "Increased",
-            amount_index: 1,
-            factor: |percentage| 1.0 + percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word("off")),
-                Some(word("of")),
-                None,
-            ],
-            badge: "Discounted",
-            amount_index: 1,
-            factor: |percentage| 1.0 - percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![
-                Some(word("take")),
-                None,
-                Some(percent()),
-                Some(word("off")),
-                None,
-            ],
-            badge: "Discounted",
-            amount_index: 1,
-            factor: |percentage| 1.0 - percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![None, Some(percent()), Some(word("of")), None],
-            badge: "Result",
-            amount_index: 1,
-            factor: |percentage| percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![None, Some(percent()), Some(word("from")), None],
-            badge: "Result",
-            amount_index: 1,
-            factor: |percentage| percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![None, Some(percent()), Some(word("on")), None],
-            badge: "Increased",
-            amount_index: 1,
-            factor: |percentage| 1.0 + percentage / 100.0,
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                None,
-                Some(percent()),
-                Some(word("of")),
-                Some(word("what")),
-            ],
-            badge: "Total",
-            amount_index: 0,
-            factor: |percentage| 100.0 / percentage,
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                None,
-                Some(percent()),
-                Some(word("off")),
-                Some(word("what")),
-            ],
-            badge: "Total",
-            amount_index: 0,
-            factor: |percentage| 1.0 / (1.0 - percentage / 100.0),
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                None,
-                Some(percent()),
-                Some(word("on")),
-                Some(word("what")),
-            ],
-            badge: "Total",
-            amount_index: 0,
-            factor: |percentage| 1.0 / (1.0 + percentage / 100.0),
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word("of")),
-                Some(word("what")),
-                Some(word("is")),
-                None,
-            ],
-            badge: "Total",
-            amount_index: 1,
-            factor: |percentage| 100.0 / percentage,
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word("off")),
-                Some(word("what")),
-                Some(word("is")),
-                None,
-            ],
-            badge: "Total",
-            amount_index: 1,
-            factor: |percentage| 1.0 / (1.0 - percentage / 100.0),
-        },
-        Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word("on")),
-                Some(word("what")),
-                Some(word("is")),
-                None,
-            ],
-            badge: "Total",
-            amount_index: 1,
-            factor: |percentage| 1.0 / (1.0 + percentage / 100.0),
-        },
-    ];
-    // The tax already inside a price: `20% vat in 120` is 20.
-    for name in TAX_WORDS {
-        table.push(Adjustment {
-            pattern: vec![
-                None,
-                Some(percent()),
-                Some(word(name)),
-                Some(word("in")),
-                None,
-            ],
-            badge: "Tax",
-            amount_index: 1,
-            factor: |percentage| percentage / (100.0 + percentage),
-        });
-    }
-    table
+macro_rules! adjustments {
+    ($([$($tok:tt)+] => $badge:literal, $idx:expr, $factor:expr;)*) => {
+        &[$(Adjustment {
+            pattern: pat![$($tok)+],
+            badge: $badge,
+            amount_index: $idx,
+            factor: $factor,
+        }),*]
+    };
 }
 
+/// The adjustments, in upstream's order.
+const ADJUSTMENTS: &[Adjustment] = adjustments! {
+    [_ % "tip" "on" _] => "Tip", 1, |p| p / 100.0;
+    [_ % "tip" "of" _] => "Tip", 1, |p| p / 100.0;
+    [_ % "off" _] => "Discounted", 1, |p| 1.0 - p / 100.0;
+    [_ % "decrease" "from" _] => "Discounted", 1, |p| 1.0 - p / 100.0;
+    [_ % "increase" "from" _] => "Increased", 1, |p| 1.0 + p / 100.0;
+    [_ % "off" "of" _] => "Discounted", 1, |p| 1.0 - p / 100.0;
+    ["take" _ % "off" _] => "Discounted", 1, |p| 1.0 - p / 100.0;
+    [_ % "of" _] => "Result", 1, |p| p / 100.0;
+    [_ % "from" _] => "Result", 1, |p| p / 100.0;
+    [_ % "on" _] => "Increased", 1, |p| 1.0 + p / 100.0;
+    [_ "is" _ % "of" "what"] => "Total", 0, |p| 100.0 / p;
+    [_ "is" _ % "off" "what"] => "Total", 0, |p| 1.0 / (1.0 - p / 100.0);
+    [_ "is" _ % "on" "what"] => "Total", 0, |p| 1.0 / (1.0 + p / 100.0);
+    [_ % "of" "what" "is" _] => "Total", 1, |p| 100.0 / p;
+    [_ % "off" "what" "is" _] => "Total", 1, |p| 1.0 / (1.0 - p / 100.0);
+    [_ % "on" "what" "is" _] => "Total", 1, |p| 1.0 / (1.0 + p / 100.0);
+    // The tax already inside a price: `20% vat in 120` is 20.
+    [_ % "tax" "in" _] => "Tax", 1, |p| p / (100.0 + p);
+    [_ % "vat" "in" _] => "Tax", 1, |p| p / (100.0 + p);
+    [_ % "gst" "in" _] => "Tax", 1, |p| p / (100.0 + p);
+};
 /// The card of a query whose amount is scaled by a percentage.
 fn adjusted(
     tokens: &[Token],
@@ -336,7 +168,7 @@ fn adjusted(
     };
     Ok(Some(CalcResult::phrase(
         query,
-        amount_payload(value, value.amount),
+        amount_payload(&value, value.amount),
         badge,
     )))
 }
@@ -354,8 +186,8 @@ fn adjusted_value(
     tokens: &[Token],
     catalog: &dyn Catalog,
 ) -> Result<Option<(Value, &'static str)>, UnsupportedArea> {
-    for adjustment in adjustments() {
-        let Some(parts) = operands_of(tokens, &adjustment.pattern) else {
+    for adjustment in ADJUSTMENTS {
+        let Some(parts) = operands_of_pat(tokens, adjustment.pattern) else {
             continue;
         };
         if parts.len() <= adjustment.amount_index {
@@ -382,18 +214,6 @@ fn adjusted_value(
     Ok(None)
 }
 
-/// The payload of an amount, keeping the money it carries.
-///
-/// Upstream's `.quantity(value)` shows money as money and a plain amount as a
-/// plain number.
-fn amount_payload(amount: Value, scaled: f64) -> Payload {
-    match (amount.currency, amount.unit) {
-        (Some(currency), _) => Payload::money(scaled, currency.code),
-        (None, Some(unit)) => Payload::measured(scaled, &unit),
-        (None, None) => Payload::number(scaled),
-    }
-}
-
 /// The card of a query that ends in a tax: `100 + 10% tax` is 110.
 fn with_tax(
     tokens: &[Token],
@@ -409,7 +229,7 @@ fn with_tax(
     if !TAX_WORDS.contains(&name.as_str()) {
         return Ok(None);
     }
-    if tokens[tokens.len() - 2] != percent() {
+    if tokens[tokens.len() - 2] != Token::Op(Operator::Percent) {
         return Ok(None);
     }
     let Some(value) = value_of(&tokens[..tokens.len() - 1], catalog)? else {
@@ -420,7 +240,7 @@ fn with_tax(
     }
     Ok(Some(CalcResult::phrase(
         query,
-        amount_payload(value, value.amount),
+        amount_payload(&value, value.amount),
         "Total",
     )))
 }
@@ -428,7 +248,7 @@ fn with_tax(
 /// A percentage of, between or as.
 struct Ratio {
     /// The shape the query has to have.
-    pattern: Vec<Option<Token>>,
+    pattern: &'static [Pat],
     /// The label the card carries.
     badge: &'static str,
     /// What the two parts make.
@@ -454,302 +274,56 @@ enum RatioKind {
     Scalar,
 }
 
-/// The ratio patterns, in upstream's order.
-fn ratios() -> Vec<Ratio> {
-    vec![
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("as")),
-                Some(percent()),
-                Some(word("of")),
-                None,
-            ],
-            badge: "Percentage",
-            kind: RatioKind::Share,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("as")),
-                Some(word("a")),
-                Some(percent()),
-                Some(word("of")),
-                None,
-            ],
-            badge: "Percentage",
-            kind: RatioKind::Share,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(percent()),
-                Some(word("of")),
-                None,
-            ],
-            badge: "Percentage",
-            kind: RatioKind::Share,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(percent()),
-                Some(word("off")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::Discounted,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(percent()),
-                Some(word("on")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::MarkedUp,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("to")),
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(percent()),
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::ChangeOf,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("to")),
-                None,
-                Some(word("as")),
-                Some(percent()),
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::ChangeOf,
-        },
-        Ratio {
-            pattern: vec![
-                Some(word("what")),
-                Some(percent()),
-                Some(word("is")),
-                None,
-                Some(word("of")),
-                None,
-            ],
-            badge: "Percentage",
-            kind: RatioKind::Share,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(percent()),
-                Some(word("of")),
-                None,
-            ],
-            badge: "Percentage",
-            kind: RatioKind::Share,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(percent()),
-                None,
-            ],
-            badge: "Percentage",
-            kind: RatioKind::Share,
-        },
-        Ratio {
-            pattern: vec![None, Some(word("as")), Some(percent()), None],
-            badge: "Percentage",
-            kind: RatioKind::Share,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(percent()),
-                Some(word("with")),
-                None,
-            ],
-            badge: "Percentage",
-            kind: RatioKind::Together,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("as")),
-                Some(percent()),
-                Some(word("with")),
-                None,
-            ],
-            badge: "Percentage",
-            kind: RatioKind::Together,
-        },
-        Ratio {
-            pattern: vec![None, Some(word("out")), Some(word("of")), None],
-            badge: "Percentage",
-            kind: RatioKind::Share,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("as")),
-                Some(word("discount")),
-                Some(word("off")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::Discounted,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(word("discount")),
-                Some(word("off")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::Discounted,
-        },
-        Ratio {
-            pattern: vec![
-                Some(percent()),
-                Some(word("change")),
-                Some(word("from")),
-                None,
-                Some(word("to")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::ChangeOf,
-        },
-        Ratio {
-            pattern: vec![
-                Some(percent()),
-                Some(word("increase")),
-                Some(word("from")),
-                None,
-                Some(word("to")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::ChangeOf,
-        },
-        Ratio {
-            pattern: vec![
-                Some(percent()),
-                Some(word("decrease")),
-                Some(word("from")),
-                None,
-                Some(word("to")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::ChangeOf,
-        },
-        Ratio {
-            pattern: vec![
-                Some(word("what")),
-                Some(percent()),
-                Some(word("change")),
-                Some(word("is")),
-                None,
-                Some(word("to")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::ChangeOf,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("as")),
-                Some(percent()),
-                Some(word("after")),
-                Some(word("adding")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::Growth,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("as")),
-                Some(percent()),
-                Some(word("after")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::Growth,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(percent()),
-                Some(word("after")),
-                Some(word("adding")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::Growth,
-        },
-        Ratio {
-            pattern: vec![
-                None,
-                Some(word("is")),
-                Some(word("what")),
-                Some(percent()),
-                Some(word("after")),
-                None,
-            ],
-            badge: "Percent Change",
-            kind: RatioKind::Growth,
-        },
-        Ratio {
-            pattern: vec![None, Some(word("as")), Some(percent())],
-            badge: "Percentage",
-            kind: RatioKind::Scalar,
-        },
-        Ratio {
-            pattern: vec![None, Some(word("is")), Some(word("what")), Some(percent())],
-            badge: "Percentage",
-            kind: RatioKind::Scalar,
-        },
-    ]
+macro_rules! ratios {
+    ($([$($tok:tt)+] => $badge:literal, $kind:ident;)*) => {
+        &[$(Ratio {
+            pattern: pat![$($tok)+],
+            badge: $badge,
+            kind: RatioKind::$kind,
+        }),*]
+    };
 }
 
+/// The ratio patterns, in upstream's order.
+const RATIOS: &[Ratio] = ratios! {
+    [_ "as" % "of" _] => "Percentage", Share;
+    [_ "as" "a" % "of" _] => "Percentage", Share;
+    [_ "is" "what" % "of" _] => "Percentage", Share;
+    [_ "is" "what" % "off" _] => "Percent Change", Discounted;
+    [_ "is" "what" % "on" _] => "Percent Change", MarkedUp;
+    [_ "to" _ "is" "what" %] => "Percent Change", ChangeOf;
+    [_ "to" _ "as" %] => "Percent Change", ChangeOf;
+    ["what" % "is" _ "of" _] => "Percentage", Share;
+    [_ "is" % "of" _] => "Percentage", Share;
+    [_ "is" "what" % _] => "Percentage", Share;
+    [_ "as" % _] => "Percentage", Share;
+    [_ "is" "what" % "with" _] => "Percentage", Together;
+    [_ "as" % "with" _] => "Percentage", Together;
+    [_ "out" "of" _] => "Percentage", Share;
+    [_ "as" "discount" "off" _] => "Percent Change", Discounted;
+    [_ "is" "what" "discount" "off" _] => "Percent Change", Discounted;
+    [% "change" "from" _ "to" _] => "Percent Change", ChangeOf;
+    [% "increase" "from" _ "to" _] => "Percent Change", ChangeOf;
+    [% "decrease" "from" _ "to" _] => "Percent Change", ChangeOf;
+    ["what" % "change" "is" _ "to" _] => "Percent Change", ChangeOf;
+    [_ "as" % "after" "adding" _] => "Percent Change", Growth;
+    [_ "as" % "after" _] => "Percent Change", Growth;
+    [_ "is" "what" % "after" "adding" _] => "Percent Change", Growth;
+    [_ "is" "what" % "after" _] => "Percent Change", Growth;
+    [_ "as" %] => "Percentage", Scalar;
+    [_ "is" "what" %] => "Percentage", Scalar;
+};
 /// The card of a query that answers a percentage.
 fn percentage(
     tokens: &[Token],
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    for ratio in ratios() {
-        let Some(parts) = operands_of(tokens, &ratio.pattern) else {
+    for ratio in RATIOS {
+        let Some(parts) = operands_of_pat(tokens, ratio.pattern) else {
             continue;
         };
-        let Some(value) = ratio_value(&ratio, &parts, catalog)? else {
+        let Some(value) = ratio_value(ratio, &parts, catalog) else {
             continue;
         };
         if !value.is_finite() {
@@ -765,85 +339,32 @@ fn percentage(
 }
 
 /// What a ratio pattern makes of its two parts.
-fn ratio_value(
-    ratio: &Ratio,
-    parts: &[Vec<Token>],
-    catalog: &dyn Catalog,
-) -> Result<Option<f64>, UnsupportedArea> {
+fn ratio_value(ratio: &Ratio, parts: &[Vec<Token>], catalog: &dyn Catalog) -> Option<f64> {
     // `0.125 as %` has only one part: the number itself, read as a percentage.
     if ratio.kind == RatioKind::Scalar {
-        if parts.is_empty() {
-            return Ok(None);
-        }
-        return Ok(scalar_of(&parts[0], catalog).map(|value| value * 100.0));
+        return scalar_of(parts.first()?, catalog).map(|value| value * 100.0);
     }
     if parts.len() < 2 {
-        return Ok(None);
+        return None;
     }
-    let value = match ratio.kind {
-        RatioKind::Share => share(&parts[0], &parts[1], catalog)?,
-        RatioKind::Discounted => share(&parts[0], &parts[1], catalog)?.map(|share| 100.0 - share),
-        RatioKind::MarkedUp => share(&parts[0], &parts[1], catalog)?.map(|share| share - 100.0),
-        RatioKind::ChangeOf => share(&parts[1], &parts[0], catalog)?.map(|share| share - 100.0),
+    let share = |part: &[Token], whole: &[Token]| {
+        scalar_of(&wrap_binary(part, Operator::Divide, whole), catalog).map(|value| value * 100.0)
+    };
+    match ratio.kind {
+        RatioKind::Share => share(&parts[0], &parts[1]),
+        RatioKind::Discounted => share(&parts[0], &parts[1]).map(|s| 100.0 - s),
+        RatioKind::MarkedUp => share(&parts[0], &parts[1]).map(|s| s - 100.0),
+        RatioKind::ChangeOf => share(&parts[1], &parts[0]).map(|s| s - 100.0),
         RatioKind::Together => {
-            let together = together(&parts[0], &parts[1]);
-            share(&parts[0], &together, catalog)?
+            let sum = wrap_binary(&parts[0], Operator::Add, &parts[1]);
+            share(&parts[0], &sum)
         }
         RatioKind::Growth => {
-            let base = difference(&parts[0], &parts[1]);
-            share(&parts[1], &base, catalog)?
+            let base = wrap_binary(&parts[0], Operator::Subtract, &parts[1]);
+            share(&parts[1], &base)
         }
         RatioKind::Scalar => None,
-    };
-    Ok(value)
-}
-
-/// The two parts as one sum, as upstream's `CalcPercent.share(_:with:)` builds it.
-fn together(part: &[Token], other: &[Token]) -> Vec<Token> {
-    let mut together = vec![Token::Op(Operator::Open)];
-    together.extend(part.to_vec());
-    together.extend([
-        Token::Op(Operator::Close),
-        Token::Op(Operator::Add),
-        Token::Op(Operator::Open),
-    ]);
-    together.extend(other.to_vec());
-    together.push(Token::Op(Operator::Close));
-    together
-}
-
-/// The first part less the second, as upstream's `CalcPercent.growth(_:after:)` builds it.
-fn difference(part: &[Token], other: &[Token]) -> Vec<Token> {
-    let mut difference = vec![Token::Op(Operator::Open)];
-    difference.extend(part.to_vec());
-    difference.extend([
-        Token::Op(Operator::Close),
-        Token::Op(Operator::Subtract),
-        Token::Op(Operator::Open),
-    ]);
-    difference.extend(other.to_vec());
-    difference.push(Token::Op(Operator::Close));
-    difference
-}
-
-/// One part's share of the whole the two make together.
-///
-/// `10 is what % with 20` is a third: the whole is what the two make together.
-fn share(
-    part: &[Token],
-    whole: &[Token],
-    catalog: &dyn Catalog,
-) -> Result<Option<f64>, UnsupportedArea> {
-    let mut quotient = vec![Token::Op(Operator::Open)];
-    quotient.extend(part.to_vec());
-    quotient.extend([
-        Token::Op(Operator::Close),
-        Token::Op(Operator::Divide),
-        Token::Op(Operator::Open),
-    ]);
-    quotient.extend(whole.to_vec());
-    quotient.push(Token::Op(Operator::Close));
-    Ok(scalar_of(&quotient, catalog).map(|value| value * 100.0))
+    }
 }
 
 /// The card of a rule of three: `if 30 is 20%, what is 50%` is 75.
@@ -876,7 +397,7 @@ fn rule_of_three_amount(
     }
     Ok(Some(CalcResult::phrase(
         query,
-        Payload::number(scaled),
+        amount_payload(&value, scaled),
         "Proportion",
     )))
 }
@@ -890,13 +411,13 @@ fn rule_of_three_percentage(
     let Some((known, known_percent, asked)) = rule_of_three_parts(tokens, false) else {
         return Ok(None);
     };
-    let Some(ratio) = share(&asked, &known, catalog)? else {
+    let Some(ratio) = scalar_of(&wrap_binary(&asked, Operator::Divide, &known), catalog) else {
         return Ok(None);
     };
     let Some(given) = scalar_of(&known_percent, catalog) else {
         return Ok(None);
     };
-    let value = ratio / 100.0 * given;
+    let value = ratio * given;
     if !value.is_finite() {
         return Ok(None);
     }
@@ -914,28 +435,37 @@ fn rule_of_three_parts(
     tokens: &[Token],
     asked_is_percent: bool,
 ) -> Option<(Vec<Token>, Vec<Token>, Vec<Token>)> {
-    let mut words: Vec<Token> = tokens.to_vec();
-    if words.first() == Some(&word("if")) {
-        words.remove(0);
-    }
-    words.retain(|token| *token != Token::Comma);
-    let ask: Vec<Option<Token>> = if asked_is_percent {
-        vec![Some(word("what")), Some(word("is")), None, Some(percent())]
+    let slice = if tokens.first().is_some_and(|t| t.is_ident("if")) {
+        &tokens[1..]
     } else {
-        vec![Some(word("what")), Some(word("is")), None]
+        tokens
     };
-    let mut first: Vec<Option<Token>> = vec![None, Some(word("is")), None, Some(percent())];
-    first.extend(ask.clone());
-    if let Some(parts) = operands_of(&words, &first) {
-        if parts.len() >= 3 {
-            return Some((parts[0].clone(), parts[1].clone(), parts[2].clone()));
+    let words: Vec<Token> = slice
+        .iter()
+        .filter(|token| **token != Token::Comma)
+        .cloned()
+        .collect();
+    let (first, second): (&[Pat], &[Pat]) = if asked_is_percent {
+        (
+            pat![_ "is" _ % "what" "is" _ %],
+            pat![_ % "is" _ "what" "is" _ %],
+        )
+    } else {
+        (
+            pat![_ "is" _ % "what" "is" _],
+            pat![_ % "is" _ "what" "is" _],
+        )
+    };
+    if let Some(parts) = operands_of_pat(&words, first) {
+        let mut it = parts.into_iter();
+        if let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) {
+            return Some((a, b, c));
         }
     }
-    let mut second: Vec<Option<Token>> = vec![None, Some(percent()), Some(word("is")), None];
-    second.extend(ask);
-    if let Some(parts) = operands_of(&words, &second) {
-        if parts.len() >= 3 {
-            return Some((parts[1].clone(), parts[0].clone(), parts[2].clone()));
+    if let Some(parts) = operands_of_pat(&words, second) {
+        let mut it = parts.into_iter();
+        if let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) {
+            return Some((b, a, c));
         }
     }
     None
@@ -947,10 +477,10 @@ fn parse_ratio(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    if tokens.len() < 5 || tokens[0] != word("ratio") || tokens[1] != word("of") {
+    if tokens.len() < 5 || !tokens[0].is_ident("ratio") || !tokens[1].is_ident("of") {
         return Ok(None);
     }
-    let Some(to_index) = tokens.iter().position(|token| *token == word("to")) else {
+    let Some(to_index) = tokens.iter().position(|token| token.is_ident("to")) else {
         return Ok(None);
     };
     if to_index < 2 || to_index + 1 >= tokens.len() {
@@ -971,7 +501,7 @@ fn parse_ratio(
     {
         return Ok(None);
     }
-    let divisor = greatest_common_divisor(a.abs(), b.abs());
+    let divisor = gcd_u64(a.abs() as u64, b.abs() as u64) as f64;
     if divisor <= 0.0 {
         return Ok(None);
     }
@@ -980,40 +510,9 @@ fn parse_ratio(
         Formatter::display(a / divisor),
         Formatter::display(b / divisor)
     );
-    let mut result = CalcResult::phrase(query, Payload::text(&text), "Ratio");
-    result.can_chain = false;
-    Ok(Some(result))
-}
-
-/// The greatest common divisor of two numbers.
-fn greatest_common_divisor(a: f64, b: f64) -> f64 {
-    let (mut x, mut y) = (a, b);
-    while y > 0.0 {
-        let next = x % y;
-        x = y;
-        y = next;
-    }
-    x
-}
-
-/// The value of a run of tokens.
-fn value_of(tokens: &[Token], catalog: &dyn Catalog) -> Result<Option<Value>, UnsupportedArea> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if !value.is_boolean => Ok(Some(value)),
-        Ok(_) => Ok(None),
-        Err(ParseError::NotACalculation) => Ok(None),
-        Err(ParseError::Unsupported(area)) => Err(area),
-    }
-}
-
-/// The number of a run of tokens.
-fn scalar_of(tokens: &[Token], catalog: &dyn Catalog) -> Option<f64> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if value.is_scalar() => Some(value.effective()),
-        _ => None,
-    }
+    Ok(Some(
+        CalcResult::phrase(query, Payload::text(&text), "Ratio").unchained(),
+    ))
 }
 
 #[cfg(test)]

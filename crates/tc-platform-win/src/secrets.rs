@@ -5,7 +5,6 @@
 //! `tc-backup`'s allowlist so credentials are never written in plaintext or exported.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -17,35 +16,30 @@ use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
-use windows::Win32::Storage::FileSystem::{
-    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-};
+
+use crate::win_helpers::{lock_or_recover, replace_file_atomic, write_file_synced, TempFileGuard};
 
 /// Process-wide lock serializing read-modify-write operations on `secrets.dpapi`.
 static SECRETS_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Securely zero a mutable byte slice using volatile writes and a compiler fence
-/// so the optimizer cannot elide the wipe before deallocation.
-pub fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf {
-        // SAFETY: `b` is a valid mutable reference inside `buf`.
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
+fn zeroize_slice<T: Copy>(buf: &mut [T], zero: T) {
+    for slot in buf {
+        // SAFETY: `slot` is a valid mutable reference inside `buf`.
+        unsafe { std::ptr::write_volatile(slot, zero) };
     }
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
+/// Securely zero a mutable byte slice using volatile writes and a compiler fence
+/// so the optimizer cannot elide the wipe before deallocation.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    zeroize_slice(buf, 0);
+}
+
 /// Securely zero a mutable UTF-16 slice using volatile writes and a compiler fence.
 pub fn zeroize_u16_slice(buf: &mut [u16]) {
-    for word in buf {
-        // SAFETY: `word` is a valid mutable reference inside `buf`.
-        unsafe {
-            std::ptr::write_volatile(word, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    zeroize_slice(buf, 0);
 }
 
 /// Securely zero the backing UTF-8 buffer (including spare capacity) of a [`String`]
@@ -65,31 +59,6 @@ pub fn zeroize_string(s: &mut String) {
     }
 }
 
-/// RAII guard that removes a temporary file on drop unless explicitly dismissed
-/// after an atomic `MoveFileExW` replacement succeeds.
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn dismiss(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// RAII guard that securely zeros and frees buffers allocated by `CryptProtectData` /
 /// `CryptUnprotectData`.
 struct OwnedLocalBlob {
@@ -101,14 +70,10 @@ impl Drop for OwnedLocalBlob {
     fn drop(&mut self) {
         if !self.blob.pbData.is_null() {
             if self.wipe_on_drop && self.blob.cbData > 0 {
-                // SAFETY: `pbData` is valid and writable for `cbData` bytes; volatile writes
-                // prevent the optimizer from eliding zeroing of decrypted secret material.
-                unsafe {
-                    for i in 0..(self.blob.cbData as usize) {
-                        std::ptr::write_volatile(self.blob.pbData.add(i), 0);
-                    }
-                }
-                std::sync::atomic::compiler_fence(Ordering::SeqCst);
+                // SAFETY: `pbData` is valid and writable for `cbData` bytes.
+                zeroize_bytes(unsafe {
+                    std::slice::from_raw_parts_mut(self.blob.pbData, self.blob.cbData as usize)
+                });
             }
             // SAFETY: `pbData` was allocated by `CryptProtectData` or `CryptUnprotectData`.
             unsafe {
@@ -237,48 +202,16 @@ fn write_secret_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), S
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("dpapi.{}.{seq}.tmp", std::process::id()));
     let mut tmp_guard = TempFileGuard::new(tmp.clone());
-    {
-        let mut file =
-            std::fs::File::create(&tmp).map_err(|e| format!("create temp secrets failed: {e}"))?;
-        file.write_all(json.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("write temp secrets failed: {e}"))?;
-    }
-
-    let wide_src: Vec<u16> = tmp
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let wide_dst: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // SAFETY: Both paths are valid null-terminated UTF-16 strings; `MOVEFILE_REPLACE_EXISTING`
-    // atomically replaces `path` without a delete-then-rename window.
-    let res = unsafe {
-        MoveFileExW(
-            PCWSTR(wide_src.as_ptr()),
-            PCWSTR(wide_dst.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if let Err(err) = res {
-        return Err(format!("replace secrets failed: {err}"));
-    }
+    write_file_synced(&tmp, json.as_bytes())
+        .map_err(|e| format!("write temp secrets failed: {e}"))?;
+    replace_file_atomic(&tmp, path).map_err(|err| format!("replace secrets failed: {err}"))?;
     tmp_guard.dismiss();
     Ok(())
 }
 
 /// Save a DPAPI-encrypted secret under `key` inside `path`. Passing an empty string deletes `key`.
 pub fn set_secret_at(path: &Path, key: &str, value: &str) -> Result<(), String> {
-    let _guard = SECRETS_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_or_recover(&SECRETS_LOCK);
     let mut map = read_secret_map_strict(path)?;
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -292,9 +225,7 @@ pub fn set_secret_at(path: &Path, key: &str, value: &str) -> Result<(), String> 
 
 /// Read and decrypt a DPAPI-protected secret for `key` from `path`.
 pub fn get_secret_at(path: &Path, key: &str) -> Option<String> {
-    let _guard = SECRETS_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_or_recover(&SECRETS_LOCK);
     let map = read_secret_map_best_effort(path);
     let encoded = map.get(key)?;
     let bytes = BASE64.decode(encoded).ok()?;
@@ -303,9 +234,7 @@ pub fn get_secret_at(path: &Path, key: &str) -> Option<String> {
 
 /// Check whether a non-empty secret entry exists for `key` without decrypting it.
 pub fn has_secret_at(path: &Path, key: &str) -> bool {
-    let _guard = SECRETS_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_or_recover(&SECRETS_LOCK);
     let map = read_secret_map_best_effort(path);
     map.get(key).is_some_and(|v| !v.trim().is_empty())
 }

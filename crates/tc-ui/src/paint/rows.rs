@@ -1,13 +1,10 @@
 //! Standard result row and calculator hero card rendering for `Renderer`.
 
 use windows::core::{IUnknown, Interface};
-use windows::Win32::Graphics::Direct2D::{
-    Common::D2D_RECT_F, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ROUNDED_RECT,
-};
+use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
-use windows_numerics::Vector2;
 
+use crate::d2d_shared::d2d_rect;
 use crate::model::Row;
 use crate::theme::{Appearance, Color, Theme};
 
@@ -28,18 +25,8 @@ impl Renderer {
         compact_master: bool,
     ) {
         let metrics = theme.metrics;
-        let row_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left,
-                top: top + 1.0,
-                right,
-                bottom: top + row_height - 1.0,
-            },
-            radiusX: metrics.radius,
-            radiusY: metrics.radius,
-        };
+        let (rt, rb, r_rad) = (top + 1.0, top + row_height - 1.0, metrics.radius);
 
-        // Pure borderless neutral fill (Raycast Windows 2.13: no outline, no accent bar).
         if is_selected {
             let fill = if row.recording {
                 match theme.appearance {
@@ -49,59 +36,34 @@ impl Renderer {
             } else {
                 theme.selection
             };
-            if let Some(sel) = self.brush(fill) {
-                unsafe {
-                    self.target.FillRoundedRectangle(&row_rect, &sel);
-                }
-            }
+            self.fill_round(left, rt, right, rb, r_rad, fill);
             if row.recording {
                 let border = match theme.appearance {
                     Appearance::Dark => Color::rgba(0xf9, 0x73, 0x16, 0x99),
                     Appearance::Light => Color::rgba(0xea, 0x58, 0x0c, 0x80),
                 };
-                if let Some(ring) = self.brush(border) {
-                    unsafe {
-                        self.target
-                            .DrawRoundedRectangle(&row_rect, &ring, 1.2, None);
-                    }
-                }
+                self.stroke_round(left, rt, right, rb, r_rad, 1.2, border);
             }
         } else if is_hovered {
-            if let Some(hover) = self.brush(theme.hover) {
-                unsafe {
-                    self.target.FillRoundedRectangle(&row_rect, &hover);
-                }
-            }
+            self.fill_round(left, rt, right, rb, r_rad, theme.hover);
         }
 
-        // Row Icon: color swatch (for clipboard colors), real Windows GPU-cached bitmap,
-        // or calm rounded-square glyph badge.
         let icon_size = metrics.icon_size;
         let icon_left = left + 8.0;
         let icon_top = top + (row_height - icon_size) / 2.0;
+        let (icon_r, icon_b) = (icon_left + icon_size, icon_top + icon_size);
         let mut drew_bitmap = false;
 
         if let Some([r, g, b, a]) = row.color_swatch {
-            let swatch = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: icon_left,
-                    top: icon_top,
-                    right: icon_left + icon_size,
-                    bottom: icon_top + icon_size,
-                },
-                radiusX: 5.0,
-                radiusY: 5.0,
-            };
-            if let Some(fill) = self.brush(Color::rgba(r, g, b, a)) {
-                unsafe {
-                    self.target.FillRoundedRectangle(&swatch, &fill);
-                }
-            }
-            if let Some(ring) = self.brush(theme.border) {
-                unsafe {
-                    self.target.DrawRoundedRectangle(&swatch, &ring, 1.0, None);
-                }
-            }
+            self.fill_round(
+                icon_left,
+                icon_top,
+                icon_r,
+                icon_b,
+                5.0,
+                Color::rgba(r, g, b, a),
+            );
+            self.stroke_round(icon_left, icon_top, icon_r, icon_b, 5.0, 1.0, theme.border);
             drew_bitmap = true;
         }
 
@@ -109,13 +71,7 @@ impl Renderer {
             if let (Some(key), Some(bitmap_data)) = (row.icon_key.as_deref(), row.bitmap.as_deref())
             {
                 if let Some(gpu_bitmap) = self.cached_bitmap(key, bitmap_data) {
-                    let is_thumb = key.starts_with("clip-row:");
-                    let dest = D2D_RECT_F {
-                        left: icon_left,
-                        top: icon_top,
-                        right: icon_left + icon_size,
-                        bottom: icon_top + icon_size,
-                    };
+                    let dest = d2d_rect(icon_left, icon_top, icon_r, icon_b);
                     unsafe {
                         self.target.DrawBitmap(
                             &gpu_bitmap,
@@ -125,17 +81,16 @@ impl Renderer {
                             None,
                         );
                     }
-                    if is_thumb {
-                        let frame = D2D1_ROUNDED_RECT {
-                            rect: dest,
-                            radiusX: 3.0,
-                            radiusY: 3.0,
-                        };
-                        if let Some(ring) = self.brush(theme.border) {
-                            unsafe {
-                                self.target.DrawRoundedRectangle(&frame, &ring, 1.0, None);
-                            }
-                        }
+                    if key.starts_with("clip-row:") {
+                        self.stroke_round(
+                            icon_left,
+                            icon_top,
+                            icon_r,
+                            icon_b,
+                            3.0,
+                            1.0,
+                            theme.border,
+                        );
                     }
                     drew_bitmap = true;
                 }
@@ -147,49 +102,35 @@ impl Renderer {
                 Some(icon) => (icon.letter.as_str(), icon.color, icon.kind),
                 None => ("·", theme.text_dim, None),
             };
-            let tile = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: icon_left,
-                    top: icon_top,
-                    right: icon_left + icon_size,
-                    bottom: icon_top + icon_size,
-                },
-                radiusX: 5.0,
-                radiusY: 5.0,
-            };
             let fill_alpha = match theme.appearance {
                 Appearance::Dark => 0.16,
                 Appearance::Light => 0.12,
             };
-            if let Some(bg) = self.brush(tint.with_alpha(fill_alpha)) {
-                unsafe {
-                    self.target.FillRoundedRectangle(&tile, &bg);
-                }
-            }
+            self.fill_round(
+                icon_left,
+                icon_top,
+                icon_r,
+                icon_b,
+                5.0,
+                tint.with_alpha(fill_alpha),
+            );
             if let Some(kind) = vector_kind {
                 self.draw_vector_icon(kind, icon_left, icon_top, icon_size, tint);
             } else if let Some(layout) = self.layout(glyph, &self.icon_format, icon_size, icon_size)
             {
-                if let Some(fg) = self.brush(tint) {
-                    unsafe {
-                        self.target.DrawTextLayout(
-                            Vector2 {
-                                X: icon_left,
-                                Y: icon_top + (icon_size - 16.0) / 2.0,
-                            },
-                            &layout,
-                            &fg,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                    }
-                }
+                self.draw_layout(
+                    &layout,
+                    icon_left,
+                    icon_top + (icon_size - 16.0) / 2.0,
+                    tint,
+                );
             }
         }
 
-        // Right-aligned shortcut / setting value badge and/or muted type accessory.
         let mut cursor_right = right - 10.0;
+        let mid_y = top + row_height / 2.0;
         if !row.shortcut.is_empty() {
-            if row.recording {
+            let used_w = if row.recording {
                 let (pill_bg, pill_border, pill_fg) = match theme.appearance {
                     Appearance::Dark => (
                         Color::rgba(0xf9, 0x73, 0x16, 0x30),
@@ -202,32 +143,18 @@ impl Renderer {
                         Color::rgb(0xc2, 0x41, 0x0c),
                     ),
                 };
-                let pill_w = self.draw_pill_right(
+                self.draw_pill_right(
                     &row.shortcut,
                     cursor_right,
-                    top + row_height / 2.0,
+                    mid_y,
                     pill_bg,
                     pill_border,
                     pill_fg,
-                );
-                cursor_right -= pill_w + 10.0;
+                )
             } else if row.shortcut.contains('+') {
-                let kc_w = self.draw_shortcut_keycaps(
-                    &row.shortcut,
-                    cursor_right,
-                    top + row_height / 2.0,
-                    theme,
-                    false,
-                );
-                cursor_right -= kc_w + 10.0;
+                self.draw_shortcut_keycaps(&row.shortcut, cursor_right, mid_y, theme, false)
             } else if row.shortcut == "On" || row.shortcut == "Off" {
-                let sw_w = self.draw_windows_toggle_switch(
-                    row.shortcut == "On",
-                    cursor_right,
-                    top + row_height / 2.0,
-                    theme,
-                );
-                cursor_right -= sw_w + 10.0;
+                self.draw_windows_toggle_switch(row.shortcut == "On", cursor_right, mid_y, theme)
             } else {
                 let pill_bg = theme.fg_alpha(match theme.appearance {
                     Appearance::Dark => 0.09,
@@ -238,16 +165,16 @@ impl Renderer {
                 } else {
                     theme.text_dim
                 };
-                let pill_w = self.draw_pill_right(
+                self.draw_pill_right(
                     &row.shortcut,
                     cursor_right,
-                    top + row_height / 2.0,
+                    mid_y,
                     pill_bg,
                     Color::rgba(0, 0, 0, 0),
                     pill_fg,
-                );
-                cursor_right -= pill_w + 10.0;
-            }
+                )
+            };
+            cursor_right -= used_w + 10.0;
         }
 
         if !compact_master && !row.accessory.is_empty() {
@@ -256,31 +183,20 @@ impl Renderer {
                 self.layout(&row.accessory, &self.accessory_format, max_acc, 20.0)
             {
                 let acc_w = measure_width(&acc_layout).min(max_acc);
-                if let Some(brush) = self.brush(theme.text_dim) {
-                    unsafe {
-                        self.target.DrawTextLayout(
-                            Vector2 {
-                                X: cursor_right - max_acc,
-                                Y: top + (row_height - 18.0) / 2.0,
-                            },
-                            &acc_layout,
-                            &brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                    }
-                }
+                self.draw_layout(
+                    &acc_layout,
+                    cursor_right - max_acc,
+                    top + (row_height - 18.0) / 2.0,
+                    theme.text_dim,
+                );
                 cursor_right -= acc_w + 16.0;
             }
         }
 
-        // Raycast inline row layout: Title followed immediately (+10px) by muted Subtitle.
         let text_left = icon_left + icon_size + 12.0;
         let available = (cursor_right - text_left).max(0.0);
         let has_inline_detail = !compact_master && !row.detail.is_empty() && available > 110.0;
-
         let max_title_w = if has_inline_detail {
-            // Leave room for inline subtitle if the title is very long, while letting
-            // short/medium titles measure at their exact natural width.
             available.min((available * 0.68).max(160.0))
         } else {
             available
@@ -289,19 +205,12 @@ impl Renderer {
         let mut title_used = 0.0_f32;
         if let Some(layout) = self.layout(&row.name, &self.name_format, max_title_w, 22.0) {
             title_used = measure_width(&layout).min(max_title_w);
-            if let Some(brush) = self.brush(theme.text) {
-                unsafe {
-                    self.target.DrawTextLayout(
-                        Vector2 {
-                            X: text_left,
-                            Y: top + (row_height - 18.5) / 2.0,
-                        },
-                        &layout,
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
-                }
-            }
+            self.draw_layout(
+                &layout,
+                text_left,
+                top + (row_height - 18.5) / 2.0,
+                theme.text,
+            );
         }
 
         if has_inline_detail {
@@ -318,19 +227,12 @@ impl Renderer {
                     } else {
                         theme.text_dim
                     };
-                    if let Some(brush) = self.brush(detail_col) {
-                        unsafe {
-                            self.target.DrawTextLayout(
-                                Vector2 {
-                                    X: detail_left,
-                                    Y: top + (row_height - 18.0) / 2.0,
-                                },
-                                &layout,
-                                &brush,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            );
-                        }
-                    }
+                    self.draw_layout(
+                        &layout,
+                        detail_left,
+                        top + (row_height - 18.0) / 2.0,
+                        detail_col,
+                    );
                 }
             }
         }
@@ -347,28 +249,20 @@ impl Renderer {
         height: f32,
         is_selected: bool,
     ) {
-        let card = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left,
-                top: top + 1.0,
-                right,
-                bottom: top + height - 1.0,
-            },
-            radiusX: theme.metrics.radius,
-            radiusY: theme.metrics.radius,
-        };
         let fill = if is_selected {
             theme.selection
         } else {
             theme.selection.with_alpha(0.03)
         };
-        if let Some(bg) = self.brush(fill) {
-            unsafe {
-                self.target.FillRoundedRectangle(&card, &bg);
-            }
-        }
+        self.fill_round(
+            left,
+            top + 1.0,
+            right,
+            top + height - 1.0,
+            theme.metrics.radius,
+            fill,
+        );
 
-        // Full-height subtle hairline vertical divider interrupted cleanly by a vector `→` arrow.
         let hl = self.hairline();
         let mid_x = (left + (right - left) * 0.50).round();
         let mid_y = top + height * 0.50;
@@ -381,119 +275,89 @@ impl Renderer {
         self.fill_rect(mid_x, mid_y + 14.0, mid_x + hl, top + height - 1.0, div_col);
         self.draw_calc_arrow(mid_x + hl * 0.5, mid_y, theme, is_selected);
 
-        // Neutral borderless token pills on BOTH left and right halves (`fg @ 10%`).
         let pill_bg = theme.fg_alpha(0.10);
         let pill_border = Color::rgba(0, 0, 0, 0);
         let pill_fg = theme.fg_alpha(0.82);
         let dim_token_col = theme.text_tertiary();
 
-        // Left half: optional Color Swatch + syntax-dimmed centered expression + bottom pill.
         let mut lhs_left = left + 16.0;
         let lhs_right = mid_x - 16.0;
         if let Some([r, g, b, a]) = row.color_swatch {
             let sw = 44.0_f32;
             let sw_top = top + (height - sw) / 2.0;
-            let swatch_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: lhs_left,
-                    top: sw_top,
-                    right: lhs_left + sw,
-                    bottom: sw_top + sw,
-                },
-                radiusX: 10.0,
-                radiusY: 10.0,
-            };
+            let (sw_r, sw_b) = (lhs_left + sw, sw_top + sw);
             if a < 255 {
-                if let Some(base) = self.brush(Color::rgb(0x40, 0x40, 0x40)) {
-                    unsafe {
-                        self.target.FillRoundedRectangle(&swatch_rect, &base);
-                    }
-                }
+                self.fill_round(
+                    lhs_left,
+                    sw_top,
+                    sw_r,
+                    sw_b,
+                    10.0,
+                    Color::rgb(0x40, 0x40, 0x40),
+                );
                 let cell = sw / 4.0;
-                if let Some(light) = self.brush(Color::rgb(0x76, 0x76, 0x76)) {
-                    for gy in 0..4 {
-                        for gx in 0..4 {
-                            if (gx + gy) % 2 == 0 {
-                                let tile = D2D_RECT_F {
-                                    left: lhs_left + gx as f32 * cell + 2.0,
-                                    top: sw_top + gy as f32 * cell + 2.0,
-                                    right: (lhs_left + (gx + 1) as f32 * cell - 1.0)
-                                        .min(lhs_left + sw - 2.0),
-                                    bottom: (sw_top + (gy + 1) as f32 * cell - 1.0)
-                                        .min(sw_top + sw - 2.0),
-                                };
-                                unsafe {
-                                    self.target.FillRectangle(&tile, &light);
-                                }
-                            }
+                for gy in 0..4 {
+                    for gx in 0..4 {
+                        if (gx + gy) % 2 == 0 {
+                            self.fill_rect(
+                                lhs_left + gx as f32 * cell + 2.0,
+                                sw_top + gy as f32 * cell + 2.0,
+                                (lhs_left + (gx + 1) as f32 * cell - 1.0).min(sw_r - 2.0),
+                                (sw_top + (gy + 1) as f32 * cell - 1.0).min(sw_b - 2.0),
+                                Color::rgb(0x76, 0x76, 0x76),
+                            );
                         }
                     }
                 }
             }
-            if let Some(fill) = self.brush(Color::rgba(r, g, b, a)) {
-                unsafe {
-                    self.target.FillRoundedRectangle(&swatch_rect, &fill);
-                }
-            }
+            self.fill_round(lhs_left, sw_top, sw_r, sw_b, 10.0, Color::rgba(r, g, b, a));
             let swatch_border = super::detail::color_ramp_border([r, g, b, a], theme.appearance);
-            if let Some(ring) = self.brush(swatch_border) {
-                unsafe {
-                    self.target
-                        .DrawRoundedRectangle(&swatch_rect, &ring, self.hairline(), None);
-                }
-            }
+            self.stroke_round(lhs_left, sw_top, sw_r, sw_b, 10.0, hl, swatch_border);
             lhs_left += sw + 12.0;
         }
 
         let expr_w = (lhs_right - lhs_left).max(0.0);
         let lhs_center = lhs_left + expr_w / 2.0;
         let (formatted_expr, dim_ranges) = format_calc_expression_spans(&row.detail);
-        let (expr_fmt, expr_y_off) = {
-            let probe = self.layout_tabular(&formatted_expr, &self.calc_expr_format, 2000.0, 38.0);
-            if probe.as_ref().is_some_and(|l| measure_width(l) <= expr_w) {
-                (&self.calc_expr_format, 32.0_f32)
-            } else {
-                let probe_med =
-                    self.layout_tabular(&formatted_expr, &self.calc_expr_med_format, 2000.0, 34.0);
-                if probe_med
-                    .as_ref()
-                    .is_some_and(|l| measure_width(l) <= expr_w)
-                {
-                    (&self.calc_expr_med_format, 35.0_f32)
-                } else {
-                    (&self.calc_expr_sm_format, 38.0_f32)
-                }
-            }
+        let expr_y_off = if self
+            .layout_tabular(&formatted_expr, &self.calc_expr_format, 2000.0, 38.0)
+            .is_some_and(|l| measure_width(&l) <= expr_w)
+        {
+            32.0_f32
+        } else if self
+            .layout_tabular(&formatted_expr, &self.calc_expr_med_format, 2000.0, 34.0)
+            .is_some_and(|l| measure_width(&l) <= expr_w)
+        {
+            35.0_f32
+        } else {
+            38.0_f32
         };
-        if let Some(layout) = self.layout_tabular(&formatted_expr, expr_fmt, expr_w, 38.0) {
+        let expr_fmt = if expr_y_off == 32.0 {
+            self.calc_expr_format.clone()
+        } else if expr_y_off == 35.0 {
+            self.calc_expr_med_format.clone()
+        } else {
+            self.calc_expr_sm_format.clone()
+        };
+        if let Some(layout) = self.layout_tabular(&formatted_expr, &expr_fmt, expr_w, 38.0) {
             if !dim_ranges.is_empty() {
                 if let Some(dim_brush) = self.effect_brush(dim_token_col) {
                     if let Ok(effect) = dim_brush.cast::<IUnknown>() {
                         for (start, len) in dim_ranges {
-                            let range = DWRITE_TEXT_RANGE {
-                                startPosition: start,
-                                length: len,
-                            };
                             unsafe {
-                                let _ = layout.SetDrawingEffect(&effect, range);
+                                let _ = layout.SetDrawingEffect(
+                                    &effect,
+                                    DWRITE_TEXT_RANGE {
+                                        startPosition: start,
+                                        length: len,
+                                    },
+                                );
                             }
                         }
                     }
                 }
             }
-            if let Some(brush) = self.brush(theme.text) {
-                unsafe {
-                    self.target.DrawTextLayout(
-                        Vector2 {
-                            X: lhs_left,
-                            Y: top + expr_y_off,
-                        },
-                        &layout,
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
-                }
-            }
+            self.draw_layout(&layout, lhs_left, top + expr_y_off, theme.text);
         }
         let src_badge = if row.source_badge.is_empty() {
             "Expression"
@@ -509,42 +373,31 @@ impl Renderer {
             pill_fg,
         );
 
-        // Right half: symmetric 24px SemiBold answer with tabular figures + neutral bottom pill.
         let ans_left = mid_x + 16.0;
-        let ans_right = right - 16.0;
-        let ans_w = (ans_right - ans_left).max(0.0);
+        let ans_w = (right - 16.0 - ans_left).max(0.0);
         let rhs_center = ans_left + ans_w / 2.0;
-        let (ans_format, ans_y_offset) = {
-            let probe = self.layout_tabular(&row.name, &self.calc_answer_format, 2000.0, 38.0);
-            if probe.as_ref().is_some_and(|l| measure_width(l) <= ans_w) {
-                (&self.calc_answer_format, 32.0_f32)
-            } else {
-                let probe_med =
-                    self.layout_tabular(&row.name, &self.calc_answer_med_format, 2000.0, 34.0);
-                if probe_med
-                    .as_ref()
-                    .is_some_and(|l| measure_width(l) <= ans_w)
-                {
-                    (&self.calc_answer_med_format, 35.0_f32)
-                } else {
-                    (&self.calc_answer_sm_format, 38.0_f32)
-                }
-            }
+        let ans_y_offset = if self
+            .layout_tabular(&row.name, &self.calc_answer_format, 2000.0, 38.0)
+            .is_some_and(|l| measure_width(&l) <= ans_w)
+        {
+            32.0_f32
+        } else if self
+            .layout_tabular(&row.name, &self.calc_answer_med_format, 2000.0, 34.0)
+            .is_some_and(|l| measure_width(&l) <= ans_w)
+        {
+            35.0_f32
+        } else {
+            38.0_f32
         };
-        if let Some(layout) = self.layout_tabular(&row.name, ans_format, ans_w, 38.0) {
-            if let Some(brush) = self.brush(theme.text) {
-                unsafe {
-                    self.target.DrawTextLayout(
-                        Vector2 {
-                            X: ans_left,
-                            Y: top + ans_y_offset,
-                        },
-                        &layout,
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    );
-                }
-            }
+        let ans_format = if ans_y_offset == 32.0 {
+            self.calc_answer_format.clone()
+        } else if ans_y_offset == 35.0 {
+            self.calc_answer_med_format.clone()
+        } else {
+            self.calc_answer_sm_format.clone()
+        };
+        if let Some(layout) = self.layout_tabular(&row.name, &ans_format, ans_w, 38.0) {
+            self.draw_layout(&layout, ans_left, top + ans_y_offset, theme.text);
         }
         let dst_badge = if row.badge.is_empty() {
             "Result"
@@ -561,48 +414,17 @@ impl Renderer {
         );
     }
 
-    /// Precision Direct2D vector `→` arrow centered in the split hero card divider.
     fn draw_calc_arrow(&mut self, cx: f32, cy: f32, theme: &Theme, is_selected: bool) {
         let col = if is_selected {
             theme.text
         } else {
             theme.text_dim
         };
-        let stroke = self.round_stroke.clone();
-        if let Some(brush) = self.brush(col) {
-            unsafe {
-                self.target.DrawLine(
-                    Vector2 { X: cx - 5.5, Y: cy },
-                    Vector2 { X: cx + 5.0, Y: cy },
-                    &brush,
-                    1.5,
-                    stroke.as_ref(),
-                );
-                self.target.DrawLine(
-                    Vector2 {
-                        X: cx + 1.5,
-                        Y: cy - 3.6,
-                    },
-                    Vector2 { X: cx + 5.2, Y: cy },
-                    &brush,
-                    1.5,
-                    stroke.as_ref(),
-                );
-                self.target.DrawLine(
-                    Vector2 {
-                        X: cx + 1.5,
-                        Y: cy + 3.6,
-                    },
-                    Vector2 { X: cx + 5.2, Y: cy },
-                    &brush,
-                    1.5,
-                    stroke.as_ref(),
-                );
-            }
-        }
+        self.draw_line_seg(cx - 5.5, cy, cx + 5.0, cy, 1.5, col);
+        self.draw_line_seg(cx + 1.5, cy - 3.6, cx + 5.2, cy, 1.5, col);
+        self.draw_line_seg(cx + 1.5, cy + 3.6, cx + 5.2, cy, 1.5, col);
     }
 
-    /// Native Windows `28 × 16` Direct2D toggle switch rendered on boolean Settings rows.
     fn draw_windows_toggle_switch(
         &mut self,
         on: bool,
@@ -610,37 +432,24 @@ impl Renderer {
         center_y: f32,
         theme: &Theme,
     ) -> f32 {
-        let w = 28.0_f32;
-        let h = 16.0_f32;
-        let left = right - w;
-        let top = center_y - h * 0.5;
-        let track = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left,
-                top,
-                right,
-                bottom: top + h,
-            },
-            radiusX: h * 0.5,
-            radiusY: h * 0.5,
-        };
+        let (w, h) = (28.0_f32, 16.0_f32);
+        let (left, top) = (right - w, center_y - h * 0.5);
         let track_col = if on {
             theme.accent
         } else {
             theme.fg_alpha(0.18)
         };
-        if let Some(b) = self.brush(track_col) {
-            unsafe {
-                self.target.FillRoundedRectangle(&track, &b);
-            }
-        }
+        self.fill_round(left, top, right, top + h, h * 0.5, track_col);
         if !on {
-            let hl = self.hairline();
-            if let Some(border) = self.brush(theme.fg_alpha(0.24)) {
-                unsafe {
-                    self.target.DrawRoundedRectangle(&track, &border, hl, None);
-                }
-            }
+            self.stroke_round(
+                left,
+                top,
+                right,
+                top + h,
+                h * 0.5,
+                self.hairline(),
+                theme.fg_alpha(0.24),
+            );
         }
         let thumb_r = 5.0_f32;
         let thumb_cx = if on {
@@ -648,29 +457,14 @@ impl Renderer {
         } else {
             left + 3.0 + thumb_r
         };
-        let shadow = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-            point: Vector2 {
-                X: thumb_cx,
-                Y: center_y + 0.6,
-            },
-            radiusX: thumb_r + 0.4,
-            radiusY: thumb_r + 0.4,
-        };
-        if let Some(sh) = self.brush(Color::rgba(0x00, 0x00, 0x00, 0x36)) {
-            unsafe {
-                self.target.FillEllipse(&shadow, &sh);
-            }
-        }
-        let thumb = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-            point: Vector2 {
-                X: thumb_cx,
-                Y: center_y,
-            },
-            radiusX: thumb_r,
-            radiusY: thumb_r,
-        };
+        self.fill_ellipse(
+            thumb_cx,
+            center_y + 0.6,
+            thumb_r + 0.4,
+            thumb_r + 0.4,
+            Color::rgba(0x00, 0x00, 0x00, 0x36),
+        );
         let thumb_col = if on {
-            // Choose crisp dark or white thumb based on active track luminance (>= 4.5:1 even on bright orange accents).
             if theme.accent.relative_luminance() > 0.36 {
                 Color::rgb(0x16, 0x16, 0x18)
             } else {
@@ -679,17 +473,11 @@ impl Renderer {
         } else {
             theme.fg_alpha(0.88)
         };
-        if let Some(tb) = self.brush(thumb_col) {
-            unsafe {
-                self.target.FillEllipse(&thumb, &tb);
-            }
-        }
+        self.fill_ellipse(thumb_cx, center_y, thumb_r, thumb_r, thumb_col);
         w
     }
 }
 
-/// Connector words, prepositions, and prose fillers rendered in Raycast's dimmed
-/// tertiary color (`rgba(255,255,255,0.40)`) inside the Calculator expression card.
 fn is_dimmed_calc_word(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
@@ -734,10 +522,6 @@ fn is_dimmed_calc_word(word: &str) -> bool {
     )
 }
 
-/// Format a Calculator input expression for the left half of the split hero card
-/// (substituting standalone `*` -> `×`, `/` -> `÷`, `-` -> `−`) and return the
-/// UTF-16 `(start, length)` ranges that should be rendered dimmed (operators,
-/// parentheses, and connector words like `till`, `to`, `in`, `of`, `between`).
 pub(super) fn format_calc_expression_spans(expr: &str) -> (String, Vec<(u32, u32)>) {
     let chars: Vec<char> = expr.chars().collect();
     let mut out = String::with_capacity(expr.len() + 4);
@@ -754,7 +538,6 @@ pub(super) fn format_calc_expression_spans(expr: &str) -> (String, Vec<(u32, u32
             continue;
         }
 
-        // Alphabetic / apostrophe word tokens (e.g. `hours`, `till`, `'til`, `nov`).
         if ch.is_alphabetic() || (ch == '\'' && chars.get(i + 1).is_some_and(|c| c.is_alphabetic()))
         {
             let start_i = i;
@@ -773,7 +556,6 @@ pub(super) fn format_calc_expression_spans(expr: &str) -> (String, Vec<(u32, u32
             continue;
         }
 
-        // Numeric / hex / color / date literal runs stay bright (`27`, `3:45pm`, `29/11`, `2026-11-27`, `#ff5500`).
         if ch.is_ascii_digit() || ch == '#' {
             let start_i = i;
             i += 1;
@@ -782,10 +564,7 @@ pub(super) fn format_calc_expression_spans(expr: &str) -> (String, Vec<(u32, u32
                 let prev = chars[i - 1];
                 let next_is_digit = chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
                 if c.is_ascii_alphanumeric()
-                    || c == '.'
-                    || c == ','
-                    || c == ':'
-                    || c == '%'
+                    || matches!(c, '.' | ',' | ':' | '%')
                     || ((c == '/' || c == '-') && prev.is_ascii_digit() && next_is_digit)
                 {
                     i += 1;
@@ -799,7 +578,6 @@ pub(super) fn format_calc_expression_spans(expr: &str) -> (String, Vec<(u32, u32
             continue;
         }
 
-        // Operators and punctuation.
         let prev_ws = i == 0 || chars[i - 1].is_whitespace();
         let next_ws = chars.get(i + 1).is_none_or(|c| c.is_whitespace());
         let (mapped, is_dim) = match ch {

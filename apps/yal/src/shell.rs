@@ -1,7 +1,5 @@
 //! Pure-native Win32 application shell: Direct2D palette, global hotkey
 //! engine, system tray icon, single-instance lock, and cross-process signals.
-//!
-//! Zero browser runtime, zero WebView2, zero Node/Tauri.
 
 use std::sync::{Arc, Mutex};
 
@@ -19,50 +17,30 @@ use tc_ui::{PaletteHandle, Theme, Tokens};
 use crate::features::{default_index_roots, FeatureStores};
 use crate::hotkeys::{self, HotkeyController, BINDING_LAUNCHER_TOGGLE};
 use crate::launcher::{FileSearch, LauncherState, RANKING_FILE};
+use crate::lock_or_recover;
 use crate::native::{
     NativeContext, NativePalette, COMMAND_DISPATCH_HOTKEY, COMMAND_OPEN_SETTINGS,
     INLINE_SNIPPET_PREFIX,
 };
 use crate::open::Runner;
 use crate::palette::PaletteState;
+use crate::tools::settings_prefers_dark;
 
-/// The setting that turns window management on.
 const WINDOW_MANAGEMENT_ENABLED: &str = "windowManagement.enabled";
-/// The setting that lists the window commands in the launcher.
 const WINDOW_MANAGEMENT_SHOW: &str = "windowManagement.showInLauncher";
-/// The setting that holds the gap between windows, in points.
 const WINDOW_MANAGEMENT_GAP: &str = "windowManagement.gap";
-/// The setting that holds the cycling mode.
 const WINDOW_MANAGEMENT_CYCLE: &str = "windowManagement.cycle";
 
-/// The setting that turns the commands pane on.
 const COMMANDS_ENABLED: &str = "commands.enabled";
-/// The setting that turns the custom commands on. Off by default.
 const CUSTOM_COMMANDS_ENABLED: &str = "commands.custom.enabled";
-/// The setting that lists the custom commands in the launcher.
 const CUSTOM_COMMANDS_SHOW: &str = "commands.custom.showInLauncher";
 
-/// The setting that turns file search on. Off by default.
 pub const FILE_SEARCH_ENABLED: &str = "fileSearch.enabled";
-/// The setting that lists files in the launcher.
 pub const FILE_SEARCH_SHOW: &str = "fileSearch.showInLauncher";
-
-/// The name of the file index in the app's own folder.
 pub const INDEX_FILE: &str = "file-index.sqlite3";
-
-/// Cached live fiat & crypto exchange rates in `%APPDATA%\yal\`.
 pub const RATES_FILE: &str = "currency-rates.json";
-
-/// Setting key for CSS `1rem`/`1em` pixel base in Calculator (default `16`).
 const KEY_CALCULATOR_REM_PX: &str = "calculator.remPx";
 
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// The text `yal.exe --help` prints.
 pub fn usage() -> String {
     "YAL - Yet Another Launcher, a fast native Windows keyboard launcher\n\
      \n\
@@ -81,15 +59,12 @@ pub fn usage() -> String {
         .to_string()
 }
 
-/// Run the native YAL application.
 pub fn run(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--quit-running") {
         return quit_running();
     }
 
     let force_onboarding = arguments.iter().any(|a| a == "--onboarding");
-
-    // Single-instance guard: if YAL is already running, wake it and exit.
     let single_instance = WindowsSingleInstance::new();
     if !single_instance.acquire() {
         if force_onboarding {
@@ -100,13 +75,9 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    // Shared slot filled once the native palette window is created on this thread.
     let handle_slot: Arc<Mutex<Option<PaletteHandle>>> = Arc::new(Mutex::new(None));
     let onboarding_bridge = Arc::new(crate::onboarding::OnboardingBridge::new());
 
-    // Multiplex wake, onboarding, and quit signals onto one single OS thread
-    // immediately after acquiring the single-instance lock so neither a second
-    // launch nor `--quit-running` can ever race startup.
     let show_slot = Arc::clone(&handle_slot);
     let show_onboarding = Arc::clone(&onboarding_bridge);
     let onboarding_slot = Arc::clone(&handle_slot);
@@ -145,9 +116,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     let _ = fs.ensure_dir(&paths.cache_dir);
 
     let settings_existed = paths.settings_file.is_file()
-        && std::fs::metadata(&paths.settings_file)
-            .map(|m| m.len() > 2)
-            .unwrap_or(false);
+        && std::fs::metadata(&paths.settings_file).is_ok_and(|m| m.len() > 2);
     let settings = Arc::new(WindowsSettings::load(paths.settings_file.clone()));
     let features = Arc::new(FeatureStores::open(&paths));
     let launcher = Arc::new(build_launcher(&paths, &settings));
@@ -163,27 +132,21 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     let hotkeys = Arc::new(HotkeyController::new());
     let pending_hotkey_command: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    let file_search_enabled = settings.get(FILE_SEARCH_ENABLED).as_deref() != Some("false");
-    let file_watcher = if file_search_enabled {
+    let file_watcher = if settings.get(FILE_SEARCH_ENABLED).as_deref() != Some("false") {
         features.trigger_file_index(Arc::clone(&launcher), Some(Arc::clone(&handle_slot)));
-        const MAX_WATCHED_ROOTS: usize = 32;
         let roots: Vec<_> = default_index_roots(&paths.home_dir)
             .into_iter()
-            .take(MAX_WATCHED_ROOTS)
+            .take(32)
             .collect();
         let fw_features = Arc::clone(&features);
         let fw_launcher = Arc::clone(&launcher);
         let fw_handle_slot = Arc::clone(&handle_slot);
-        match FileWatcher::start(roots, move || {
+        FileWatcher::start(roots, move || {
             fw_features
                 .trigger_file_index(Arc::clone(&fw_launcher), Some(Arc::clone(&fw_handle_slot)));
-        }) {
-            Ok(watcher) => Some(watcher),
-            Err(error) => {
-                eprintln!("yal: file watcher unavailable: {error}");
-                None
-            }
-        }
+        })
+        .map_err(|error| eprintln!("yal: file watcher unavailable: {error}"))
+        .ok()
     } else {
         None
     };
@@ -198,11 +161,9 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
         let source_exe = tc_platform_win::foreground_process_exe();
         let source_ref = source_exe.as_deref();
         match update {
-            ClipboardUpdate::Text(text) => {
-                clip_features.record_clipboard_text(&text, source_ref);
-            }
+            ClipboardUpdate::Text(text) => clip_features.record_clipboard_text(&text, source_ref),
             ClipboardUpdate::Files(paths) => {
-                clip_features.record_clipboard_files(&paths, source_ref);
+                clip_features.record_clipboard_files(&paths, source_ref)
             }
             ClipboardUpdate::Image {
                 width,
@@ -255,8 +216,6 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     let handle = native.handle();
     *lock_or_recover(&handle_slot) = Some(handle);
 
-    // Start the global hotkey service with launcher + per-command bindings,
-    // optional CapsLock Hyperkey, and background auto-expanding snippets.
     let initial_bindings = hotkeys::build_all_bindings(&*settings);
     let hk_pending = Arc::clone(&pending_hotkey_command);
     let hk_runner = Arc::clone(&runner);
@@ -277,19 +236,18 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             return;
         }
         if let Some(entry_id) = hotkeys::command_entry_from_binding(&binding_id) {
-            if hk_onboarding.is_active() {
-                return;
+            if !hk_onboarding.is_active() {
+                dispatch_global_command_hotkey(
+                    entry_id,
+                    handle,
+                    &hk_pending,
+                    &hk_runner,
+                    &hk_features,
+                    &hk_controller,
+                    &hk_settings,
+                    &hk_tools,
+                );
             }
-            dispatch_global_command_hotkey(
-                entry_id,
-                handle,
-                &hk_pending,
-                &hk_runner,
-                &hk_features,
-                &hk_controller,
-                &hk_settings,
-                &hk_tools,
-            );
         }
     }) {
         Ok(service) => {
@@ -297,37 +255,27 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             hotkeys.set_hyperkey_enabled(hotkeys::hyperkey_enabled(&*settings));
             hotkeys.sync_snippet_keywords(&settings, Arc::clone(&features));
         }
-        Err(error) => {
-            eprintln!("yal: global hotkey unavailable: {error}");
-        }
+        Err(error) => eprintln!("yal: global hotkey unavailable: {error}"),
     }
 
-    // Start the native Win32 system tray icon.
     let tray_onboarding = Arc::clone(&onboarding_bridge);
-    let tray = match WindowsTray::spawn(move |action| match action {
+    let tray = WindowsTray::spawn(move |action| match action {
+        TrayAction::Toggle | TrayAction::Open | TrayAction::Settings
+            if tray_onboarding.is_active() =>
+        {
+            tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
+        }
         TrayAction::Toggle => {
-            if tray_onboarding.is_active() {
-                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
-            } else {
-                tc_platform_win::window_control::remember_foreground();
-                tc_ui::post_toggle_from_tray(handle);
-            }
+            tc_platform_win::window_control::remember_foreground();
+            tc_ui::post_toggle_from_tray(handle);
         }
         TrayAction::Open => {
-            if tray_onboarding.is_active() {
-                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
-            } else {
-                tc_platform_win::window_control::remember_foreground();
-                tc_ui::post_show(handle);
-            }
+            tc_platform_win::window_control::remember_foreground();
+            tc_ui::post_show(handle);
         }
         TrayAction::Settings => {
-            if tray_onboarding.is_active() {
-                tc_ui::post_command(handle, crate::onboarding::COMMAND_OPEN_ONBOARDING);
-            } else {
-                tc_platform_win::window_control::remember_foreground();
-                tc_ui::post_command(handle, COMMAND_OPEN_SETTINGS);
-            }
+            tc_platform_win::window_control::remember_foreground();
+            tc_ui::post_command(handle, COMMAND_OPEN_SETTINGS);
         }
         TrayAction::Support => {
             std::thread::spawn(|| {
@@ -337,15 +285,10 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             });
         }
         TrayAction::Quit => tc_ui::post_quit(handle),
-    }) {
-        Ok(tray) => Some(tray),
-        Err(error) => {
-            eprintln!("yal: tray icon unavailable: {error}");
-            None
-        }
-    };
+    })
+    .map_err(|error| eprintln!("yal: tray icon unavailable: {error}"))
+    .ok();
 
-    // Initial visibility strictly after GlobalHotkeyService and WindowsTray are attached.
     let should_onboard = force_onboarding
         || crate::onboarding::should_auto_show_onboarding(
             settings_existed,
@@ -362,10 +305,8 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
         native.show();
     }
 
-    // Block on the native palette's Win32 message loop until Quit.
     native.run();
 
-    // Explicit ordered teardown before releasing the single-instance lock.
     crate::ocr_worker::shutdown_warm_worker();
     onboarding_bridge.force_clear();
     drop(native);
@@ -376,6 +317,15 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     drop(hotkeys.detach());
     single_instance.release();
     Ok(())
+}
+
+fn hide_for_capture(handle: PaletteHandle) -> u64 {
+    if tc_ui::is_visible(handle) {
+        tc_ui::post_close(handle);
+        110
+    } else {
+        0
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,7 +340,7 @@ fn dispatch_global_command_hotkey(
     tools: &Arc<crate::tools::ToolsBridge>,
 ) {
     tc_platform_win::window_control::remember_foreground();
-    let dark_hud = settings_prefers_dark(settings);
+    let dark_hud = settings_prefers_dark(settings.as_ref());
 
     if entry_id == CommandId::Quit.entry_id() {
         tc_ui::post_quit(handle);
@@ -398,87 +348,40 @@ fn dispatch_global_command_hotkey(
     }
 
     if entry_id == CommandId::PasteSequentially.entry_id() {
-        let (item, remaining) = match features.paste_queue_pop_next() {
-            crate::features::PasteNext::Item { item, remaining } => (item, remaining),
-            crate::features::PasteNext::Settling => return,
-            crate::features::PasteNext::Empty => {
-                tc_ui::show_hud("Paste Queue Empty", dark_hud);
-                return;
-            }
-        };
-        let hud = if remaining == 0 {
-            "Paste Queue Complete".to_string()
-        } else {
-            format!("Pasted from Queue ({remaining} left)")
-        };
-        match item.kind {
-            tc_clipboard::ItemKind::Image => {
-                if let Some((w, h, rgba)) = features.load_clipboard_image_rgba(&item) {
-                    hotkeys.suppress_clipboard_for_ms(700);
-                    let _ = tc_platform_win::paste_image_async(w, h, &rgba);
-                }
-            }
-            tc_clipboard::ItemKind::File => {
-                let paths = crate::screens::parse_clipboard_file_paths(&item);
-                if !paths.is_empty() {
-                    hotkeys.suppress_clipboard_for_ms(700);
-                    let _ = tc_platform_win::paste_files_async(&paths);
-                }
-            }
-            tc_clipboard::ItemKind::Text => {
-                if let Some(text) = item.text {
-                    hotkeys.suppress_clipboard_for_ms(700);
-                    let _ = tc_platform_win::copy_and_paste_async(&text);
-                }
-            }
+        if let Some(hud) = features.execute_paste_queue_next(hotkeys) {
+            tc_ui::show_hud(hud, dark_hud);
         }
-        tc_ui::show_hud(hud, dark_hud);
         return;
     }
 
-    if entry_id == crate::launcher::CMD_SCREEN_OCR {
-        let delay = if tc_ui::is_visible(handle) {
-            tc_ui::post_close(handle);
-            110
-        } else {
-            0
-        };
-        crate::tools::launch_screen_ocr(handle, Arc::clone(settings), Arc::clone(tools), delay);
-        return;
-    }
-
-    if entry_id == crate::launcher::CMD_SCREEN_TRANSLATE {
-        let delay = if tc_ui::is_visible(handle) {
-            tc_ui::post_close(handle);
-            110
-        } else {
-            0
-        };
-        crate::tools::launch_screen_translate(Arc::clone(settings), delay);
-        return;
-    }
-
-    if entry_id == crate::launcher::CMD_COLOR_PICKER {
-        let delay = if tc_ui::is_visible(handle) {
-            tc_ui::post_close(handle);
-            110
-        } else {
-            0
-        };
-        crate::tools::launch_color_picker(
-            handle,
-            Arc::clone(features),
-            Arc::clone(settings),
-            Arc::clone(tools),
-            delay,
-        );
-        return;
-    }
-
-    if entry_id.starts_with("command:") {
-        *lock_or_recover(pending_command) = Some(entry_id.to_string());
-        tc_ui::post_command(handle, COMMAND_DISPATCH_HOTKEY);
-        return;
+    match entry_id {
+        crate::launcher::CMD_SCREEN_OCR => {
+            let delay = hide_for_capture(handle);
+            crate::tools::launch_screen_ocr(handle, Arc::clone(settings), Arc::clone(tools), delay);
+            return;
+        }
+        crate::launcher::CMD_SCREEN_TRANSLATE => {
+            let delay = hide_for_capture(handle);
+            crate::tools::launch_screen_translate(Arc::clone(settings), delay);
+            return;
+        }
+        crate::launcher::CMD_COLOR_PICKER => {
+            let delay = hide_for_capture(handle);
+            crate::tools::launch_color_picker(
+                handle,
+                Arc::clone(features),
+                Arc::clone(settings),
+                Arc::clone(tools),
+                delay,
+            );
+            return;
+        }
+        _ if entry_id.starts_with("command:") => {
+            *lock_or_recover(pending_command) = Some(entry_id.to_string());
+            tc_ui::post_command(handle, COMMAND_DISPATCH_HOTKEY);
+            return;
+        }
+        _ => {}
     }
 
     if let Some(snippet_id) = entry_id
@@ -532,29 +435,20 @@ fn dispatch_global_command_hotkey(
     );
 }
 
-fn settings_prefers_dark(settings: &WindowsSettings) -> bool {
-    crate::tools::settings_prefers_dark(settings)
-}
-
 fn build_launcher(paths: &tc_platform::Paths, settings: &WindowsSettings) -> LauncherState {
     let mut launcher = LauncherState::new(paths.data_dir.join(RANKING_FILE));
-
-    // Window Management is enabled by default (toggleable in Settings).
     if settings.get(WINDOW_MANAGEMENT_ENABLED).as_deref() != Some("false") {
-        let show = settings.get(WINDOW_MANAGEMENT_SHOW).as_deref() != Some("false");
-        launcher.set_show_window_commands(show);
+        launcher.set_show_window_commands(
+            settings.get(WINDOW_MANAGEMENT_SHOW).as_deref() != Some("false"),
+        );
     }
 
     let mut commands = CommandSettings::new();
-    if settings.get(COMMANDS_ENABLED).as_deref() == Some("false") {
-        commands.switches.commands_enabled = false;
-    }
-    if settings.get(CUSTOM_COMMANDS_ENABLED).as_deref() == Some("true") {
-        commands.switches.custom_commands_enabled = true;
-    }
-    if settings.get(CUSTOM_COMMANDS_SHOW).as_deref() == Some("false") {
-        commands.switches.custom_commands_in_launcher = false;
-    }
+    commands.switches.commands_enabled = settings.get(COMMANDS_ENABLED).as_deref() != Some("false");
+    commands.switches.custom_commands_enabled =
+        settings.get(CUSTOM_COMMANDS_ENABLED).as_deref() == Some("true");
+    commands.switches.custom_commands_in_launcher =
+        settings.get(CUSTOM_COMMANDS_SHOW).as_deref() != Some("false");
     for command in CommandId::ALL {
         let key = settings_key(command);
         if let Some(alias) = settings.get(&format!("commands.{key}.alias")) {
@@ -574,8 +468,7 @@ fn build_launcher(paths: &tc_platform::Paths, settings: &WindowsSettings) -> Lau
     launcher.set_custom_commands(store.commands().to_vec());
 
     if settings.get(FILE_SEARCH_ENABLED).as_deref() != Some("false") {
-        let index = paths.data_dir.join(INDEX_FILE);
-        if let Ok(store) = tc_files::store::IndexStore::open(&index) {
+        if let Ok(store) = tc_files::store::IndexStore::open(&paths.data_dir.join(INDEX_FILE)) {
             launcher.set_file_search(FileSearch::new(store, paths.home_dir.clone(), Vec::new()));
         }
     }
@@ -583,24 +476,18 @@ fn build_launcher(paths: &tc_platform::Paths, settings: &WindowsSettings) -> Lau
         launcher.set_show_files(true);
     }
 
-    // Load cached exchange rates (or bundled fallback) immediately so currency &
-    // crypto conversions work offline from millisecond zero.
-    let cached_rates = tc_calc::fx::load_rates_cache(&paths.data_dir.join(RATES_FILE));
-    launcher.set_rates(Arc::new(cached_rates));
-
+    launcher.set_rates(Arc::new(tc_calc::fx::load_rates_cache(
+        &paths.data_dir.join(RATES_FILE),
+    )));
     if let Some(rem) = settings
         .get(KEY_CALCULATOR_REM_PX)
         .and_then(|v| v.parse::<f64>().ok())
     {
         launcher.set_rem_px(rem);
     }
-
     launcher
 }
 
-/// Silently refresh fiat & crypto exchange rates in a background thread when the
-/// cached snapshot is missing or older than 24 hours (or immediately if `force` is true).
-/// Never blocks startup or the UI thread.
 pub fn spawn_rates_refresh(
     launcher: Arc<LauncherState>,
     rates_path: std::path::PathBuf,
@@ -618,7 +505,6 @@ pub fn spawn_rates_refresh(
             if !force && snapshot.fetched_at_secs > 0 && age < tc_calc::fx::RATES_REFRESH_SECS {
                 return;
             }
-
             let mut updated = false;
             if let Ok(body) = tc_platform_win::https_get(tc_calc::fx::FIAT_FEED_URL, 10_000) {
                 if let Some((fiat_map, date)) = tc_calc::fx::parse_open_er_api_json(&body) {
@@ -632,7 +518,6 @@ pub fn spawn_rates_refresh(
                     updated = true;
                 }
             }
-
             if updated {
                 let _ = tc_calc::fx::save_rates_cache(&rates_path, &snapshot);
                 launcher.set_rates(Arc::new(snapshot));
@@ -642,28 +527,18 @@ pub fn spawn_rates_refresh(
 
 fn build_palette_state(settings: &WindowsSettings) -> PaletteState {
     let palette = PaletteState::new();
-    let mut guard = palette.lock();
-    let mut own = tc_palette::PaletteSettings::default();
-    if let Some(value) = settings.get(tc_palette::KEY_APPEARANCE) {
-        own.set_appearance(&value);
+    for key in [
+        tc_palette::KEY_APPEARANCE,
+        tc_palette::KEY_ANIMATIONS,
+        tc_palette::KEY_INTERFACE_SIZE,
+        tc_palette::KEY_WINDOW_MODE,
+        tc_palette::KEY_ESCAPE_BEHAVIOUR,
+        tc_palette::KEY_POP_TO_ROOT,
+    ] {
+        if let Some(val) = settings.get(key) {
+            palette.set_setting(key, &val);
+        }
     }
-    if let Some(value) = settings.get(tc_palette::KEY_ANIMATIONS) {
-        own.set_animations(&value);
-    }
-    if let Some(value) = settings.get(tc_palette::KEY_INTERFACE_SIZE) {
-        own.set_interface_size(&value);
-    }
-    if let Some(value) = settings.get(tc_palette::KEY_WINDOW_MODE) {
-        own.set_window_mode(&value);
-    }
-    if let Some(value) = settings.get(tc_palette::KEY_ESCAPE_BEHAVIOUR) {
-        own.set_escape_behaviour(&value);
-    }
-    if let Some(value) = settings.get(tc_palette::KEY_POP_TO_ROOT) {
-        own.set_pop_to_root(&value);
-    }
-    guard.set_settings(own);
-    drop(guard);
     palette
 }
 
@@ -696,31 +571,21 @@ fn resolve_theme(arguments: &[String], settings: &WindowsSettings) -> Result<The
         .position(|argument| argument == "--style-pack")
         .and_then(|at| arguments.get(at + 1))
     {
-        let tokens = Tokens::load(std::path::Path::new(path))
-            .map_err(|error| format!("the style pack could not be worn: {error}"))?;
-        return Ok(tokens.theme());
+        return Tokens::load(std::path::Path::new(path))
+            .map(|t| t.theme())
+            .map_err(|error| format!("the style pack could not be worn: {error}"));
     }
-
-    let appearance = settings
-        .get(tc_palette::KEY_APPEARANCE)
-        .unwrap_or_else(|| "System".to_string());
+    let appearance = settings.get(tc_palette::KEY_APPEARANCE).unwrap_or_default();
     Ok(match appearance.trim().to_ascii_lowercase().as_str() {
         "light" => Theme::light(),
         "dark" => Theme::dark(),
-        _ => {
-            if tc_platform_win::apps_use_dark_theme() {
-                Theme::dark()
-            } else {
-                Theme::light()
-            }
-        }
+        _ if tc_platform_win::apps_use_dark_theme() => Theme::dark(),
+        _ => Theme::light(),
     })
 }
 
 fn quit_running() -> Result<(), String> {
     if tc_platform_win::signal_quit() {
-        // Wait briefly for the running instance to release its single-instance
-        // mutex and executable lock so silent NSIS upgrades never race replacement.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while tc_platform_win::another_instance_is_running() && std::time::Instant::now() < deadline
         {

@@ -5,6 +5,7 @@
 //! the same by answering `None`.
 
 use crate::catalog::Catalog;
+use crate::helpers::stack_lower;
 use crate::math::Math;
 use crate::token::{NumberBase, Operator, Token};
 
@@ -80,17 +81,7 @@ pub fn tokenize(input: &str, catalog: &dyn Catalog) -> Option<Vec<Token>> {
                     if !seen_dot && num_len < 15 {
                         int_acc = int_acc * 10 + u64::from(b - b'0');
                     }
-                    if let Some(s) = &mut overflow_text {
-                        s.push(current);
-                    } else if num_len < num_buf.len() {
-                        num_buf[num_len] = b;
-                        num_len += 1;
-                    } else {
-                        let mut s = String::with_capacity(128);
-                        s.push_str(std::str::from_utf8(&num_buf[..num_len]).unwrap_or(""));
-                        s.push(current);
-                        overflow_text = Some(s);
-                    }
+                    push_num_char(current, &mut num_buf, &mut num_len, &mut overflow_text);
                 } else if current == ','
                     && function_depth.is_none()
                     && index + 1 < chars.len()
@@ -99,17 +90,7 @@ pub fn tokenize(input: &str, catalog: &dyn Catalog) -> Option<Vec<Token>> {
                     // A thousands separator: it is dropped from the literal.
                 } else if current == '.' && !seen_dot {
                     seen_dot = true;
-                    if let Some(s) = &mut overflow_text {
-                        s.push('.');
-                    } else if num_len < num_buf.len() {
-                        num_buf[num_len] = b'.';
-                        num_len += 1;
-                    } else {
-                        let mut s = String::with_capacity(128);
-                        s.push_str(std::str::from_utf8(&num_buf[..num_len]).unwrap_or(""));
-                        s.push('.');
-                        overflow_text = Some(s);
-                    }
+                    push_num_char('.', &mut num_buf, &mut num_len, &mut overflow_text);
                 } else {
                     break;
                 }
@@ -128,17 +109,7 @@ pub fn tokenize(input: &str, catalog: &dyn Catalog) -> Option<Vec<Token>> {
                 }
                 if end > digits {
                     for &c in &chars[index..end] {
-                        if let Some(s) = &mut overflow_text {
-                            s.push(c);
-                        } else if num_len < num_buf.len() {
-                            num_buf[num_len] = c as u8;
-                            num_len += 1;
-                        } else {
-                            let mut s = String::with_capacity(128);
-                            s.push_str(std::str::from_utf8(&num_buf[..num_len]).unwrap_or(""));
-                            s.push(c);
-                            overflow_text = Some(s);
-                        }
+                        push_num_char(c, &mut num_buf, &mut num_len, &mut overflow_text);
                     }
                     index = end;
                     is_shorthand = true;
@@ -345,6 +316,22 @@ pub fn tokenize(input: &str, catalog: &dyn Catalog) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
+/// Appends an ASCII numeric character into the stack buffer, spilling to heap only past 64 bytes.
+#[inline]
+fn push_num_char(ch: char, buf: &mut [u8; 64], len: &mut usize, overflow: &mut Option<String>) {
+    if let Some(s) = overflow {
+        s.push(ch);
+    } else if *len < buf.len() {
+        buf[*len] = ch as u8;
+        *len += 1;
+    } else {
+        let mut s = String::with_capacity(128);
+        s.push_str(std::str::from_utf8(&buf[..*len]).unwrap_or(""));
+        s.push(ch);
+        *overflow = Some(s);
+    }
+}
+
 /// The base a radix prefix stands for, as upstream's `CalcTokenizer.literalBase`.
 fn literal_base(prefix: char) -> Option<NumberBase> {
     match prefix {
@@ -416,61 +403,56 @@ fn spoken_root_head(word: &str) -> Option<&'static str> {
 }
 
 /// A word operator and where it ends, as upstream's `CalcTokenizer.wordOperator`.
+#[inline]
 fn word_operator(word: &str, chars: &[char], index: usize) -> Option<(Vec<Token>, usize)> {
-    let attached =
-        index < chars.len() && (chars[index].is_numeric() || is_combining_mark(chars[index]));
-    if attached {
+    if index < chars.len() && (chars[index].is_numeric() || is_combining_mark(chars[index])) {
         return None;
     }
-    if word.eq_ignore_ascii_case("per") {
-        if let Some(end) = following_words(&["cent"], chars, index) {
-            Some((vec![Token::Op(Operator::Percent)], end))
-        } else {
-            Some((vec![Token::Op(Operator::Divide)], index))
+    let low = stack_lower::<10>(word)?;
+    match low.as_str() {
+        "per" => match following_words(&["cent"], chars, index) {
+            Some(end) => Some((vec![Token::Op(Operator::Percent)], end)),
+            None => Some((vec![Token::Op(Operator::Divide)], index)),
+        },
+        "percent" | "percentage" => Some((vec![Token::Op(Operator::Percent)], index)),
+        "exponent" => Some((vec![Token::Op(Operator::Power)], index)),
+        "raised" => {
+            let end = following_words(&["to"], chars, index)?;
+            let power_end = following_words(&["the", "power", "of"], chars, end).unwrap_or(end);
+            Some((vec![Token::Op(Operator::Power)], power_end))
         }
-    } else if word.eq_ignore_ascii_case("percent") || word.eq_ignore_ascii_case("percentage") {
-        Some((vec![Token::Op(Operator::Percent)], index))
-    } else if word.eq_ignore_ascii_case("exponent") {
-        Some((vec![Token::Op(Operator::Power)], index))
-    } else if word.eq_ignore_ascii_case("raised") {
-        let end = following_words(&["to"], chars, index)?;
-        let power_end = following_words(&["the", "power", "of"], chars, end).unwrap_or(end);
-        Some((vec![Token::Op(Operator::Power)], power_end))
-    } else if word.eq_ignore_ascii_case("plus") {
-        Some((vec![Token::Op(Operator::Add)], index))
-    } else if word.eq_ignore_ascii_case("minus") {
-        Some((vec![Token::Op(Operator::Subtract)], index))
-    } else if word.eq_ignore_ascii_case("times") {
-        Some((vec![Token::Op(Operator::Multiply)], index))
-    } else if word.eq_ignore_ascii_case("squared") {
-        Some((vec![Token::Op(Operator::Power), Token::Number(2.0)], index))
-    } else if word.eq_ignore_ascii_case("cubed") {
-        Some((vec![Token::Op(Operator::Power), Token::Number(3.0)], index))
-    } else if word.eq_ignore_ascii_case("divided") || word.eq_ignore_ascii_case("multiplied") {
-        let end = following_words(&["by"], chars, index)?;
-        let op = if word.eq_ignore_ascii_case("divided") {
-            Operator::Divide
-        } else {
-            Operator::Multiply
-        };
-        Some((vec![Token::Op(op)], end))
-    } else if word.eq_ignore_ascii_case("to") {
-        if let Some(end) = following_words(&["the", "power", "of"], chars, index) {
-            return Some((vec![Token::Op(Operator::Power)], end));
+        "plus" => Some((vec![Token::Op(Operator::Add)], index)),
+        "minus" => Some((vec![Token::Op(Operator::Subtract)], index)),
+        "times" => Some((vec![Token::Op(Operator::Multiply)], index)),
+        "squared" => Some((vec![Token::Op(Operator::Power), Token::Number(2.0)], index)),
+        "cubed" => Some((vec![Token::Op(Operator::Power), Token::Number(3.0)], index)),
+        "divided" | "multiplied" => {
+            let end = following_words(&["by"], chars, index)?;
+            let op = if low.as_str() == "divided" {
+                Operator::Divide
+            } else {
+                Operator::Multiply
+            };
+            Some((vec![Token::Op(op)], end))
         }
-        // `3 to the 9`: only a digit after `the`, so `to the nearest 10` keeps
-        // rounding.
-        let end = following_words(&["the"], chars, index)?;
-        if end >= chars.len() || !chars[end].is_whitespace() {
-            return None;
+        "to" => {
+            if let Some(end) = following_words(&["the", "power", "of"], chars, index) {
+                return Some((vec![Token::Op(Operator::Power)], end));
+            }
+            // `3 to the 9`: only a digit after `the`, so `to the nearest 10` keeps
+            // rounding.
+            let end = following_words(&["the"], chars, index)?;
+            if end >= chars.len() || !chars[end].is_whitespace() {
+                return None;
+            }
+            let next = chars[end + 1..].iter().find(|c| !c.is_whitespace());
+            if next.is_some_and(|c| c.is_numeric()) {
+                Some((vec![Token::Op(Operator::Power)], end))
+            } else {
+                None
+            }
         }
-        let next = chars[end + 1..].iter().find(|c| !c.is_whitespace());
-        if next.map(|c| c.is_numeric()) != Some(true) {
-            return None;
-        }
-        Some((vec![Token::Op(Operator::Power)], end))
-    } else {
-        None
+        _ => None,
     }
 }
 
@@ -669,54 +651,25 @@ fn compound_unit(
     let mut raw_buf = [0u8; 64];
     let mut low_buf = [0u8; 64];
     let mut len = 0usize;
-    let mut fits_ascii = true;
     let mut any_upper = false;
-    for ch in prefix.chars() {
-        let b = match ch {
-            '²' => b'2',
-            '³' => b'3',
-            c if c.is_ascii() => c as u8,
-            _ => {
-                fits_ascii = false;
-                break;
-            }
-        };
-        if len >= 64 {
-            fits_ascii = false;
-            break;
-        }
-        if b.is_ascii_uppercase() {
-            any_upper = true;
-        }
-        raw_buf[len] = b;
-        low_buf[len] = b.to_ascii_lowercase();
-        len += 1;
-    }
-    if fits_ascii && len < 64 {
+    let mut fits_ascii = push_ascii_unit_chars(
+        prefix.chars(),
+        &mut raw_buf,
+        &mut low_buf,
+        &mut len,
+        &mut any_upper,
+    ) && len < raw_buf.len();
+    if fits_ascii {
         raw_buf[len] = sep_byte;
         low_buf[len] = sep_byte;
         len += 1;
-        for &ch in &chars[right_start..end] {
-            let b = match ch {
-                '²' => b'2',
-                '³' => b'3',
-                c if c.is_ascii() => c as u8,
-                _ => {
-                    fits_ascii = false;
-                    break;
-                }
-            };
-            if len >= 64 {
-                fits_ascii = false;
-                break;
-            }
-            if b.is_ascii_uppercase() {
-                any_upper = true;
-            }
-            raw_buf[len] = b;
-            low_buf[len] = b.to_ascii_lowercase();
-            len += 1;
-        }
+        fits_ascii = push_ascii_unit_chars(
+            chars[right_start..end].iter().copied(),
+            &mut raw_buf,
+            &mut low_buf,
+            &mut len,
+            &mut any_upper,
+        );
     }
     if fits_ascii {
         let raw_str = std::str::from_utf8(&raw_buf[..len]).unwrap_or("");
@@ -750,41 +703,54 @@ fn compound_unit(
 }
 
 #[inline]
+fn push_ascii_unit_chars(
+    iter: impl Iterator<Item = char>,
+    raw: &mut [u8; 64],
+    low: &mut [u8; 64],
+    len: &mut usize,
+    any_upper: &mut bool,
+) -> bool {
+    for ch in iter {
+        let b = match ch {
+            '²' => b'2',
+            '³' => b'3',
+            c if c.is_ascii() => c as u8,
+            _ => return false,
+        };
+        if *len >= raw.len() {
+            return false;
+        }
+        if b.is_ascii_uppercase() {
+            *any_upper = true;
+        }
+        raw[*len] = b;
+        low[*len] = b.to_ascii_lowercase();
+        *len += 1;
+    }
+    true
+}
+
+#[inline]
 fn is_standard_spaced_unit_prefix(prefix: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "nautical",
-        "light",
-        "astronomical",
-        "troy",
-        "short",
-        "long",
-        "sq",
-        "square",
-        "metric",
-        "acre",
-        "fl",
-        "cu",
-        "cubic",
-        "uk",
-        "imperial",
-        "newton",
-        "lb",
-        "lbf",
-        "pound",
-    ];
-    PREFIXES.iter().any(|&p| prefix.eq_ignore_ascii_case(p))
+    let Some(low) = stack_lower::<16>(prefix) else {
+        return false;
+    };
+    matches_words!(
+        low.as_str();
+        "nautical" "light" "astronomical" "troy" "short" "long" "sq" "square" "metric"
+        "acre" "fl" "cu" "cubic" "uk" "imperial" "newton" "lb" "lbf" "pound"
+    )
 }
 
 /// Short scale only: the engine reads canonical English, where a billion is 10^9.
 fn magnitude_scale(word: &str) -> Option<f64> {
-    match word {
-        "thousand" => Some(1e3),
-        "million" => Some(1e6),
-        "billion" => Some(1e9),
-        "trillion" => Some(1e12),
-        "quadrillion" => Some(1e15),
-        _ => None,
-    }
+    match_map!(word;
+        "thousand" => 1e3,
+        "million" => 1e6,
+        "billion" => 1e9,
+        "trillion" => 1e12,
+        "quadrillion" => 1e15,
+    )
 }
 
 /// The scale of a whole magnitude word following a literal, and where it ends.

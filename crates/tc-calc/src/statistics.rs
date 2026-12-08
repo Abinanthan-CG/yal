@@ -7,20 +7,46 @@
 //! reduction ran, so `min` and `max` are told apart on the card.
 
 use crate::catalog::Catalog;
-use crate::parser::Parser;
-use crate::result::{CalcResult, Payload};
+use crate::helpers::{amount_payload, value_of};
+use crate::result::CalcResult;
 use crate::token::{Operator, Token};
-use crate::value::{ParseError, UnsupportedArea, Value};
+use crate::value::UnsupportedArea;
 
-/// A reduction and the words that ask for it.
-struct Statistic {
-    /// The words the phrase starts with.
-    head: Vec<String>,
-    /// The function the phrase is lowered to.
-    function: &'static str,
-    /// The badge the card wears.
-    badge: &'static str,
+macro_rules! stats_table {
+    ($([$($w:literal),+] => $func:literal, $badge:literal;)*) => {
+        &[$((&[$($w),+], $func, $badge)),*]
+    };
 }
+
+/// The reductions, in upstream's order.
+const STATS: &[(&[&str], &str, &str)] = stats_table! {
+    ["average", "of"] => "average", "Average";
+    ["avg", "of"] => "average", "Average";
+    ["mean", "of"] => "average", "Average";
+    ["midpoint", "between"] => "average", "Average";
+    ["midpoint", "of"] => "average", "Average";
+    ["halfway", "between"] => "average", "Average";
+    ["sum", "of"] => "sum", "Sum";
+    ["total", "of"] => "sum", "Sum";
+    ["min", "of"] => "min", "Minimum";
+    ["smaller", "of"] => "min", "Minimum";
+    ["lesser", "of"] => "min", "Minimum";
+    ["max", "of"] => "max", "Maximum";
+    ["larger", "of"] => "max", "Maximum";
+    ["greater", "of"] => "max", "Maximum";
+    ["median", "of"] => "median", "Median";
+    ["count", "of"] => "count", "Count";
+    ["standard", "deviation", "of"] => "stddev", "Standard Deviation";
+    ["std", "dev", "of"] => "stddev", "Standard Deviation";
+    ["stddev", "of"] => "stddev", "Standard Deviation";
+    ["gcd", "of"] => "gcd", "Result";
+    ["gcf", "of"] => "gcd", "Result";
+    ["greatest", "common", "divisor", "of"] => "gcd", "Result";
+    ["greatest", "common", "factor", "of"] => "gcd", "Result";
+    ["lcm", "of"] => "lcm", "Result";
+    ["lowest", "common", "multiple", "of"] => "lcm", "Result";
+    ["least", "common", "multiple", "of"] => "lcm", "Result";
+};
 
 /// The card of a reduction over a spoken list.
 pub fn evaluate(
@@ -34,34 +60,27 @@ pub fn evaluate(
     let Some(Token::Ident(lead)) = tokens.first() else {
         return Ok(None);
     };
-    let statistics = statistics();
-    if !statistics.iter().any(|statistic| {
-        statistic
-            .head
-            .first()
-            .map(|word| word == lead)
-            .unwrap_or(false)
-    }) {
+    if !STATS.iter().any(|(head, _, _)| head[0] == lead) {
         return Ok(None);
     }
-    for statistic in &statistics {
-        if !starts_with(tokens, &statistic.head) {
+    for &(head, function, badge) in STATS {
+        if !Token::starts_with_idents(tokens, head) {
             continue;
         }
-        let items = split_list(&tokens[statistic.head.len()..]);
+        let items = split_list(&tokens[head.len()..]);
         if items.len() < 2 {
             return Ok(None);
         }
         // Lowered to the function call, so a list is reduced exactly as `sum(…)` is.
         let mut call = vec![
-            Token::Ident(statistic.function.to_string()),
+            Token::Ident(function.to_string()),
             Token::Op(Operator::Open),
         ];
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 call.push(Token::Comma);
             }
-            call.extend(item.to_vec());
+            call.extend_from_slice(item);
         }
         call.push(Token::Op(Operator::Close));
         let Some(value) = value_of(&call, catalog)? else {
@@ -69,60 +88,11 @@ pub fn evaluate(
         };
         return Ok(Some(CalcResult::phrase(
             query,
-            amount_payload(value),
-            statistic.badge,
+            amount_payload(&value, value.amount),
+            badge,
         )));
     }
     Ok(None)
-}
-
-/// The reductions, in upstream's order.
-fn statistics() -> Vec<Statistic> {
-    let rows: [(&str, &str, &str); 25] = [
-        ("average of", "average", "Average"),
-        ("avg of", "average", "Average"),
-        ("mean of", "average", "Average"),
-        ("midpoint between", "average", "Average"),
-        ("midpoint of", "average", "Average"),
-        ("halfway between", "average", "Average"),
-        ("sum of", "sum", "Sum"),
-        ("total of", "sum", "Sum"),
-        ("min of", "min", "Minimum"),
-        ("smaller of", "min", "Minimum"),
-        ("lesser of", "min", "Minimum"),
-        ("max of", "max", "Maximum"),
-        ("larger of", "max", "Maximum"),
-        ("greater of", "max", "Maximum"),
-        ("median of", "median", "Median"),
-        ("count of", "count", "Count"),
-        ("standard deviation of", "stddev", "Standard Deviation"),
-        ("std dev of", "stddev", "Standard Deviation"),
-        ("stddev of", "stddev", "Standard Deviation"),
-        ("gcd of", "gcd", "Result"),
-        ("gcf of", "gcd", "Result"),
-        ("greatest common divisor of", "gcd", "Result"),
-        ("greatest common factor of", "gcd", "Result"),
-        ("lcm of", "lcm", "Result"),
-        ("lowest common multiple of", "lcm", "Result"),
-    ];
-    let mut table: Vec<Statistic> = rows
-        .iter()
-        .map(|(phrase, function, badge)| Statistic {
-            head: phrase.split(' ').map(str::to_string).collect(),
-            function,
-            badge,
-        })
-        .collect();
-    // Upstream's own list ends with the third spelling of the least common multiple.
-    table.push(Statistic {
-        head: "least common multiple of"
-            .split(' ')
-            .map(str::to_string)
-            .collect(),
-        function: "lcm",
-        badge: "Result",
-    });
-    table
 }
 
 /// The items of a list, split on a top-level `,` or `and`.
@@ -139,7 +109,7 @@ fn split_list(tokens: &[Token]) -> Vec<Vec<Token>> {
         if *token == Token::Op(Operator::Close) {
             depth -= 1;
         }
-        if depth == 0 && (*token == Token::Comma || *token == Token::Ident("and".to_string())) {
+        if depth == 0 && (*token == Token::Comma || token.is_ident("and")) {
             if current.is_empty() {
                 return Vec::new();
             }
@@ -154,34 +124,4 @@ fn split_list(tokens: &[Token]) -> Vec<Vec<Token>> {
     }
     items.push(current);
     items
-}
-
-/// Whether the tokens start with these words.
-fn starts_with(tokens: &[Token], head: &[String]) -> bool {
-    if tokens.len() < head.len() {
-        return false;
-    }
-    head.iter()
-        .enumerate()
-        .all(|(index, word)| tokens[index] == Token::Ident(word.clone()))
-}
-
-/// The payload of an amount, keeping the money and the measure it carries.
-fn amount_payload(amount: Value) -> Payload {
-    match (amount.currency, amount.unit) {
-        (Some(currency), _) => Payload::money(amount.amount, currency.code),
-        (None, Some(unit)) => Payload::measured(amount.amount, &unit),
-        (None, None) => Payload::number(amount.amount),
-    }
-}
-
-/// The value of a run of tokens.
-fn value_of(tokens: &[Token], catalog: &dyn Catalog) -> Result<Option<Value>, UnsupportedArea> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if !value.is_boolean => Ok(Some(value)),
-        Ok(_) => Ok(None),
-        Err(ParseError::NotACalculation) => Ok(None),
-        Err(ParseError::Unsupported(area)) => Err(area),
-    }
 }

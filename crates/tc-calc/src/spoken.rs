@@ -8,29 +8,14 @@
 //! have.
 
 use crate::catalog::Catalog;
+use crate::helpers::{
+    first_pat_match, money_or_number_payload, operands_of_pat, scalar_of, value_of, wrap_binary,
+    Pat, MAX_EXACT_INTEGER,
+};
 use crate::math::Math;
-use crate::parser::Parser;
 use crate::result::{CalcResult, Payload};
-use crate::token::{operands_of, Operator, Token};
-use crate::value::{ParseError, UnsupportedArea, Value};
-
-/// The words that mean a phrase of this kind is being asked for.
-const KEYWORDS: [&str; 14] = [
-    "remainder",
-    "prime",
-    "clamp",
-    "root",
-    "to",
-    "choose",
-    "combination",
-    "combinations",
-    "permutation",
-    "permutations",
-    "logarithm",
-    "log",
-    "what",
-    "multiplier",
-];
+use crate::token::{Operator, Token};
+use crate::value::UnsupportedArea;
 
 /// The card of a phrase of math asked in words.
 pub fn evaluate(
@@ -38,9 +23,17 @@ pub fn evaluate(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    if !tokens.iter().any(|token| match token {
-        Token::Ident(name) => KEYWORDS.contains(&name.as_str()),
-        _ => false,
+    if !tokens.iter().any(|token| {
+        matches!(
+            token,
+            Token::Ident(name)
+                if matches_words!(
+                    name.as_str();
+                    "remainder" "prime" "clamp" "root" "to" "choose"
+                    "combination" "combinations" "permutation" "permutations"
+                    "logarithm" "log" "what" "multiplier"
+                )
+        )
     }) {
         return Ok(None);
     }
@@ -74,16 +67,7 @@ fn remainder(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    let Some(parts) = operands_of(
-        tokens,
-        &[
-            Some(word("remainder")),
-            Some(word("of")),
-            None,
-            Some(Token::Op(Operator::Divide)),
-            None,
-        ],
-    ) else {
+    let Some(parts) = operands_of_pat(tokens, pat!["remainder" "of" _ / _]) else {
         return Ok(None);
     };
     let Some(dividend) = scalar_of(&parts[0], catalog) else {
@@ -112,25 +96,19 @@ fn prime(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    let patterns = [
-        vec![
-            Some(word("is")),
-            None,
-            Some(word("a")),
-            Some(word("prime")),
-            Some(word("number")),
-        ],
-        vec![Some(word("is")), None, Some(word("a")), Some(word("prime"))],
-        vec![Some(word("is")), None, Some(word("prime"))],
-        vec![Some(word("is")), Some(word("prime")), None],
+    const PATTERNS: &[&[Pat]] = &[
+        pat!["is" _ "a" "prime" "number"],
+        pat!["is" _ "a" "prime"],
+        pat!["is" _ "prime"],
+        pat!["is" "prime" _],
     ];
-    let Some(parts) = first_match(tokens, &patterns) else {
+    let Some(parts) = first_pat_match(tokens, PATTERNS) else {
         return Ok(None);
     };
     let Some(value) = scalar_of(&parts[0], catalog) else {
         return Ok(None);
     };
-    if value < 0.0 || value.round() != value || value > 9_007_199_254_740_992.0 {
+    if value < 0.0 || value.round() != value || value > MAX_EXACT_INTEGER {
         return Ok(None);
     }
     let text = if is_prime(value as u64) {
@@ -138,9 +116,9 @@ fn prime(
     } else {
         "false"
     };
-    let mut result = CalcResult::phrase(query, Payload::text(text), "Prime Number");
-    result.can_chain = false;
-    Ok(Some(result))
+    Ok(Some(
+        CalcResult::phrase(query, Payload::text(text), "Prime Number").unchained(),
+    ))
 }
 
 /// Whether a whole number is prime, as upstream's `CalcSpokenMath.isPrime`.
@@ -198,37 +176,22 @@ fn power(base: u64, exponent: u64, modulo: u64) -> u64 {
     }
     result
 }
-
 /// A value held between two bounds: `clamp 20 between 5 and 15`.
 fn clamp(
     tokens: &[Token],
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    if tokens.first() != Some(&word("clamp")) {
+    if !tokens.first().is_some_and(|t| t.is_ident("clamp")) {
         return Ok(None);
     }
-    let patterns = [
-        vec![
-            Some(word("clamp")),
-            None,
-            Some(word("between")),
-            None,
-            Some(word("and")),
-            None,
-        ],
-        vec![
-            Some(word("clamp")),
-            None,
-            Some(word("from")),
-            None,
-            Some(word("to")),
-            None,
-        ],
+    const PATTERNS: &[&[Pat]] = &[
+        pat!["clamp" _ "between" _ "and" _],
+        pat!["clamp" _ "from" _ "to" _],
     ];
-    let parts = if let Some(matched) = first_match(tokens, &patterns) {
+    let parts = if let Some(matched) = first_pat_match(tokens, PATTERNS) {
         matched
-    } else if tokens.len() == 4 && tokens[1..].iter().all(number_value) {
+    } else if tokens.len() == 4 && tokens[1..].iter().all(|t| t.number_value().is_some()) {
         tokens[1..]
             .iter()
             .map(|token| vec![token.clone()])
@@ -236,20 +199,26 @@ fn clamp(
     } else {
         return Ok(None);
     };
-    let Some(span) = value_of(&combined(&parts[2], Operator::Subtract, &parts[1]), catalog)? else {
+    let Some(span) = value_of(
+        &wrap_binary(&parts[2], Operator::Subtract, &parts[1]),
+        catalog,
+    )?
+    else {
         return Ok(None);
     };
     if span.amount < 0.0 {
         return Ok(None);
     }
-    let mut call = vec![word("max"), Token::Op(Operator::Open)];
-    call.extend(parts[1].to_vec());
-    call.push(Token::Comma);
-    call.push(word("min"));
+    let mut call = Vec::with_capacity(parts[0].len() + parts[1].len() + parts[2].len() + 7);
+    call.push(Token::Ident("max".to_string()));
     call.push(Token::Op(Operator::Open));
-    call.extend(parts[0].to_vec());
+    call.extend_from_slice(&parts[1]);
     call.push(Token::Comma);
-    call.extend(parts[2].to_vec());
+    call.push(Token::Ident("min".to_string()));
+    call.push(Token::Op(Operator::Open));
+    call.extend_from_slice(&parts[0]);
+    call.push(Token::Comma);
+    call.extend_from_slice(&parts[2]);
     call.push(Token::Op(Operator::Close));
     call.push(Token::Op(Operator::Close));
     let Some(clamped) = value_of(&call, catalog)? else {
@@ -257,7 +226,7 @@ fn clamp(
     };
     Ok(Some(CalcResult::phrase(
         query,
-        amount_payload(clamped),
+        money_or_number_payload(&clamped),
         "Clamped",
     )))
 }
@@ -268,8 +237,7 @@ fn root(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    let Some(parts) = operands_of(tokens, &[None, Some(word("root")), Some(word("of")), None])
-    else {
+    let Some(parts) = operands_of_pat(tokens, pat![_ "root" "of" _]) else {
         return Ok(None);
     };
     let Some(degree) = scalar_of(&parts[0], catalog) else {
@@ -297,77 +265,25 @@ fn proportion(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    let missing_third = [
-        vec![
-            None,
-            Some(word("is")),
-            Some(word("to")),
-            None,
-            Some(word("as")),
-            Some(word("what")),
-            Some(word("is")),
-            Some(word("to")),
-            None,
-        ],
-        vec![
-            None,
-            Some(word("to")),
-            None,
-            Some(word("as")),
-            Some(word("what")),
-            Some(word("to")),
-            None,
-        ],
-        vec![
-            None,
-            Some(word("to")),
-            None,
-            Some(word("is")),
-            Some(word("what")),
-            Some(word("to")),
-            None,
-        ],
+    const MISSING_THIRD: &[&[Pat]] = &[
+        pat![_ "is" "to" _ "as" "what" "is" "to" _],
+        pat![_ "to" _ "as" "what" "to" _],
+        pat![_ "to" _ "is" "what" "to" _],
     ];
-    let missing_fourth = [
-        vec![
-            None,
-            Some(word("is")),
-            Some(word("to")),
-            None,
-            Some(word("as")),
-            None,
-            Some(word("is")),
-            Some(word("to")),
-            Some(word("what")),
-        ],
-        vec![
-            None,
-            Some(word("to")),
-            None,
-            Some(word("as")),
-            None,
-            Some(word("to")),
-            Some(word("what")),
-        ],
-        vec![
-            None,
-            Some(word("to")),
-            None,
-            Some(word("is")),
-            None,
-            Some(word("to")),
-            Some(word("what")),
-        ],
+    const MISSING_FOURTH: &[&[Pat]] = &[
+        pat![_ "is" "to" _ "as" _ "is" "to" "what"],
+        pat![_ "to" _ "as" _ "to" "what"],
+        pat![_ "to" _ "is" _ "to" "what"],
     ];
-    let product = if let Some(parts) = first_match(tokens, &missing_third) {
-        combined(
-            &combined(&parts[0], Operator::Multiply, &parts[2]),
+    let product = if let Some(parts) = first_pat_match(tokens, MISSING_THIRD) {
+        wrap_binary(
+            &wrap_binary(&parts[0], Operator::Multiply, &parts[2]),
             Operator::Divide,
             &parts[1],
         )
-    } else if let Some(parts) = first_match(tokens, &missing_fourth) {
-        combined(
-            &combined(&parts[1], Operator::Multiply, &parts[2]),
+    } else if let Some(parts) = first_pat_match(tokens, MISSING_FOURTH) {
+        wrap_binary(
+            &wrap_binary(&parts[1], Operator::Multiply, &parts[2]),
             Operator::Divide,
             &parts[0],
         )
@@ -382,7 +298,7 @@ fn proportion(
     }
     Ok(Some(CalcResult::phrase(
         query,
-        amount_payload(value),
+        money_or_number_payload(&value),
         "Proportion",
     )))
 }
@@ -393,36 +309,20 @@ fn combinatorics(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    let shapes: [(Vec<Option<Token>>, bool, bool); 7] = [
-        (
-            vec![None, Some(word("combinations")), Some(word("of")), None],
-            true,
-            true,
-        ),
-        (
-            vec![None, Some(word("combination")), Some(word("of")), None],
-            true,
-            true,
-        ),
-        (
-            vec![None, Some(word("permutations")), Some(word("of")), None],
-            false,
-            true,
-        ),
-        (
-            vec![None, Some(word("permutation")), Some(word("of")), None],
-            false,
-            true,
-        ),
-        (vec![None, Some(word("choose")), None], true, false),
-        (vec![None, Some(word("combination")), None], true, false),
-        (vec![None, Some(word("permutation")), None], false, false),
+    const SHAPES: &[(&[Pat], bool, bool)] = &[
+        (pat![_ "combinations" "of" _], true, true),
+        (pat![_ "combination" "of" _], true, true),
+        (pat![_ "permutations" "of" _], false, true),
+        (pat![_ "permutation" "of" _], false, true),
+        (pat![_ "choose" _], true, false),
+        (pat![_ "combination" _], true, false),
+        (pat![_ "permutation" _], false, false),
     ];
-    for (pattern, combination, count_first) in &shapes {
-        let Some(parts) = operands_of(tokens, pattern) else {
+    for &(pattern, combination, count_first) in SHAPES {
+        let Some(parts) = operands_of_pat(tokens, pattern) else {
             continue;
         };
-        let (n_tokens, k_tokens) = if *count_first {
+        let (n_tokens, k_tokens) = if count_first {
             (&parts[1], &parts[0])
         } else {
             (&parts[0], &parts[1])
@@ -433,10 +333,10 @@ fn combinatorics(
         let Some(k) = scalar_of(k_tokens, catalog) else {
             return Ok(None);
         };
-        let Some(count) = arrangements(n, k, *combination) else {
+        let Some(count) = arrangements(n, k, combination) else {
             return Ok(None);
         };
-        let badge = if *combination {
+        let badge = if combination {
             "Combinations"
         } else {
             "Permutations"
@@ -449,7 +349,6 @@ fn combinatorics(
     }
     Ok(None)
 }
-
 /// `nCk` or `nPk` by running the product, so neither ever forms a factorial
 /// larger than its answer.
 fn arrangements(n: f64, k: f64, combination: bool) -> Option<f64> {
@@ -478,98 +377,37 @@ fn logarithm(
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    let value_first = [
-        vec![Some(word("logarithm")), None, Some(word("base")), None],
-        vec![
-            Some(word("logarithm")),
-            Some(word("of")),
-            None,
-            Some(word("to")),
-            Some(word("base")),
-            None,
-        ],
-        vec![
-            Some(word("logarithm")),
-            Some(word("of")),
-            None,
-            Some(word("with")),
-            Some(word("base")),
-            None,
-        ],
-        vec![
-            None,
-            Some(word("is")),
-            None,
-            Some(Token::Op(Operator::Power)),
-            Some(word("what")),
-        ],
-        vec![
-            None,
-            Some(word("is")),
-            None,
-            Some(word("to")),
-            Some(word("what")),
-            Some(word("power")),
-        ],
+    const VALUE_FIRST: &[&[Pat]] = &[
+        pat!["logarithm" _ "base" _],
+        pat!["logarithm" "of" _ "to" "base" _],
+        pat!["logarithm" "of" _ "with" "base" _],
+        pat![_ "is" _ ^ "what"],
+        pat![_ "is" _ "to" "what" "power"],
     ];
-    let base_first = [
-        vec![
-            Some(word("logarithm")),
-            Some(word("base")),
-            None,
-            Some(word("of")),
-            None,
-        ],
-        vec![
-            Some(word("log")),
-            Some(word("base")),
-            None,
-            Some(word("of")),
-            None,
-        ],
-        vec![Some(word("logarithm")), None, Some(word("of")), None],
-        vec![
-            None,
-            Some(word("to")),
-            Some(word("what")),
-            Some(word("power")),
-            Some(word("is")),
-            None,
-        ],
-        vec![
-            None,
-            Some(word("to")),
-            Some(word("what")),
-            Some(Token::Op(Operator::Power)),
-            Some(word("is")),
-            None,
-        ],
-        vec![
-            None,
-            Some(word("with")),
-            Some(word("what")),
-            Some(word("power")),
-            Some(word("is")),
-            None,
-        ],
-        vec![
-            None,
-            Some(word("with")),
-            Some(word("what")),
-            Some(Token::Op(Operator::Power)),
-            Some(word("is")),
-            None,
-        ],
+    const BASE_FIRST: &[&[Pat]] = &[
+        pat!["logarithm" "base" _ "of" _],
+        pat!["log" "base" _ "of" _],
+        pat!["logarithm" _ "of" _],
+        pat![_ "to" "what" "power" "is" _],
+        pat![_ "to" "what" ^ "is" _],
+        pat![_ "with" "what" "power" "is" _],
+        pat![_ "with" "what" ^ "is" _],
     ];
     let mut candidates: Vec<(Vec<Token>, Vec<Token>)> = Vec::new();
-    for pattern in &value_first {
-        if let Some(parts) = operands_of(tokens, pattern) {
-            candidates.push((parts[0].clone(), parts[1].clone()));
+    for &pattern in VALUE_FIRST {
+        if let Some(parts) = operands_of_pat(tokens, pattern) {
+            let mut it = parts.into_iter();
+            if let (Some(value), Some(base)) = (it.next(), it.next()) {
+                candidates.push((value, base));
+            }
         }
     }
-    for pattern in &base_first {
-        if let Some(parts) = operands_of(tokens, pattern) {
-            candidates.push((parts[1].clone(), parts[0].clone()));
+    for &pattern in BASE_FIRST {
+        if let Some(parts) = operands_of_pat(tokens, pattern) {
+            let mut it = parts.into_iter();
+            if let (Some(base), Some(value)) = (it.next(), it.next()) {
+                candidates.push((value, base));
+            }
         }
     }
     for (value_tokens, base_tokens) in candidates {
@@ -591,123 +429,50 @@ fn logarithm(
     Ok(None)
 }
 
-/// A relation and what it does to a ratio.
-type Relation = (&'static str, fn(f64) -> f64);
-
 /// A multiplier: `5 as multiplier of 1` is `5x`.
 fn multiplier(
     tokens: &[Token],
     query: &str,
     catalog: &dyn Catalog,
 ) -> Result<Option<CalcResult>, UnsupportedArea> {
-    if !tokens.contains(&word("multiplier")) {
+    if !Token::has_ident(tokens, "multiplier") {
         return Ok(None);
     }
-    let leads: [Vec<Token>; 3] = [
-        vec![word("as"), word("multiplier")],
-        vec![word("as"), word("a"), word("multiplier")],
-        vec![word("is"), word("what"), word("multiplier")],
+    type MultiplierPat = (&'static [Pat], bool, fn(f64) -> f64);
+    const MULTIPLIER_PATS: &[MultiplierPat] = &[
+        (pat![_ "as" "multiplier" "of" _], false, |r| r),
+        (pat![_ "as" "multiplier" "on" _], false, |r| r - 1.0),
+        (pat![_ "as" "multiplier" "off" _], false, |r| 1.0 - r),
+        (pat![_ "to" _ "as" "multiplier"], true, |r| r),
+        (pat![_ "as" "a" "multiplier" "of" _], false, |r| r),
+        (pat![_ "as" "a" "multiplier" "on" _], false, |r| r - 1.0),
+        (pat![_ "as" "a" "multiplier" "off" _], false, |r| 1.0 - r),
+        (pat![_ "to" _ "as" "a" "multiplier"], true, |r| r),
+        (pat![_ "is" "what" "multiplier" "of" _], false, |r| r),
+        (pat![_ "is" "what" "multiplier" "on" _], false, |r| r - 1.0),
+        (pat![_ "is" "what" "multiplier" "off" _], false, |r| 1.0 - r),
+        (pat![_ "to" _ "is" "what" "multiplier"], true, |r| r),
     ];
-    let relations: [Relation; 3] = [
-        ("of", |ratio| ratio),
-        ("on", |ratio| ratio - 1.0),
-        ("off", |ratio| 1.0 - ratio),
-    ];
-    for lead in &leads {
-        for (relation, adjust) in relations {
-            let mut pattern: Vec<Option<Token>> = vec![None];
-            pattern.extend(lead.iter().cloned().map(Some));
-            pattern.push(Some(word(relation)));
-            pattern.push(None);
-            let Some(parts) = operands_of(tokens, &pattern) else {
-                continue;
-            };
-            let Some(ratio) = scalar_of(&combined(&parts[0], Operator::Divide, &parts[1]), catalog)
-            else {
-                continue;
-            };
-            return Ok(multiplier_card(adjust(ratio), query));
-        }
-        let mut pattern: Vec<Option<Token>> = vec![None, Some(word("to")), None];
-        pattern.extend(lead.iter().cloned().map(Some));
-        let Some(parts) = operands_of(tokens, &pattern) else {
+    for &(pattern, invert, adjust) in MULTIPLIER_PATS {
+        let Some(parts) = operands_of_pat(tokens, pattern) else {
             continue;
         };
-        let Some(ratio) = scalar_of(&combined(&parts[1], Operator::Divide, &parts[0]), catalog)
-        else {
+        let (num, den) = if invert {
+            (&parts[1], &parts[0])
+        } else {
+            (&parts[0], &parts[1])
+        };
+        let Some(ratio) = scalar_of(&wrap_binary(num, Operator::Divide, den), catalog) else {
             continue;
         };
-        return Ok(multiplier_card(ratio, query));
+        return Ok(multiplier_card(adjust(ratio), query));
     }
     Ok(None)
 }
 
 /// The card of a multiplier.
 fn multiplier_card(value: f64, query: &str) -> Option<CalcResult> {
-    if !value.is_finite() {
-        return None;
-    }
-    let mut result = CalcResult::phrase(query, Payload::suffixed(value, "x"), "Multiplier");
-    result.can_chain = false;
-    Some(result)
-}
-
-/// The first pattern the query matches.
-fn first_match(tokens: &[Token], patterns: &[Vec<Option<Token>>]) -> Option<Vec<Vec<Token>>> {
-    for pattern in patterns {
-        if let Some(parts) = operands_of(tokens, pattern) {
-            return Some(parts);
-        }
-    }
-    None
-}
-
-/// Two amounts and the operation between them, through the typed parser.
-fn combined(left: &[Token], operator: Operator, right: &[Token]) -> Vec<Token> {
-    let mut combined = vec![Token::Op(Operator::Open)];
-    combined.extend(left.to_vec());
-    combined.push(Token::Op(Operator::Close));
-    combined.push(Token::Op(operator));
-    combined.push(Token::Op(Operator::Open));
-    combined.extend(right.to_vec());
-    combined.push(Token::Op(Operator::Close));
-    combined
-}
-
-/// Whether a token is a plain number.
-fn number_value(token: &Token) -> bool {
-    matches!(token, Token::Number(_) | Token::CompactNumber(_))
-}
-
-/// The payload of an amount, keeping the money it carries.
-fn amount_payload(amount: Value) -> Payload {
-    match amount.currency {
-        Some(currency) => Payload::money(amount.amount, currency.code),
-        None => Payload::number(amount.amount),
-    }
-}
-
-/// The value of a run of tokens.
-fn value_of(tokens: &[Token], catalog: &dyn Catalog) -> Result<Option<Value>, UnsupportedArea> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if !value.is_boolean => Ok(Some(value)),
-        Ok(_) => Ok(None),
-        Err(ParseError::NotACalculation) => Ok(None),
-        Err(ParseError::Unsupported(area)) => Err(area),
-    }
-}
-
-/// The number of a run of tokens.
-fn scalar_of(tokens: &[Token], catalog: &dyn Catalog) -> Option<f64> {
-    let mut parser = Parser::new(tokens);
-    match parser.parse(catalog) {
-        Ok(value) if value.is_scalar() => Some(value.effective()),
-        _ => None,
-    }
-}
-
-/// A word token.
-fn word(text: &str) -> Token {
-    Token::Ident(text.to_string())
+    value
+        .is_finite()
+        .then(|| CalcResult::phrase(query, Payload::suffixed(value, "x"), "Multiplier").unchained())
 }

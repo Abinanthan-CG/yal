@@ -3,7 +3,9 @@ use tc_ui::Color;
 
 use crate::features::FeatureStores;
 use crate::hotkeys::HotkeyController;
-use crate::launcher::{ResultRow, CALCULATOR_SECTION, COMMAND_SECTION, FILE_SECTION};
+use crate::launcher::{
+    ResultRow, CALCULATOR_SECTION, CMD_COLOR_PICKER, CMD_SCREEN_OCR, COMMAND_SECTION, FILE_SECTION,
+};
 use crate::onboarding::OnboardingBridge;
 use crate::palette::{PaletteState, SettingRow};
 use crate::tools::{

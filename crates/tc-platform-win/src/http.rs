@@ -17,6 +17,8 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_STATUS_CODE,
 };
 
+use crate::win_helpers::to_wide;
+
 /// Maximum response body size for in-memory text fetches (2 MiB — exchange rate JSON feeds).
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -58,7 +60,7 @@ fn crack_and_validate_url(
     if trimmed.is_empty() {
         return Err("URL is empty".to_string());
     }
-    let wide_url: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_url = to_wide(trimmed);
 
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; wide_url.len().max(256)];
@@ -77,63 +79,49 @@ fn crack_and_validate_url(
         ..Default::default()
     };
 
+    // SAFETY: `wide_url` is NUL-terminated; pass the slice excluding the trailing NUL.
     unsafe {
         WinHttpCrackUrl(&wide_url[..wide_url.len() - 1], 0, &mut comps)
             .map_err(|e| format!("invalid URL: {e}"))?;
     }
-
-    // Reject embedded `user:pass@host` credentials to prevent URL authority confusion / SSRF.
     if comps.dwUserNameLength != 0 || comps.dwPasswordLength != 0 {
         return Err("URLs containing embedded userinfo credentials are not permitted".to_string());
     }
-
     let is_http = comps.nScheme == WINHTTP_INTERNET_SCHEME(1);
     let is_https = comps.nScheme == WINHTTP_INTERNET_SCHEME(2);
     if !is_http && !is_https {
         return Err("only http:// and https:// schemes are supported".to_string());
     }
-
     let host_len = comps.dwHostNameLength as usize;
     if host_len == 0 {
         return Err("URL host is empty".to_string());
     }
-    let host_str = String::from_utf16_lossy(&host_buf[..host_len]);
-
-    match policy {
-        UrlPolicy::HttpsOnly => {
-            if !is_https {
-                return Err("only https:// URLs are permitted".to_string());
+    if !is_https {
+        let host_str = String::from_utf16_lossy(&host_buf[..host_len]);
+        match policy {
+            UrlPolicy::HttpsOnly => return Err("only https:// URLs are permitted".to_string()),
+            UrlPolicy::HttpsOrLoopbackHttp
+                if !(host_str.eq_ignore_ascii_case("localhost")
+                    || matches!(host_str.as_str(), "127.0.0.1" | "[::1]" | "::1")) =>
+            {
+                return Err(
+                    "only https:// or localhost http:// endpoints are permitted".to_string()
+                );
             }
-        }
-        UrlPolicy::HttpsOrLoopbackHttp => {
-            if !is_https {
-                let is_loopback = host_str.eq_ignore_ascii_case("localhost")
-                    || host_str == "127.0.0.1"
-                    || host_str == "[::1]"
-                    || host_str == "::1";
-                if !is_loopback {
-                    return Err(
-                        "only https:// or localhost http:// endpoints are permitted".to_string()
-                    );
-                }
-            }
+            UrlPolicy::HttpsOrLoopbackHttp => {}
         }
     }
 
-    let port = comps.nPort;
-    let path_len = comps.dwUrlPathLength as usize;
-
-    let mut host: Vec<u16> = host_buf[..host_len].to_vec();
+    let mut host = host_buf[..host_len].to_vec();
     host.push(0);
-
-    let mut path: Vec<u16> = if path_len > 0 {
+    let path_len = comps.dwUrlPathLength as usize;
+    let mut path = if path_len > 0 {
         path_buf[..path_len].to_vec()
     } else {
         vec![b'/' as u16]
     };
     path.push(0);
-
-    Ok((is_https, port, host, path))
+    Ok((is_https, comps.nPort, host, path))
 }
 
 /// Returns `true` when `url` passes WinHTTP parsing as `https://` or loopback `http://`
@@ -165,7 +153,7 @@ fn open_http_request(
         }
     }
 
-    let agent: Vec<u16> = "YAL-Launcher/1.2\0".encode_utf16().collect();
+    let agent = to_wide("YAL-Launcher/1.2");
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(agent.as_ptr()),
@@ -191,7 +179,7 @@ fn open_http_request(
     }
     let connect = WinHttpHandle(connect);
 
-    let verb: Vec<u16> = method.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb = to_wide(method);
     let flags = if is_https {
         WINHTTP_FLAG_SECURE
     } else {
@@ -266,8 +254,15 @@ fn open_http_request(
     })
 }
 
-fn read_text_response(open: &OpenHttpRequest) -> Result<String, String> {
-    let mut body = Vec::new();
+fn stream_response(
+    open: &OpenHttpRequest,
+    max_bytes: usize,
+    limit_err: impl FnOnce() -> String,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: usize = 0;
+    let mut limit_err = Some(limit_err);
     loop {
         let mut available: u32 = 0;
         unsafe {
@@ -277,28 +272,43 @@ fn read_text_response(open: &OpenHttpRequest) -> Result<String, String> {
         if available == 0 {
             break;
         }
-        let chunk_len = (available as usize).min(64 * 1024);
-        if body.len().saturating_add(chunk_len) > MAX_RESPONSE_BYTES {
-            return Err("HTTP response exceeded size limit".to_string());
-        }
-        let start = body.len();
-        body.resize(start + chunk_len, 0);
+        let to_read = (available as usize).min(buf.len());
         let mut read: u32 = 0;
         unsafe {
             WinHttpReadData(
                 open.request.0,
-                body[start..].as_mut_ptr() as *mut c_void,
-                chunk_len as u32,
+                buf.as_mut_ptr() as *mut c_void,
+                to_read as u32,
                 &mut read,
             )
             .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
         }
-        body.truncate(start + read as usize);
         if read == 0 {
             break;
         }
+        let n = read as usize;
+        total = total
+            .checked_add(n)
+            .ok_or_else(|| "HTTP response size overflow".to_string())?;
+        if total > max_bytes {
+            return Err((limit_err.take().unwrap())());
+        }
+        on_chunk(&buf[..n])?;
     }
+    Ok(total)
+}
 
+fn read_text_response(open: &OpenHttpRequest) -> Result<String, String> {
+    let mut body = Vec::new();
+    stream_response(
+        open,
+        MAX_RESPONSE_BYTES,
+        || "HTTP response exceeded size limit".to_string(),
+        |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
     String::from_utf8(body).map_err(|e| format!("response was not valid UTF-8: {e}"))
 }
 
@@ -353,50 +363,21 @@ pub fn https_download_to_file(
     timeout_ms: i32,
 ) -> Result<usize, String> {
     let open = open_http_request("GET", url, UrlPolicy::HttpsOnly, &[], None, timeout_ms)?;
-
     let mut file = std::fs::File::create(dest)
         .map_err(|e| format!("could not create `{}`: {e}", dest.display()))?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total: usize = 0;
-
-    let result = (|| -> Result<usize, String> {
-        loop {
-            let mut available: u32 = 0;
-            unsafe {
-                WinHttpQueryDataAvailable(open.request.0, &mut available)
-                    .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
-            }
-            if available == 0 {
-                break;
-            }
-            let to_read = (available as usize).min(buf.len());
-            let mut read: u32 = 0;
-            unsafe {
-                WinHttpReadData(
-                    open.request.0,
-                    buf.as_mut_ptr() as *mut c_void,
-                    to_read as u32,
-                    &mut read,
-                )
-                .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
-            }
-            if read == 0 {
-                break;
-            }
-            let n = read as usize;
-            total = total
-                .checked_add(n)
-                .ok_or_else(|| "download size overflow".to_string())?;
-            if total > max_bytes {
-                return Err(format!("download exceeded limit ({max_bytes} bytes)"));
-            }
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("write failed: {e}"))?;
-        }
+    let result = stream_response(
+        &open,
+        max_bytes,
+        || format!("download exceeded limit ({max_bytes} bytes)"),
+        |chunk| {
+            file.write_all(chunk)
+                .map_err(|e| format!("write failed: {e}"))
+        },
+    )
+    .and_then(|total| {
         file.flush().map_err(|e| format!("flush failed: {e}"))?;
         Ok(total)
-    })();
-
+    });
     if result.is_err() {
         drop(file);
         let _ = std::fs::remove_file(dest);

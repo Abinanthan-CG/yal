@@ -12,8 +12,7 @@ use std::path::Path;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+    CreateCompatibleDC, GetDIBits, GetObjectW, BITMAP, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
@@ -21,6 +20,8 @@ use windows::Win32::UI::Shell::{
     SHGFI_LARGEICON, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+use crate::win_helpers::{path_to_wide, to_wide, top_down_32bpp_bmi, OwnedGdiObj, OwnedMemDc};
 
 /// Premultiplied top-down RGBA bitmap ready for Direct2D GPU upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,10 +63,7 @@ pub fn extract_icon(target: &str) -> Option<IconImage> {
 /// Ask Windows' `IShellItemImageFactory` for a 48x48 icon (works for `.lnk`,
 /// `.exe`, folders, and `shell:AppsFolder\<AUMID>`).
 pub fn shell_item_icon(parsing_name: &str) -> Option<IconImage> {
-    let wide: Vec<u16> = parsing_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = to_wide(parsing_name);
 
     unsafe {
         let factory: IShellItemImageFactory =
@@ -73,20 +71,14 @@ pub fn shell_item_icon(parsing_name: &str) -> Option<IconImage> {
         let bitmap = factory
             .GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_ICONONLY)
             .ok()?;
-        let image = hbitmap_to_premultiplied_rgba(bitmap, None);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        image
+        let _bmp_guard = OwnedGdiObj(HGDIOBJ(bitmap.0));
+        hbitmap_to_premultiplied_rgba(bitmap, None)
     }
 }
 
 /// Fallback icon lookup via `SHGetFileInfoW` for plain file/executable paths.
 pub fn application_icon(path: &Path) -> Option<IconImage> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = path_to_wide(path);
 
     unsafe {
         let mut file_info = SHFILEINFOW::default();
@@ -105,24 +97,15 @@ pub fn application_icon(path: &Path) -> Option<IconImage> {
             fIcon: BOOL(1),
             ..Default::default()
         };
-        if GetIconInfo(hicon, &mut info).is_err() {
-            let _ = DestroyIcon(hicon);
+        let got = GetIconInfo(hicon, &mut info).is_ok();
+        let _ = DestroyIcon(hicon);
+        if !got {
             return None;
         }
-        let mask = if !info.hbmMask.is_invalid() {
-            Some(info.hbmMask)
-        } else {
-            None
-        };
-        let image = hbitmap_to_premultiplied_rgba(info.hbmColor, mask);
-        if !info.hbmColor.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
-        }
-        if !info.hbmMask.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
-        }
-        let _ = DestroyIcon(hicon);
-        image
+        let _color_guard = OwnedGdiObj(HGDIOBJ(info.hbmColor.0));
+        let _mask_guard = OwnedGdiObj(HGDIOBJ(info.hbmMask.0));
+        let mask = (!info.hbmMask.is_invalid()).then_some(info.hbmMask);
+        hbitmap_to_premultiplied_rgba(info.hbmColor, mask)
     }
 }
 
@@ -148,24 +131,14 @@ unsafe fn hbitmap_to_premultiplied_rgba(
         return None;
     }
 
-    let dc = CreateCompatibleDC(None);
-    if dc.is_invalid() {
+    let dc = OwnedMemDc(CreateCompatibleDC(None));
+    if dc.0.is_invalid() {
         return None;
     }
-    let mut info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32), // Top-down rows.
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut info = top_down_32bpp_bmi(width as i32, height as i32);
     let mut pixels = vec![0u8; (width * height * 4) as usize];
     let rows = GetDIBits(
-        dc,
+        dc.0,
         color_bitmap,
         0,
         height,
@@ -174,19 +147,15 @@ unsafe fn hbitmap_to_premultiplied_rgba(
         DIB_RGB_COLORS,
     );
     if rows != height as i32 {
-        let _ = DeleteDC(dc);
         return None;
     }
 
     let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
     if !has_alpha {
-        // Legacy 24-bit icon without an alpha channel: derive alpha from the
-        // 1-bit AND mask if provided, otherwise treat non-black pixels or full
-        // bitmap as opaque.
         if let Some(mask) = mask_bitmap {
             let mut mask_pixels = vec![0u8; (width * height * 4) as usize];
             let mask_rows = GetDIBits(
-                dc,
+                dc.0,
                 mask,
                 0,
                 height,
@@ -201,13 +170,11 @@ unsafe fn hbitmap_to_premultiplied_rgba(
                     .iter_mut()
                     .zip(mask_pixels.as_chunks::<4>().0.iter())
                 {
-                    // In Windows icon AND masks, white (0xFF) = transparent, black (0x00) = opaque.
                     px[3] = if m[0] == 0 { 255 } else { 0 };
                 }
             }
         }
     }
-    let _ = DeleteDC(dc);
 
     if pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
         return None;

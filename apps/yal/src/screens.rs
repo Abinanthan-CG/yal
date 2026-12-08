@@ -120,8 +120,63 @@ pub fn parse_clipboard_file_paths(item: &ClipboardItem) -> Vec<String> {
         .collect()
 }
 
-/// Downsample straight RGBA8 pixels to fit within `(max_w, max_h)` while preserving
-/// aspect ratio, returning a premultiplied RGBA8 `IconBitmap` ready for Direct2D.
+fn box_downsample_premultiplied(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    (ox, oy, crop_w, crop_h): (u32, u32, u32, u32),
+    (dst_w, dst_h): (u32, u32),
+) -> Option<IconBitmap> {
+    let dst_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(4)?;
+    let mut premultiplied_rgba = Vec::with_capacity(dst_len);
+    let (cw, ch, dw, dh) = (crop_w as u64, crop_h as u64, dst_w as u64, dst_h as u64);
+    let stride = width as usize * 4;
+    for dy in 0..dh {
+        let y0 = oy as usize + ((dy * ch) / dh) as usize;
+        let y1 = (oy as usize + (((dy + 1) * ch) / dh) as usize)
+            .max(y0 + 1)
+            .min(height as usize);
+        for dx in 0..dw {
+            let x0 = ox as usize + ((dx * cw) / dw) as usize;
+            let x1 = (ox as usize + (((dx + 1) * cw) / dw) as usize)
+                .max(x0 + 1)
+                .min(width as usize);
+            let (mut sr, mut sg, mut sb, mut sa, mut count) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for sy in y0..y1 {
+                let row_off = sy * stride;
+                for sx in x0..x1 {
+                    let off = row_off + sx * 4;
+                    sr += u64::from(rgba[off]);
+                    sg += u64::from(rgba[off + 1]);
+                    sb += u64::from(rgba[off + 2]);
+                    sa += u64::from(rgba[off + 3]);
+                    count += 1;
+                }
+            }
+            let c = count.max(1);
+            let (r, g, b, a) = (
+                (sr + c / 2) / c,
+                (sg + c / 2) / c,
+                (sb + c / 2) / c,
+                (sa + c / 2) / c,
+            );
+            premultiplied_rgba.extend_from_slice(&[
+                ((r * a + 127) / 255) as u8,
+                ((g * a + 127) / 255) as u8,
+                ((b * a + 127) / 255) as u8,
+                a as u8,
+            ]);
+        }
+    }
+    Some(IconBitmap {
+        width: dst_w,
+        height: dst_h,
+        premultiplied_rgba,
+    })
+}
+
 pub fn downsample_rgba_premultiplied(
     width: u32,
     height: u32,
@@ -132,84 +187,25 @@ pub fn downsample_rgba_premultiplied(
     if width == 0 || height == 0 || max_w == 0 || max_h == 0 {
         return None;
     }
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if rgba.len() != expected {
+    if rgba.len()
+        != (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?
+    {
         return None;
     }
-
     let (dst_w, dst_h) = if width <= max_w && height <= max_h {
         (width, height)
     } else {
-        let scale_w = f64::from(max_w) / f64::from(width);
-        let scale_h = f64::from(max_h) / f64::from(height);
-        let scale = scale_w.min(scale_h);
-        let w = ((f64::from(width) * scale).round() as u32).clamp(1, max_w);
-        let h = ((f64::from(height) * scale).round() as u32).clamp(1, max_h);
-        (w, h)
+        let scale = (f64::from(max_w) / f64::from(width)).min(f64::from(max_h) / f64::from(height));
+        (
+            ((f64::from(width) * scale).round() as u32).clamp(1, max_w),
+            ((f64::from(height) * scale).round() as u32).clamp(1, max_h),
+        )
     };
-
-    let dst_len = (dst_w as usize)
-        .checked_mul(dst_h as usize)?
-        .checked_mul(4)?;
-    let mut premultiplied_rgba = Vec::with_capacity(dst_len);
-    let src_w = width as u64;
-    let src_h = height as u64;
-    let dw = dst_w as u64;
-    let dh = dst_h as u64;
-    let stride = width as usize * 4;
-
-    for dy in 0..dh {
-        let y0 = ((dy * src_h) / dh) as usize;
-        let y1 = ((((dy + 1) * src_h) / dh) as usize)
-            .max(y0 + 1)
-            .min(height as usize);
-        for dx in 0..dw {
-            let x0 = ((dx * src_w) / dw) as usize;
-            let x1 = ((((dx + 1) * src_w) / dw) as usize)
-                .max(x0 + 1)
-                .min(width as usize);
-            let mut sum_r: u64 = 0;
-            let mut sum_g: u64 = 0;
-            let mut sum_b: u64 = 0;
-            let mut sum_a: u64 = 0;
-            let mut count: u64 = 0;
-            for sy in y0..y1 {
-                let row_off = sy * stride;
-                for sx in x0..x1 {
-                    let off = row_off + sx * 4;
-                    sum_r += u64::from(rgba[off]);
-                    sum_g += u64::from(rgba[off + 1]);
-                    sum_b += u64::from(rgba[off + 2]);
-                    sum_a += u64::from(rgba[off + 3]);
-                    count += 1;
-                }
-            }
-            let count = count.max(1);
-            let r = (sum_r + count / 2) / count;
-            let g = (sum_g + count / 2) / count;
-            let b = (sum_b + count / 2) / count;
-            let a = (sum_a + count / 2) / count;
-            let pr = ((r * a + 127) / 255) as u8;
-            let pg = ((g * a + 127) / 255) as u8;
-            let pb = ((b * a + 127) / 255) as u8;
-            premultiplied_rgba.push(pr);
-            premultiplied_rgba.push(pg);
-            premultiplied_rgba.push(pb);
-            premultiplied_rgba.push(a as u8);
-        }
-    }
-
-    Some(IconBitmap {
-        width: dst_w,
-        height: dst_h,
-        premultiplied_rgba,
-    })
+    box_downsample_premultiplied(width, height, rgba, (0, 0, width, height), (dst_w, dst_h))
 }
 
-/// Center-crop and downsample straight RGBA8 pixels into a crisp square
-/// `side × side` premultiplied RGBA8 thumbnail for list rows (e.g. Clipboard History).
 pub fn downsample_square_cover_premultiplied(
     width: u32,
     height: u32,
@@ -219,69 +215,81 @@ pub fn downsample_square_cover_premultiplied(
     if width == 0 || height == 0 || side == 0 {
         return None;
     }
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if rgba.len() != expected {
+    if rgba.len()
+        != (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?
+    {
         return None;
     }
-
     let crop = width.min(height);
-    let ox = (width - crop) / 2;
-    let oy = (height - crop) / 2;
     let dst = side.min(crop).max(1);
-    let dst_len = (dst as usize).checked_mul(dst as usize)?.checked_mul(4)?;
-    let mut premultiplied_rgba = Vec::with_capacity(dst_len);
-    let crop_u = crop as u64;
-    let dst_u = dst as u64;
-    let stride = width as usize * 4;
+    box_downsample_premultiplied(
+        width,
+        height,
+        rgba,
+        ((width - crop) / 2, (height - crop) / 2, crop, crop),
+        (dst, dst),
+    )
+}
 
-    for dy in 0..dst_u {
-        let y0 = oy as usize + ((dy * crop_u) / dst_u) as usize;
-        let y1 = (oy as usize + (((dy + 1) * crop_u) / dst_u) as usize)
-            .max(y0 + 1)
-            .min(height as usize);
-        for dx in 0..dst_u {
-            let x0 = ox as usize + ((dx * crop_u) / dst_u) as usize;
-            let x1 = (ox as usize + (((dx + 1) * crop_u) / dst_u) as usize)
-                .max(x0 + 1)
-                .min(width as usize);
-            let mut sum_r: u64 = 0;
-            let mut sum_g: u64 = 0;
-            let mut sum_b: u64 = 0;
-            let mut sum_a: u64 = 0;
-            let mut count: u64 = 0;
-            for sy in y0..y1 {
-                let row_off = sy * stride;
-                for sx in x0..x1 {
-                    let off = row_off + sx * 4;
-                    sum_r += u64::from(rgba[off]);
-                    sum_g += u64::from(rgba[off + 1]);
-                    sum_b += u64::from(rgba[off + 2]);
-                    sum_a += u64::from(rgba[off + 3]);
-                    count += 1;
-                }
-            }
-            let count = count.max(1);
-            let r = (sum_r + count / 2) / count;
-            let g = (sum_g + count / 2) / count;
-            let b = (sum_b + count / 2) / count;
-            let a = (sum_a + count / 2) / count;
-            let pr = ((r * a + 127) / 255) as u8;
-            let pg = ((g * a + 127) / 255) as u8;
-            let pb = ((b * a + 127) / 255) as u8;
-            premultiplied_rgba.push(pr);
-            premultiplied_rgba.push(pg);
-            premultiplied_rgba.push(pb);
-            premultiplied_rgba.push(a as u8);
-        }
+fn count_label(n: usize, empty: &str, singular: &str, plural: &str) -> String {
+    match n {
+        0 => empty.to_string(),
+        1 => format!("1 {singular}"),
+        _ => format!("{n} {plural}"),
     }
+}
 
-    Some(IconBitmap {
-        width: dst,
-        height: dst,
-        premultiplied_rgba,
-    })
+fn hints(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|&(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn text_detail(
+    title: impl Into<String>,
+    body: impl Into<String>,
+    metadata: Vec<(String, String)>,
+) -> DetailPane {
+    DetailPane {
+        title: title.into(),
+        body: body.into(),
+        color_swatch: None,
+        color_ramp: Vec::new(),
+        image: None,
+        image_key: None,
+        metadata,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn screen_model(
+    query: &str,
+    rows: Vec<Row>,
+    selected: usize,
+    placeholder: impl Into<String>,
+    badge: impl Into<String>,
+    status: String,
+    footer_hints: Vec<(String, String)>,
+    primary: impl Into<String>,
+    detail: Option<DetailPane>,
+) -> Model {
+    Model {
+        query: query.to_string(),
+        rows,
+        selected,
+        footer: status.clone(),
+        placeholder: placeholder.into(),
+        header_badge: Some(badge.into()),
+        result_count: Some(status),
+        footer_hints,
+        back_button: true,
+        detail,
+        primary_action: Some(primary.into()),
+        ..Model::default()
+    }
 }
 
 fn system_time_zone() -> &'static jiff::tz::TimeZone {
@@ -1198,60 +1206,58 @@ fn clipboard_preview_title(item: &ClipboardItem) -> String {
     }
 }
 
-/// Build the native 2D Color Emoji Picker screen model (8 columns).
-pub fn emoji_model(query: &str, cells: Vec<GridCell>, selected: usize) -> Model {
-    let clamped = selected.min(cells.len().saturating_sub(1));
-    let count_label = match cells.len() {
-        0 => "No matching emoji".to_string(),
-        1 => "1 emoji".to_string(),
-        n => format!("{n} emoji"),
-    };
-    Model {
-        query: query.to_string(),
-        rows: Vec::new(),
-        selected: 0,
-        hovered: None,
-        footer: count_label.clone(),
-        placeholder: "Search emoji & symbols…".to_string(),
-        header_badge: Some("Emoji".to_string()),
-        result_count: Some(count_label),
-        footer_hints: vec![
-            ("↵".to_string(), "Paste".to_string()),
-            ("Ctrl+P".to_string(), "Pin".to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: Some(GridModel {
-            columns: 8,
-            cells,
-            selected: clamped,
-            hovered: None,
-        }),
-        back_button: true,
-        primary_action: Some("Paste".to_string()),
-        ..Model::default()
-    }
+fn wizard_model(input: &str, rows: Vec<Row>, badge: &str, placeholder: &str) -> Model {
+    screen_model(
+        input,
+        rows,
+        0,
+        placeholder,
+        badge,
+        badge.to_string(),
+        hints(&[("↵", "Next / Save"), ("Esc", "Cancel")]),
+        "Continue",
+        None,
+    )
 }
 
-/// Whether the trailing "Create New Snippet" action row is shown for `query`.
+pub fn emoji_model(query: &str, cells: Vec<GridCell>, selected: usize) -> Model {
+    let clamped = selected.min(cells.len().saturating_sub(1));
+    let status = count_label(cells.len(), "No matching emoji", "emoji", "emoji");
+    let mut model = screen_model(
+        query,
+        Vec::new(),
+        0,
+        "Search emoji & symbols…",
+        "Emoji",
+        status,
+        hints(&[("↵", "Paste"), ("Ctrl+P", "Pin"), ("Ctrl+K", "Actions")]),
+        "Paste",
+        None,
+    );
+    model.grid = Some(GridModel {
+        columns: 8,
+        cells,
+        selected: clamped,
+        hovered: None,
+    });
+    model
+}
+
 pub fn shows_create_snippet_row(query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     q.is_empty() || "create new snippet".contains(&q)
 }
 
-/// Whether the trailing "Create New Note" action row is shown for `query`.
 pub fn shows_create_note_row(query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     q.is_empty() || "create new note".contains(&q)
 }
 
-/// Whether the trailing "Create New Quicklink" action row is shown for `query`.
 pub fn shows_create_quicklink_row(query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     q.is_empty() || "create quicklink".contains(&q)
 }
 
-/// Build the native Snippets browser screen model with live expanded Master-Detail preview.
 pub fn snippets_model(
     query: &str,
     snippets: &[StoredSnippet],
@@ -1262,14 +1268,20 @@ pub fn snippets_model(
     let mut rows: Vec<Row> = snippets
         .iter()
         .map(|record| {
-            let preview = collapse_preview_line(&record.snippet.text, 72);
-            let mut row = Row::detailed(&record.snippet.name, preview)
-                .with_section("Snippets")
-                .with_icon(Icon::new("✂", Color::rgb(0x34, 0xd3, 0x99)));
-            if let Some(kw) = record.snippet.keyword.as_deref() {
-                if !kw.trim().is_empty() {
-                    row = row.with_shortcut(format!("!{}", kw.trim()));
-                }
+            let mut row = Row::detailed(
+                &record.snippet.name,
+                collapse_preview_line(&record.snippet.text, 72),
+            )
+            .with_section("Snippets")
+            .with_icon(Icon::new("✂", Color::rgb(0x34, 0xd3, 0x99)));
+            if let Some(kw) = record
+                .snippet
+                .keyword
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                row = row.with_shortcut(format!("!{kw}"));
             }
             row
         })
@@ -1286,52 +1298,36 @@ pub fn snippets_model(
         );
     }
 
-    let count_label = match snippets.len() {
-        0 => "No snippets yet — select Create New Snippet".to_string(),
-        1 => "1 snippet".to_string(),
-        n => format!("{n} snippets"),
-    };
-
+    let status = count_label(
+        snippets.len(),
+        "No snippets yet — select Create New Snippet",
+        "snippet",
+        "snippets",
+    );
     let clamped = selected.min(rows.len().saturating_sub(1));
-    let detail = if show_detail {
-        snippets.get(clamped).map(|record| {
-            let expanded = expand_fn(record);
-            snippet_detail(record, &expanded)
-        })
-    } else {
-        None
-    };
-
+    let detail = show_detail
+        .then(|| snippets.get(clamped))
+        .flatten()
+        .map(|rec| snippet_detail(rec, &expand_fn(rec)));
     let primary = if clamped < snippets.len() {
         "Paste"
     } else {
         "Create"
     };
 
-    Model {
-        query: query.to_string(),
+    screen_model(
+        query,
         rows,
-        selected: clamped,
-        hovered: None,
-        footer: count_label.clone(),
-        placeholder: "Search snippets or type !keyword…".to_string(),
-        header_badge: Some("Snippets".to_string()),
-        result_count: Some(count_label),
-        footer_hints: vec![
-            ("↵".to_string(), primary.to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-            ("Ctrl+I".to_string(), "Preview".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
+        clamped,
+        "Search snippets or type !keyword…",
+        "Snippets",
+        status,
+        hints(&[("↵", primary), ("Ctrl+K", "Actions"), ("Ctrl+I", "Preview")]),
+        primary,
         detail,
-        primary_action: Some(primary.to_string()),
-        ..Model::default()
-    }
+    )
 }
 
-/// Build the Master-Detail preview pane for a stored Snippet.
 pub fn snippet_detail(record: &StoredSnippet, expanded: &str) -> DetailPane {
     let keyword = record
         .snippet
@@ -1341,22 +1337,16 @@ pub fn snippet_detail(record: &StoredSnippet, expanded: &str) -> DetailPane {
         .filter(|k| !k.is_empty())
         .map(|k| format!("!{}", k.trim_start_matches('!')))
         .unwrap_or_else(|| "None".to_string());
-
     let placeholders = extract_placeholders(&record.snippet.text);
     let placeholder_summary = if placeholders.is_empty() {
         "None".to_string()
     } else {
         placeholders.join(", ")
     };
-
-    DetailPane {
-        title: record.snippet.name.clone(),
-        body: truncate_chars(expanded, MAX_DETAIL_BODY_CHARS),
-        color_swatch: None,
-        color_ramp: Vec::new(),
-        image: None,
-        image_key: None,
-        metadata: vec![
+    text_detail(
+        &record.snippet.name,
+        truncate_chars(expanded, MAX_DETAIL_BODY_CHARS),
+        vec![
             ("Keyword".to_string(), keyword),
             ("Placeholders".to_string(), placeholder_summary),
             (
@@ -1364,64 +1354,59 @@ pub fn snippet_detail(record: &StoredSnippet, expanded: &str) -> DetailPane {
                 expanded.chars().count().to_string(),
             ),
         ],
-    }
+    )
 }
 
-/// Detect `{placeholder}` tokens inside a snippet template in order of appearance.
 fn extract_placeholders(template: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = template;
     while let Some(open) = rest.find('{') {
         let after_open = &rest[open..];
-        if let Some(close) = after_open.find('}') {
-            let token = &after_open[..=close];
-            if token.len() > 2 && token.len() <= 40 && !token.contains('\n') {
-                let owned = token.to_string();
-                if !found.contains(&owned) {
-                    found.push(owned);
-                }
-            }
-            rest = &after_open[close + 1..];
-        } else {
+        let Some(close) = after_open.find('}') else {
             break;
+        };
+        let token = &after_open[..=close];
+        if (3..=40).contains(&token.len()) && !token.contains('\n') {
+            let owned = token.to_string();
+            if !found.contains(&owned) {
+                found.push(owned);
+            }
         }
+        rest = &after_open[close + 1..];
     }
     found
 }
 
-/// Build the inline 3-step Create Snippet keyboard wizard model.
 pub fn create_snippet_model(draft: &SnippetDraft, current_input: &str) -> Model {
+    let trimmed = current_input.trim();
     let (placeholder, step_badge, prompt_row, detail_row) = match draft.step {
         SnippetDraftStep::Name => (
             "Step 1/3 — Snippet name (e.g. Email Signature)…",
             "New Snippet · 1/3",
-            if current_input.trim().is_empty() {
+            if trimmed.is_empty() {
                 "Type a name for this snippet and press Enter".to_string()
             } else {
-                format!("Name: {}", current_input.trim())
+                format!("Name: {trimmed}")
             },
             "Required — identifies the snippet in search and {snippet:Name}".to_string(),
         ),
         SnippetDraftStep::Keyword => (
             "Step 2/3 — Optional trigger keyword (e.g. sig) or Enter to skip…",
             "New Snippet · 2/3",
-            if current_input.trim().is_empty() {
+            if trimmed.is_empty() {
                 "No keyword (press Enter to skip)".to_string()
             } else {
-                format!(
-                    "Trigger keyword: !{}",
-                    current_input.trim().trim_start_matches('!')
-                )
+                format!("Trigger keyword: !{}", trimmed.trim_start_matches('!'))
             },
             format!("Snippet: {}", draft.name),
         ),
         SnippetDraftStep::Content => (
             "Step 3/3 — Snippet text (or press Enter empty to use Clipboard)…",
             "New Snippet · 3/3",
-            if current_input.trim().is_empty() {
+            if trimmed.is_empty() {
                 "Press Enter to save current Clipboard text as snippet body".to_string()
             } else {
-                format!("Save: {}", current_input.trim())
+                format!("Save: {trimmed}")
             },
             "Tokens: {date}, {time}, {datetime}, {day}, {uuid}, {clipboard}".to_string(),
         ),
@@ -1447,29 +1432,9 @@ pub fn create_snippet_model(draft: &SnippetDraft, current_input: &str) -> Model 
             .with_icon(Icon::new("✓", Color::rgb(0x81, 0x8c, 0xf8))),
         );
     }
-
-    Model {
-        query: current_input.to_string(),
-        rows,
-        selected: 0,
-        hovered: None,
-        footer: step_badge.to_string(),
-        placeholder: placeholder.to_string(),
-        header_badge: Some(step_badge.to_string()),
-        result_count: Some(step_badge.to_string()),
-        footer_hints: vec![
-            ("↵".to_string(), "Next / Save".to_string()),
-            ("Esc".to_string(), "Cancel".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
-        primary_action: Some("Continue".to_string()),
-        ..Model::default()
-    }
+    wizard_model(current_input, rows, step_badge, placeholder)
 }
 
-/// Build the dedicated native File Search screen model with Master-Detail preview.
 #[allow(clippy::too_many_arguments)]
 pub fn files_model(
     query: &str,
@@ -1498,8 +1463,7 @@ pub fn files_model(
             } else {
                 Icon::new("F", Color::rgb(0x38, 0xbd, 0xf8))
             };
-            let display_detail = shorten_home_path(&r.detail);
-            let mut row = Row::detailed(&r.name, &display_detail)
+            let mut row = Row::detailed(&r.name, shorten_home_path(&r.detail))
                 .with_section(section)
                 .with_accessory(if is_dir { "Folder" } else { "File" })
                 .with_icon(icon);
@@ -1517,19 +1481,14 @@ pub fn files_model(
     } else if indexing {
         format!("{} files (updating index…)", rows.len())
     } else {
-        match rows.len() {
-            0 => "No matching files".to_string(),
-            1 => "1 file".to_string(),
-            n => format!("{n} files"),
-        }
+        count_label(rows.len(), "No matching files", "file", "files")
     };
 
     let clamped = selected.min(results.len().saturating_sub(1));
-    let detail = if show_detail {
-        results.get(clamped).map(file_detail)
-    } else {
-        None
-    };
+    let detail = show_detail
+        .then(|| results.get(clamped))
+        .flatten()
+        .map(file_detail);
 
     let (badge, placeholder, footer_hints) = if let Some(dir) = current_dir {
         let folder_name = dir
@@ -1552,14 +1511,16 @@ pub fn files_model(
         } else {
             format!("📁 {breadcrumb} · {}", filter.label())
         };
-        let placeholder = format!("Filter inside {folder_name}…");
-        let hints = vec![
-            ("↵".to_string(), "Open".to_string()),
-            ("Tab".to_string(), "Open Folder".to_string()),
-            ("Shift+Tab".to_string(), "Up".to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-        ];
-        (badge, placeholder, hints)
+        (
+            badge,
+            format!("Filter inside {folder_name}…"),
+            hints(&[
+                ("↵", "Open"),
+                ("Tab", "Open Folder"),
+                ("Shift+Tab", "Up"),
+                ("Ctrl+K", "Actions"),
+            ]),
+        )
     } else {
         let badge = if filter == FileType::All {
             "Files".to_string()
@@ -1567,42 +1528,33 @@ pub fn files_model(
             format!("Files · {}", filter.label())
         };
         let selected_is_dir = results.get(clamped).and_then(|r| r.is_dir) == Some(true);
-        let mut hints = vec![("↵".to_string(), "Open".to_string())];
+        let mut h = vec![("↵".to_string(), "Open".to_string())];
         if selected_is_dir {
-            hints.push(("Tab".to_string(), "Browse Folder".to_string()));
+            h.push(("Tab".to_string(), "Browse Folder".to_string()));
         }
-        hints.push(("Ctrl+K".to_string(), "Actions".to_string()));
-        hints.push(("Ctrl+I".to_string(), "Preview".to_string()));
-        (badge, "Search files & folders…".to_string(), hints)
+        h.extend(hints(&[("Ctrl+K", "Actions"), ("Ctrl+I", "Preview")]));
+        (badge, "Search files & folders…".to_string(), h)
     };
 
-    Model {
-        query: query.to_string(),
+    screen_model(
+        query,
         rows,
-        selected: clamped,
-        hovered: None,
-        footer: status.clone(),
+        clamped,
         placeholder,
-        header_badge: Some(badge),
-        result_count: Some(status),
+        badge,
+        status,
         footer_hints,
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
+        "Open",
         detail,
-        primary_action: Some("Open".to_string()),
-        ..Model::default()
-    }
+    )
 }
 
-/// Build the Master-Detail preview pane for a file or folder result.
 pub fn file_detail(row: &ResultRow) -> DetailPane {
     let path = Path::new(&row.target);
     let meta = std::fs::metadata(path).ok();
     let is_dir = row
         .is_dir
         .unwrap_or_else(|| meta.as_ref().is_some_and(|m| m.is_dir()));
-
     let type_label = if is_dir {
         "Folder".to_string()
     } else {
@@ -1611,58 +1563,54 @@ pub fn file_detail(row: &ResultRow) -> DetailPane {
             .map(|e| format!("{} File", e.to_ascii_uppercase()))
             .unwrap_or_else(|| "File".to_string())
     };
-
     let size_label = if is_dir {
         "Folder".to_string()
-    } else if let Some(ref m) = meta {
-        format_bytes(m.len())
     } else {
-        "Unknown".to_string()
+        meta.as_ref()
+            .map_or_else(|| "Unknown".to_string(), |m| format_bytes(m.len()))
     };
-
     let modified_label = meta
         .as_ref()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| relative_time_ms(d.as_millis() as i64))
-        .unwrap_or_else(|| "Unknown".to_string());
-
+        .map_or_else(
+            || "Unknown".to_string(),
+            |d| relative_time_ms(d.as_millis() as i64),
+        );
     let body = if is_dir {
         preview_folder_contents(path)
     } else {
         preview_text_file(path, meta.as_ref())
     };
-
-    DetailPane {
-        title: row.name.clone(),
+    text_detail(
+        &row.name,
         body,
-        color_swatch: None,
-        color_ramp: Vec::new(),
-        image: None,
-        image_key: None,
-        metadata: vec![
+        vec![
             ("Path".to_string(), row.target.clone()),
             ("Type".to_string(), type_label),
             ("Size".to_string(), size_label),
             ("Modified".to_string(), modified_label),
         ],
-    }
+    )
 }
 
 fn preview_folder_contents(path: &Path) -> String {
     let Ok(entries) = std::fs::read_dir(path) else {
         return "Folder — press Enter to open in Explorer".to_string();
     };
-    let mut names: Vec<String> = Vec::new();
-    for entry in entries.flatten().take(24) {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let suffix = if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            "/"
-        } else {
-            ""
-        };
-        names.push(format!("{name}{suffix}"));
-    }
+    let mut names: Vec<String> = entries
+        .flatten()
+        .take(24)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let suffix = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                "/"
+            } else {
+                ""
+            };
+            format!("{name}{suffix}")
+        })
+        .collect();
     if names.is_empty() {
         "Empty folder".to_string()
     } else {
@@ -1703,9 +1651,7 @@ fn preview_text_file(path: &Path, meta: Option<&std::fs::Metadata>) -> String {
     };
     let mut lines: Vec<&str> = text.lines().take(MAX_FILE_PREVIEW_LINES + 1).collect();
     let truncated = lines.len() > MAX_FILE_PREVIEW_LINES;
-    if truncated {
-        lines.truncate(MAX_FILE_PREVIEW_LINES);
-    }
+    lines.truncate(MAX_FILE_PREVIEW_LINES);
     let mut preview = truncate_chars(&lines.join("\n"), MAX_DETAIL_BODY_CHARS);
     if truncated {
         preview.push_str("\n…");
@@ -1729,7 +1675,6 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Build the live Window Switcher screen model.
 pub fn windows_model(query: &str, windows: &[WindowInfo], selected: usize) -> Model {
     let rows: Vec<Row> = windows
         .iter()
@@ -1738,14 +1683,13 @@ pub fn windows_model(query: &str, windows: &[WindowInfo], selected: usize) -> Mo
             let detail = if w.class.is_empty() {
                 state_tag.to_string()
             } else {
-                format!("{} · {}", w.class, state_tag)
+                format!("{} · {state_tag}", w.class)
             };
             let letter = w
                 .title
                 .chars()
                 .find(|c| c.is_alphanumeric())
-                .map(|c| c.to_ascii_uppercase().to_string())
-                .unwrap_or_else(|| "W".to_string());
+                .map_or_else(|| "W".to_string(), |c| c.to_ascii_uppercase().to_string());
             let mut row = Row::detailed(&w.title, detail)
                 .with_section("Open Windows")
                 .with_icon(Icon::new(letter, Color::rgb(0x63, 0x66, 0xf1)));
@@ -1756,35 +1700,20 @@ pub fn windows_model(query: &str, windows: &[WindowInfo], selected: usize) -> Mo
         })
         .collect();
 
-    let count_label = match rows.len() {
-        0 => "No open windows found".to_string(),
-        1 => "1 window".to_string(),
-        n => format!("{n} windows"),
-    };
-
-    Model {
-        query: query.to_string(),
+    let status = count_label(rows.len(), "No open windows found", "window", "windows");
+    screen_model(
+        query,
         rows,
-        selected: selected.min(windows.len().saturating_sub(1)),
-        hovered: None,
-        footer: count_label.clone(),
-        placeholder: "Switch to open window…".to_string(),
-        header_badge: Some("Windows".to_string()),
-        result_count: Some(count_label),
-        footer_hints: vec![
-            ("↵".to_string(), "Focus".to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-            ("Esc".to_string(), "Back".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
-        primary_action: Some("Focus".to_string()),
-        ..Model::default()
-    }
+        selected.min(windows.len().saturating_sub(1)),
+        "Switch to open window…",
+        "Windows",
+        status,
+        hints(&[("↵", "Focus"), ("Ctrl+K", "Actions"), ("Esc", "Back")]),
+        "Focus",
+        None,
+    )
 }
 
-/// Build the Calculator History screen model with optional live `ans` hero card & Master-Detail pane.
 pub fn calc_history_model(
     query: &str,
     live_calc: Option<&ResultRow>,
@@ -1793,31 +1722,27 @@ pub fn calc_history_model(
     show_detail: bool,
 ) -> Model {
     let mut rows: Vec<Row> = Vec::with_capacity(entries.len() + usize::from(live_calc.is_some()));
-
     if let Some(calc) = live_calc {
-        let source_badge = calc
-            .calc_source_badge
-            .clone()
-            .filter(|b| !b.is_empty())
-            .unwrap_or_else(|| "Expression".to_string());
-        let badge = calc
-            .calc_badge
-            .clone()
-            .filter(|b| !b.is_empty())
-            .unwrap_or_else(|| "Result".to_string());
         rows.push(Row {
             name: calc.name.clone(),
             detail: calc.detail.clone(),
             icon: Some(Icon::new("=", Color::rgb(0x60, 0xa5, 0xfa))),
             section: CALCULATOR_SECTION.to_string(),
-            source_badge,
-            badge,
+            source_badge: calc
+                .calc_source_badge
+                .clone()
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "Expression".to_string()),
+            badge: calc
+                .calc_badge
+                .clone()
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "Result".to_string()),
             is_calculator: true,
             color_swatch: calc.color_swatch,
             ..Row::default()
         });
     }
-
     for entry in entries {
         rows.push(
             Row::detailed(&entry.display, &entry.expression)
@@ -1827,13 +1752,16 @@ pub fn calc_history_model(
         );
     }
 
-    let count_label = match entries.len() {
-        0 if live_calc.is_some() => "Live calculation (ans supported)".to_string(),
-        0 => "No calculations copied yet".to_string(),
-        1 => "1 calculation".to_string(),
-        n => format!("{n} calculations"),
+    let status = if entries.is_empty() && live_calc.is_some() {
+        "Live calculation (ans supported)".to_string()
+    } else {
+        count_label(
+            entries.len(),
+            "No calculations copied yet",
+            "calculation",
+            "calculations",
+        )
     };
-
     let clamped = selected.min(rows.len().saturating_sub(1));
     let detail = if show_detail {
         if let Some(calc) = live_calc {
@@ -1849,56 +1777,38 @@ pub fn calc_history_model(
         None
     };
 
-    Model {
-        query: query.to_string(),
+    screen_model(
+        query,
         rows,
-        selected: clamped,
-        hovered: None,
-        footer: count_label.clone(),
-        placeholder: "Search history or calculate with `ans`…".to_string(),
-        header_badge: Some("Calculator".to_string()),
-        result_count: Some(count_label),
-        footer_hints: vec![
-            ("↵".to_string(), "Copy".to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-            ("Ctrl+I".to_string(), "Preview".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
+        clamped,
+        "Search history or calculate with `ans`…",
+        "Calculator",
+        status,
+        hints(&[("↵", "Copy"), ("Ctrl+K", "Actions"), ("Ctrl+I", "Preview")]),
+        "Copy",
         detail,
-        primary_action: Some("Copy".to_string()),
-        ..Model::default()
-    }
+    )
 }
 
-/// Build the Master-Detail pane for a live calculator hero result.
 pub fn calc_live_detail(calc: &ResultRow) -> DetailPane {
-    DetailPane {
-        title: calc.name.clone(),
-        body: format!("{} = {}", calc.detail, calc.name),
-        color_swatch: calc.color_swatch,
-        color_ramp: Vec::new(),
-        image: None,
-        image_key: None,
-        metadata: vec![
+    let mut pane = text_detail(
+        &calc.name,
+        format!("{} = {}", calc.detail, calc.name),
+        vec![
             ("Expression".to_string(), calc.detail.clone()),
             ("Answer".to_string(), calc.target.clone()),
             ("Saved".to_string(), "Live".to_string()),
         ],
-    }
+    );
+    pane.color_swatch = calc.color_swatch;
+    pane
 }
 
-/// Build the Master-Detail pane for a saved Calculator History entry.
 pub fn calc_history_detail(entry: &CalcHistoryEntry) -> DetailPane {
-    DetailPane {
-        title: entry.display.clone(),
-        body: format!("{} = {}", entry.expression, entry.display),
-        color_swatch: None,
-        color_ramp: Vec::new(),
-        image: None,
-        image_key: None,
-        metadata: vec![
+    text_detail(
+        &entry.display,
+        format!("{} = {}", entry.expression, entry.display),
+        vec![
             ("Expression".to_string(), entry.expression.clone()),
             ("Answer".to_string(), entry.copy_text.clone()),
             ("Category".to_string(), entry.badge.clone()),
@@ -1907,19 +1817,19 @@ pub fn calc_history_detail(entry: &CalcHistoryEntry) -> DetailPane {
                 relative_time_ms(entry.created_at.saturating_mul(1000)),
             ),
         ],
-    }
+    )
 }
 
-/// Build the Quick Notes browser screen model with optional Master-Detail preview.
 pub fn notes_model(query: &str, notes: &[NoteItem], selected: usize, show_detail: bool) -> Model {
     let mut rows: Vec<Row> = notes
         .iter()
         .map(|note| {
             let preview = collapse_preview_line(&note.body, 72);
+            let age = relative_time_ms(note.modified_ms);
             let detail = if preview.is_empty() {
-                relative_time_ms(note.modified_ms)
+                age
             } else {
-                format!("{preview} · {}", relative_time_ms(note.modified_ms))
+                format!("{preview} · {age}")
             };
             Row::detailed(&note.title, detail)
                 .with_section("Notes")
@@ -1938,118 +1848,86 @@ pub fn notes_model(query: &str, notes: &[NoteItem], selected: usize, show_detail
         );
     }
 
-    let count_label = match notes.len() {
-        0 => "No notes yet — select Create New Note".to_string(),
-        1 => "1 note".to_string(),
-        n => format!("{n} notes"),
-    };
-
+    let status = count_label(
+        notes.len(),
+        "No notes yet — select Create New Note",
+        "note",
+        "notes",
+    );
     let clamped = selected.min(rows.len().saturating_sub(1));
-    let detail = if show_detail {
-        notes.get(clamped).map(note_detail)
-    } else {
-        None
-    };
-
+    let detail = show_detail
+        .then(|| notes.get(clamped))
+        .flatten()
+        .map(note_detail);
     let primary = if clamped < notes.len() {
         "Copy"
     } else {
         "Create"
     };
 
-    Model {
-        query: query.to_string(),
+    screen_model(
+        query,
         rows,
-        selected: clamped,
-        hovered: None,
-        footer: count_label.clone(),
-        placeholder: "Search quick notes…".to_string(),
-        header_badge: Some("Notes".to_string()),
-        result_count: Some(count_label),
-        footer_hints: vec![
-            ("↵".to_string(), primary.to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-            ("Ctrl+I".to_string(), "Preview".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
+        clamped,
+        "Search quick notes…",
+        "Notes",
+        status,
+        hints(&[("↵", primary), ("Ctrl+K", "Actions"), ("Ctrl+I", "Preview")]),
+        primary,
         detail,
-        primary_action: Some(primary.to_string()),
-        ..Model::default()
-    }
+    )
 }
 
-/// Build the Master-Detail preview pane for a Quick Note.
 pub fn note_detail(note: &NoteItem) -> DetailPane {
-    let words = note.body.split_whitespace().count();
-    let chars = note.body.chars().count();
-    DetailPane {
-        title: note.title.clone(),
-        body: truncate_chars(&note.body, MAX_DETAIL_BODY_CHARS),
-        color_swatch: None,
-        color_ramp: Vec::new(),
-        image: None,
-        image_key: None,
-        metadata: vec![
-            ("Characters".to_string(), chars.to_string()),
-            ("Words".to_string(), words.to_string()),
+    text_detail(
+        &note.title,
+        truncate_chars(&note.body, MAX_DETAIL_BODY_CHARS),
+        vec![
+            (
+                "Characters".to_string(),
+                note.body.chars().count().to_string(),
+            ),
+            (
+                "Words".to_string(),
+                note.body.split_whitespace().count().to_string(),
+            ),
             ("Modified".to_string(), relative_time_ms(note.modified_ms)),
             ("File".to_string(), note.path.to_string_lossy().to_string()),
         ],
-    }
+    )
 }
 
-/// Build the 2-step inline Create Note wizard model.
 pub fn create_note_model(draft: &NoteDraft, input: &str) -> Model {
+    let trimmed = input.trim();
     let (placeholder, badge, prompt, detail) = match draft.step {
         NoteDraftStep::Title => (
             "Step 1/2 — Note title…",
             "New Note · 1/2",
-            if input.trim().is_empty() {
+            if trimmed.is_empty() {
                 "Type a title for this note and press Enter".to_string()
             } else {
-                format!("Title: {}", input.trim())
+                format!("Title: {trimmed}")
             },
             "Stored as a portable .md file included in YAL backups".to_string(),
         ),
         NoteDraftStep::Body => (
             "Step 2/2 — Note text (or Enter empty to save Clipboard)…",
             "New Note · 2/2",
-            if input.trim().is_empty() {
+            if trimmed.is_empty() {
                 "Press Enter to save current Clipboard text into this note".to_string()
             } else {
-                format!("Save note: {}", input.trim())
+                format!("Save note: {trimmed}")
             },
             format!("Title: {}", draft.title),
         ),
     };
-
-    Model {
-        query: input.to_string(),
-        rows: vec![Row::detailed(prompt, detail)
-            .with_section("Create Note")
-            .with_shortcut("↵ Continue")
-            .with_icon(Icon::new("✎", Color::rgb(0xfb, 0xbf, 0x24)))],
-        selected: 0,
-        hovered: None,
-        footer: badge.to_string(),
-        placeholder: placeholder.to_string(),
-        header_badge: Some(badge.to_string()),
-        result_count: Some(badge.to_string()),
-        footer_hints: vec![
-            ("↵".to_string(), "Next / Save".to_string()),
-            ("Esc".to_string(), "Cancel".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
-        primary_action: Some("Continue".to_string()),
-        ..Model::default()
-    }
+    let rows = vec![Row::detailed(prompt, detail)
+        .with_section("Create Note")
+        .with_shortcut("↵ Continue")
+        .with_icon(Icon::new("✎", Color::rgb(0xfb, 0xbf, 0x24)))];
+    wizard_model(input, rows, badge, placeholder)
 }
 
-/// Build the Quicklinks browser screen model with Master-Detail preview.
 pub fn quicklinks_model(
     query: &str,
     links: &[Quicklink],
@@ -2080,83 +1958,61 @@ pub fn quicklinks_model(
         );
     }
 
-    let count_label = match links.len() {
-        0 => "No matching quicklinks".to_string(),
-        1 => "1 quicklink".to_string(),
-        n => format!("{n} quicklinks"),
-    };
-
+    let status = count_label(
+        links.len(),
+        "No matching quicklinks",
+        "quicklink",
+        "quicklinks",
+    );
     let clamped = selected.min(rows.len().saturating_sub(1));
-    let detail = if show_detail {
-        links.get(clamped).map(quicklink_detail)
-    } else {
-        None
-    };
+    let detail = show_detail
+        .then(|| links.get(clamped))
+        .flatten()
+        .map(quicklink_detail);
     let primary = if clamped < links.len() {
         "Open"
     } else {
         "Create"
     };
 
-    Model {
-        query: query.to_string(),
+    screen_model(
+        query,
         rows,
-        selected: clamped,
-        hovered: None,
-        footer: count_label.clone(),
-        placeholder: "Search quicklinks…".to_string(),
-        header_badge: Some("Quicklinks".to_string()),
-        result_count: Some(count_label),
-        footer_hints: vec![
-            ("↵".to_string(), primary.to_string()),
-            ("Tab".to_string(), "Fill Arg".to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
+        clamped,
+        "Search quicklinks…",
+        "Quicklinks",
+        status,
+        hints(&[("↵", primary), ("Tab", "Fill Arg"), ("Ctrl+K", "Actions")]),
+        primary,
         detail,
-        primary_action: Some(primary.to_string()),
-        ..Model::default()
-    }
+    )
 }
 
-/// Build the Master-Detail pane for a Quicklink.
 pub fn quicklink_detail(link: &Quicklink) -> DetailPane {
-    let args_desc = if link.needs_query() {
-        "Parameterized (press Tab to fill)".to_string()
-    } else {
-        "Direct URL (no arguments)".to_string()
-    };
-    let body = if link.needs_query() {
-        format!(
-            "{}\n\nPress Tab or Enter to type an argument and launch in your default browser.",
-            link.url_template
+    let (args_desc, body) = if link.needs_query() {
+        (
+            "Parameterized (press Tab to fill)".to_string(),
+            format!(
+                "{}\n\nPress Tab or Enter to type an argument and launch in your default browser.",
+                link.url_template
+            ),
         )
     } else {
-        link.url_template.clone()
+        (
+            "Direct URL (no arguments)".to_string(),
+            link.url_template.clone(),
+        )
     };
     let mut metadata = vec![
         ("Arguments".to_string(), args_desc),
         ("URL".to_string(), link.url_template.clone()),
     ];
-    if let Some(alias) = link.alias.as_deref() {
-        if !alias.trim().is_empty() {
-            metadata.insert(0, ("Alias".to_string(), alias.to_string()));
-        }
+    if let Some(alias) = link.alias.as_deref().filter(|a| !a.trim().is_empty()) {
+        metadata.insert(0, ("Alias".to_string(), alias.to_string()));
     }
-    DetailPane {
-        title: link.name.clone(),
-        body,
-        color_swatch: None,
-        color_ramp: Vec::new(),
-        image: None,
-        image_key: None,
-        metadata,
-    }
+    text_detail(&link.name, body, metadata)
 }
 
-/// Build the inline header argument entry prompt for a parameterized `{query}`/`{argument}` quicklink.
 pub fn quicklink_arg_model(link: &Quicklink, input: &str) -> Model {
     let preview_url = link.expand_url(input);
     let label = if input.trim().is_empty() {
@@ -2170,91 +2026,59 @@ pub fn quicklink_arg_model(link: &Quicklink, input: &str) -> Model {
             .with_section("Quicklink")
             .with_shortcut("↵ Open")
             .with_icon(Icon::new("↗", Color::rgb(0x38, 0xbd, 0xf8)))],
-        selected: 0,
-        hovered: None,
         footer: link.name.clone(),
         placeholder: format!("Argument for {}…", link.name),
-        header_badge: None,
         result_count: Some("Press Enter to open in browser".to_string()),
-        footer_hints: vec![
-            ("↵".to_string(), "Open".to_string()),
-            ("Shift+Tab".to_string(), "Back".to_string()),
-            ("Esc".to_string(), "Cancel".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
+        footer_hints: hints(&[("↵", "Open"), ("Shift+Tab", "Back"), ("Esc", "Cancel")]),
         back_button: true,
         inline_arg: Some(InlineArgBanner {
             command_name: link.name.clone(),
             arg_label: "Argument".to_string(),
         }),
-        detail: Some(DetailPane {
-            title: link.name.clone(),
-            body: preview_url.clone(),
-            color_swatch: None,
-            color_ramp: Vec::new(),
-            image: None,
-            image_key: None,
-            metadata: vec![
+        detail: Some(text_detail(
+            &link.name,
+            preview_url.clone(),
+            vec![
                 ("Template".to_string(), link.url_template.clone()),
                 ("Preview".to_string(), preview_url),
             ],
-        }),
+        )),
         primary_action: Some("Open".to_string()),
         ..Model::default()
     }
 }
 
-/// Build the 2-step inline Create Quicklink wizard model.
 pub fn create_quicklink_model(draft: &QuicklinkDraft, input: &str) -> Model {
+    let trimmed = input.trim();
     let (placeholder, badge, prompt, detail) = match draft.step {
         QuicklinkDraftStep::Name => (
             "Step 1/2 — Quicklink name (e.g. Rust Docs)…",
             "New Quicklink · 1/2",
-            if input.trim().is_empty() {
+            if trimmed.is_empty() {
                 "Type a name for this quicklink and press Enter".to_string()
             } else {
-                format!("Name: {}", input.trim())
+                format!("Name: {trimmed}")
             },
             "Appears in Quicklinks screen and YAL backups".to_string(),
         ),
         QuicklinkDraftStep::Url => (
             "Step 2/2 — URL (include {query} or {argument} for search)…",
             "New Quicklink · 2/2",
-            if input.trim().is_empty() {
+            if trimmed.is_empty() {
                 "Type URL e.g. https://docs.rs/releases/search?query={query}".to_string()
             } else {
-                format!("Save URL: {}", input.trim())
+                format!("Save URL: {trimmed}")
             },
             format!("Quicklink: {}", draft.name),
         ),
     };
-
-    Model {
-        query: input.to_string(),
-        rows: vec![Row::detailed(prompt, detail)
-            .with_section("Create Quicklink")
-            .with_shortcut("↵ Continue")
-            .with_icon(Icon::new("↗", Color::rgb(0x38, 0xbd, 0xf8)))],
-        selected: 0,
-        hovered: None,
-        footer: badge.to_string(),
-        placeholder: placeholder.to_string(),
-        header_badge: Some(badge.to_string()),
-        result_count: Some(badge.to_string()),
-        footer_hints: vec![
-            ("↵".to_string(), "Next / Save".to_string()),
-            ("Esc".to_string(), "Cancel".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
-        primary_action: Some("Continue".to_string()),
-        ..Model::default()
-    }
+    let rows = vec![Row::detailed(prompt, detail)
+        .with_section("Create Quicklink")
+        .with_shortcut("↵ Continue")
+        .with_icon(Icon::new("↗", Color::rgb(0x38, 0xbd, 0xf8)))];
+    wizard_model(input, rows, badge, placeholder)
 }
 
-/// Build the inline Run Shell Command screen model.
 pub fn run_shell_model(input: &str, last_result: Option<&str>) -> Model {
     let mut rows = vec![Row::detailed(
         if input.trim().is_empty() {
@@ -2269,37 +2093,28 @@ pub fn run_shell_model(input: &str, last_result: Option<&str>) -> Model {
     .with_icon(Icon::new(">_", Color::rgb(0xa7, 0x8b, 0xfa)))];
 
     if let Some(output) = last_result {
-        let preview = collapse_preview_line(output, 110);
         rows.push(
-            Row::detailed(preview, "Copied to clipboard")
+            Row::detailed(collapse_preview_line(output, 110), "Copied to clipboard")
                 .with_section("Last Output")
                 .with_icon(Icon::new("✓", Color::rgb(0x34, 0xd3, 0x99))),
         );
     }
 
-    Model {
-        query: input.to_string(),
+    let mut model = screen_model(
+        input,
         rows,
-        selected: 0,
-        hovered: None,
-        footer: "PowerShell".to_string(),
-        placeholder: "Run PowerShell command…".to_string(),
-        header_badge: Some("Shell".to_string()),
-        result_count: Some("Output copied to clipboard".to_string()),
-        footer_hints: vec![
-            ("↵".to_string(), "Run".to_string()),
-            ("Esc".to_string(), "Back".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
-        primary_action: Some("Run".to_string()),
-        ..Model::default()
-    }
+        0,
+        "Run PowerShell command…",
+        "Shell",
+        "Output copied to clipboard".to_string(),
+        hints(&[("↵", "Run"), ("Esc", "Back")]),
+        "Run",
+        None,
+    );
+    model.footer = "PowerShell".to_string();
+    model
 }
 
-/// Build a clean inline text-input prompt for editing a setting value or DPAPI secret
-/// (such as DeepL / OpenAI-compatible API keys, endpoint URLs, or model names).
 pub fn edit_setting_value_model(
     title: &str,
     hint: &str,
@@ -2339,8 +2154,6 @@ pub fn edit_setting_value_model(
             .with_section("Settings")
             .with_shortcut("↵ Save")
             .with_icon(Icon::new("⚙", Color::rgb(0x5e, 0x8b, 0xff)))],
-        selected: 0,
-        hovered: None,
         footer: format!("Settings · {title}"),
         placeholder: if masked {
             "Paste API key (empty to clear)…".to_string()
@@ -2349,12 +2162,7 @@ pub fn edit_setting_value_model(
         },
         header_badge: Some(title.to_string()),
         result_count: Some("Press Enter to save".to_string()),
-        footer_hints: vec![
-            ("↵".to_string(), "Save".to_string()),
-            ("Esc".to_string(), "Back".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
+        footer_hints: hints(&[("↵", "Save"), ("Esc", "Back")]),
         back_button: true,
         inline_arg: Some(InlineArgBanner {
             command_name: title.to_string(),
@@ -2366,7 +2174,6 @@ pub fn edit_setting_value_model(
     }
 }
 
-/// Build the inline Set Alias entry prompt for a launcher item or snippet.
 pub fn set_alias_model(target_title: &str, current_alias: Option<&str>, input: &str) -> Model {
     let trimmed = input.trim();
     let current_clean = current_alias.map(str::trim).filter(|s| !s.is_empty());
@@ -2391,18 +2198,11 @@ pub fn set_alias_model(target_title: &str, current_alias: Option<&str>, input: &
             .with_section("Alias")
             .with_shortcut("↵ Save")
             .with_icon(Icon::new("⌘", Color::rgb(0x81, 0x8c, 0xf8)))],
-        selected: 0,
-        hovered: None,
         footer: format!("Alias · {target_title}"),
         placeholder: "Type short alias (empty to clear)…".to_string(),
         header_badge: Some("Set Alias".to_string()),
         result_count: Some("Press Enter to save".to_string()),
-        footer_hints: vec![
-            ("↵".to_string(), "Save Alias".to_string()),
-            ("Esc".to_string(), "Cancel".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
+        footer_hints: hints(&[("↵", "Save Alias"), ("Esc", "Cancel")]),
         back_button: true,
         inline_arg: Some(InlineArgBanner {
             command_name: format!("Set Alias: {target_title}"),
@@ -2413,8 +2213,6 @@ pub fn set_alias_model(target_title: &str, current_alias: Option<&str>, input: &
     }
 }
 
-/// Build the Color Inspector / Color Picker History screen model with Master-Detail
-/// WCAG contrast report and 9-step tint/shade color ramp.
 pub fn color_history_model(
     query: &str,
     entries: &[ColorHistoryEntry],
@@ -2439,23 +2237,25 @@ pub fn color_history_model(
             .iter()
             .map(|e| {
                 let cv = color_from_rgb(e.r, e.g, e.b);
-                let rgb_str = PickerColorFormat::Rgb.format(cv);
-                let hsl_str = PickerColorFormat::Hsl.format(cv);
                 let title = if e.pinned {
                     format!("★ {}", e.hex)
                 } else {
                     e.hex.clone()
                 };
-                let detail = format!("{rgb_str} · {hsl_str}");
+                let detail = format!(
+                    "{} · {}",
+                    PickerColorFormat::Rgb.format(cv),
+                    PickerColorFormat::Hsl.format(cv)
+                );
                 let section = if e.pinned {
                     "Pinned Colors"
                 } else {
                     "Recent Colors"
                 };
                 let shortcut = if e.pinned {
-                    "Pinned".to_string()
+                    "Pinned"
                 } else {
-                    default_format.label().to_string()
+                    default_format.label()
                 };
                 Row::detailed(title, detail)
                     .with_section(section)
@@ -2466,65 +2266,48 @@ pub fn color_history_model(
     };
 
     let clamped = selected.min(rows.len().saturating_sub(1));
-    let detail = if show_detail {
-        entries
-            .get(clamped)
-            .map(|entry| color_history_detail(entry, default_format))
+    let detail = show_detail
+        .then(|| entries.get(clamped))
+        .flatten()
+        .map(|entry| color_history_detail(entry, default_format));
+    let empty_msg = if query.trim().is_empty() {
+        "No picked colors yet"
     } else {
-        None
+        "No matching colors"
     };
-
-    let count_label = if entries.is_empty() {
-        if query.trim().is_empty() {
-            "No picked colors yet".to_string()
-        } else {
-            "No matching colors".to_string()
-        }
-    } else if entries.len() == 1 {
-        "1 color".to_string()
-    } else {
-        format!("{} colors", entries.len())
-    };
-
+    let status = count_label(entries.len(), empty_msg, "color", "colors");
     let primary_action = if entries.is_empty() {
         "Pick Color".to_string()
     } else {
         format!("Copy {}", default_format.label())
     };
 
-    Model {
-        query: query.to_string(),
+    screen_model(
+        query,
         rows,
-        selected: clamped,
-        hovered: None,
-        footer: count_label.clone(),
-        placeholder: "Search picked colors (hex, rgb, hsl, oklch)…".to_string(),
-        header_badge: Some(format!("Color Inspector · {}", default_format.label())),
-        result_count: Some(count_label),
-        footer_hints: vec![
-            ("↵".to_string(), "Copy".to_string()),
-            ("Tab".to_string(), "Format".to_string()),
-            ("Ctrl+P".to_string(), "Pin".to_string()),
-            ("Ctrl+D".to_string(), "Delete".to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-        ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
+        clamped,
+        "Search picked colors (hex, rgb, hsl, oklch)…",
+        format!("Color Inspector · {}", default_format.label()),
+        status,
+        hints(&[
+            ("↵", "Copy"),
+            ("Tab", "Format"),
+            ("Ctrl+P", "Pin"),
+            ("Ctrl+D", "Delete"),
+            ("Ctrl+K", "Actions"),
+        ]),
+        primary_action,
         detail,
-        primary_action: Some(primary_action),
-        ..Model::default()
-    }
+    )
 }
 
-/// Build the Master-Detail pane for a single Color Inspector entry.
 pub fn color_history_detail(
     entry: &ColorHistoryEntry,
     default_format: PickerColorFormat,
 ) -> DetailPane {
     let cv = color_from_rgb(entry.r, entry.g, entry.b);
     let report = contrast_report(cv);
-    let ramp = tint_shade_ramp(cv)
+    let color_ramp = tint_shade_ramp(cv)
         .into_iter()
         .map(|s| (s.rgba, s.label.to_string()))
         .collect();
@@ -2536,7 +2319,7 @@ pub fn color_history_detail(
             default_format.format(cv)
         ),
         color_swatch: Some([entry.r, entry.g, entry.b, 255]),
-        color_ramp: ramp,
+        color_ramp,
         image: None,
         image_key: None,
         metadata: vec![
@@ -2564,7 +2347,6 @@ pub fn color_history_detail(
     }
 }
 
-/// Build the Screen OCR Preview screen model with Smart/Raw toggle and text metadata.
 pub fn ocr_preview_model(state: &OcrPreviewState, selected: usize) -> Model {
     let rows = vec![
         Row::detailed(
@@ -2611,66 +2393,51 @@ pub fn ocr_preview_model(state: &OcrPreviewState, selected: usize) -> Model {
         "Raw"
     };
     let summary = format!("{} chars · {} lines", state.char_count, state.line_count);
-
-    Model {
-        query: String::new(),
-        rows,
-        selected: clamped,
-        hovered: None,
-        footer: summary.clone(),
-        placeholder: "Review extracted text · Enter to Copy · Tab to toggle Smart/Raw".to_string(),
-        header_badge: Some(format!("OCR Preview · {}", state.mode.label())),
-        result_count: Some(summary),
-        footer_hints: vec![
-            ("↵".to_string(), "Run".to_string()),
-            ("Tab".to_string(), "Smart/Raw".to_string()),
-            ("Ctrl+K".to_string(), "Actions".to_string()),
-            ("Esc".to_string(), "Back".to_string()),
+    let detail = text_detail(
+        format!("Extracted Text · {}", state.mode.label()),
+        truncate_chars(&state.text, MAX_DETAIL_BODY_CHARS),
+        vec![
+            ("Mode".to_string(), mode_meta.to_string()),
+            ("Language".to_string(), state.language_tag.clone()),
+            ("Characters".to_string(), state.char_count.to_string()),
+            ("Lines".to_string(), state.line_count.to_string()),
         ],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
-        detail: Some(DetailPane {
-            title: format!("Extracted Text · {}", state.mode.label()),
-            body: truncate_chars(&state.text, MAX_DETAIL_BODY_CHARS),
-            color_swatch: None,
-            color_ramp: Vec::new(),
-            image: None,
-            image_key: None,
-            metadata: vec![
-                ("Mode".to_string(), mode_meta.to_string()),
-                ("Language".to_string(), state.language_tag.clone()),
-                ("Characters".to_string(), state.char_count.to_string()),
-                ("Lines".to_string(), state.line_count.to_string()),
-            ],
-        }),
-        primary_action: Some(primary_action.to_string()),
-        ..Model::default()
-    }
+    );
+
+    screen_model(
+        "",
+        rows,
+        clamped,
+        "Review extracted text · Enter to Copy · Tab to toggle Smart/Raw",
+        format!("OCR Preview · {}", state.mode.label()),
+        summary,
+        hints(&[
+            ("↵", "Run"),
+            ("Tab", "Smart/Raw"),
+            ("Ctrl+K", "Actions"),
+            ("Esc", "Back"),
+        ]),
+        primary_action,
+        Some(detail),
+    )
 }
 
-/// Build the About YAL screen (or toast/status feedback view).
 pub fn status_screen_model(badge: &str, title: &str, detail: &str, extra_rows: Vec<Row>) -> Model {
     let mut rows = vec![Row::detailed(title, detail)
         .with_section(badge)
         .with_icon(Icon::new("✦", Color::rgb(0x63, 0x66, 0xf1)))];
     rows.extend(extra_rows);
-    Model {
-        query: String::new(),
+    screen_model(
+        "",
         rows,
-        selected: 0,
-        hovered: None,
-        footer: badge.to_string(),
-        placeholder: "Press Esc to return to Launcher…".to_string(),
-        header_badge: Some(badge.to_string()),
-        result_count: Some(badge.to_string()),
-        footer_hints: vec![("Esc".to_string(), "Back".to_string())],
-        scroll_offset: 0.0,
-        grid: None,
-        back_button: true,
-        primary_action: Some("Back".to_string()),
-        ..Model::default()
-    }
+        0,
+        "Press Esc to return to Launcher…",
+        badge,
+        badge.to_string(),
+        hints(&[("Esc", "Back")]),
+        "Back",
+        None,
+    )
 }
 
 /// Shorten a Windows path under the current user's profile folder with `~`

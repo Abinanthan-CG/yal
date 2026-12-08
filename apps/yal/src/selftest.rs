@@ -1,14 +1,9 @@
-//! The headless check of every subsystem.
-//!
-//! `yal.exe --self-test` prints one JSON object per subsystem and exits
-//! non-zero when any of them fails. CI and the installer smoke test call it,
-//! so a build that cannot run is never published.
+//! The headless check of every subsystem (`yal.exe --self-test`).
 
 use serde_json::{json, Value};
 use std::process::ExitCode;
 use tc_platform::{Clock, Hotkey, SingleInstance, WindowSystem};
 
-/// The result of one subsystem's check.
 struct Check {
     subsystem: &'static str,
     ok: bool,
@@ -16,34 +11,36 @@ struct Check {
 }
 
 impl Check {
-    fn pass(subsystem: &'static str, detail: impl Into<String>) -> Check {
-        Check {
+    fn new(subsystem: &'static str, ok: bool, detail: impl Into<String>) -> Self {
+        Self {
             subsystem,
-            ok: true,
+            ok,
             detail: detail.into(),
         }
     }
 
-    fn fail(subsystem: &'static str, detail: impl Into<String>) -> Check {
-        Check {
-            subsystem,
-            ok: false,
-            detail: detail.into(),
-        }
+    fn pass(subsystem: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(subsystem, true, detail)
+    }
+
+    fn fail(subsystem: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(subsystem, false, detail)
     }
 
     fn to_json(&self) -> Value {
-        json!({
-            "subsystem": self.subsystem,
-            "ok": self.ok,
-            "detail": self.detail,
-        })
+        json!({ "subsystem": self.subsystem, "ok": self.ok, "detail": self.detail })
     }
 }
 
-/// Run every check and report the result.
 pub fn run() -> ExitCode {
-    let checks = collect();
+    let mut checks = Vec::new();
+    checks.extend(check_core());
+    checks.extend(check_platform());
+    checks.extend(check_windows());
+    checks.extend(check_launcher());
+    checks.extend(check_window_commands());
+    checks.extend(check_capture_and_ocr());
+
     let failed = checks.iter().filter(|c| !c.ok).count();
     let report: Vec<Value> = checks.iter().map(Check::to_json).collect();
     println!(
@@ -62,89 +59,55 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// Run every subsystem's check.
-fn collect() -> Vec<Check> {
-    let mut checks = Vec::new();
-    checks.extend(check_core());
-    checks.extend(check_platform());
-    checks.extend(check_windows());
-    checks.extend(check_launcher());
-    checks.extend(check_window_commands());
-    checks.extend(check_capture_and_ocr());
-    checks
-}
-
-/// Virtual desktop screen capture and native Windows OCR engine availability.
 fn check_capture_and_ocr() -> Vec<Check> {
-    let mut checks = Vec::new();
-
-    checks.push(
-        match tc_platform_win::ScreenSnapshot::capture_virtual_desktop() {
-            Ok(snap) if snap.width > 0 && snap.height > 0 => Check::pass(
-                "capture.virtual_desktop",
-                format!(
-                    "{}x{} at ({}, {})",
-                    snap.width, snap.height, snap.origin_x, snap.origin_y
-                ),
+    let capture = match tc_platform_win::ScreenSnapshot::capture_virtual_desktop() {
+        Ok(snap) if snap.width > 0 && snap.height > 0 => Check::pass(
+            "capture.virtual_desktop",
+            format!(
+                "{}x{} at ({}, {})",
+                snap.width, snap.height, snap.origin_x, snap.origin_y
             ),
-            Ok(snap) => Check::fail(
-                "capture.virtual_desktop",
-                format!(
-                    "empty virtual desktop capture ({}x{})",
-                    snap.width, snap.height
-                ),
+        ),
+        Ok(snap) => Check::fail(
+            "capture.virtual_desktop",
+            format!(
+                "empty virtual desktop capture ({}x{})",
+                snap.width, snap.height
             ),
-            Err(error) => Check::fail("capture.virtual_desktop", error),
-        },
-    );
-
+        ),
+        Err(error) => Check::fail("capture.virtual_desktop", error),
+    };
     let langs = tc_platform_win::available_ocr_languages();
     let ocr_detail = if langs.is_empty() {
         "0 language packs installed (optional)".to_string()
     } else {
-        let tags = langs
-            .iter()
-            .map(|lang| lang.tag.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{} language pack(s): {tags}", langs.len())
+        let tags: Vec<&str> = langs.iter().map(|lang| lang.tag.as_str()).collect();
+        format!("{} language pack(s): {}", langs.len(), tags.join(", "))
     };
-    checks.push(Check::pass("ocr.engine", ocr_detail));
-
-    checks
+    vec![capture, Check::pass("ocr.engine", ocr_detail)]
 }
 
-/// The window commands: the catalogue, the displays, and the mover.
 fn check_window_commands() -> Vec<Check> {
-    let mut checks = Vec::new();
-
     let commands = tc_windows::command::WindowCommandCatalog::all();
     let expected = tc_windows::command::WindowCommandId::ALL.len();
-    checks.push(if commands.len() == expected && expected >= 39 {
-        Check::pass("window.commands", format!("{} commands", commands.len()))
-    } else {
-        Check::fail(
-            "window.commands",
-            format!("{} commands, expected {expected}", commands.len()),
-        )
-    });
-
+    let cmd_check = Check::new(
+        "window.commands",
+        commands.len() == expected && expected >= 39,
+        format!("{} commands", commands.len()),
+    );
     let displays = tc_platform_win::window_control::screens();
-    checks.push(if displays.is_empty() {
-        Check::fail("window.displays", "no display was found")
-    } else {
-        Check::pass("window.displays", format!("{} displays", displays.len()))
-    });
-
-    // The mover is only exercised when there is a window to move, which a
-    // headless run may not have.
+    let disp_check = Check::new(
+        "window.displays",
+        !displays.is_empty(),
+        format!("{} displays", displays.len()),
+    );
     let mover = match tc_platform_win::window_control::foreground_window() {
         Some(handle) => {
-            let commands_state = tc_platform_win::window_control::WindowCommands::new(
+            let state = tc_platform_win::window_control::WindowCommands::new(
                 0.0,
                 tc_windows::geometry::WindowCycle::Off,
             );
-            match commands_state.run(handle, tc_windows::command::WindowCommandId::LeftHalf) {
+            match state.run(handle, tc_windows::command::WindowCommandId::LeftHalf) {
                 Ok(outcome) => Check::pass(
                     "window.mover",
                     format!("the window is now at {:?}", outcome.frame),
@@ -154,214 +117,137 @@ fn check_window_commands() -> Vec<Check> {
         }
         None => Check::pass("window.mover", "there was no window to move"),
     };
-    checks.push(mover);
-    checks
+    vec![cmd_check, disp_check, mover]
 }
 
-/// The launcher's index and its search.
 fn check_launcher() -> Vec<Check> {
-    let mut checks = Vec::new();
-
     let programs = tc_platform_win::programs();
     let count = programs.len();
-    checks.push(if count > 0 {
-        Check::pass(
-            "launcher.programs",
-            format!("{count} programs on this machine"),
-        )
-    } else {
-        Check::fail(
-            "launcher.programs",
-            "no installed program was found on this machine",
-        )
-    });
-
-    // The learned ranking is never written by the self-test, so the file is
-    // only a name.
+    let prog_check = Check::new(
+        "launcher.programs",
+        count > 0,
+        format!("{count} programs on this machine"),
+    );
     let ranking = std::env::temp_dir().join("yal-self-test-ranking.json");
     let launcher = crate::launcher::LauncherState::from_programs(programs, ranking);
-    checks.push(if launcher.program_count() == count {
-        Check::pass("launcher.index", format!("{count} entries in the index"))
-    } else {
-        Check::fail(
-            "launcher.index",
-            "the index does not hold every program it was given",
-        )
-    });
-
-    // Every program has to be findable by its own name.
-    let probe = tc_platform_win::programs()
-        .into_iter()
-        .find(|program| !program.name.trim().is_empty());
-    match probe {
-        Some(program) => {
-            let rows = launcher.search(&program.name);
-            let found = rows.iter().any(|row| row.name == program.name);
-            checks.push(if found {
-                Check::pass(
-                    "launcher.search",
-                    format!("`{}` is found by its own name", program.name),
-                )
-            } else {
-                Check::fail(
-                    "launcher.search",
-                    format!("`{}` was not found by its own name", program.name),
-                )
-            });
-        }
-        None => checks.push(Check::fail(
-            "launcher.search",
-            "there was no program to search for",
-        )),
-    }
-
-    checks
-}
-
-/// The pure-logic subsystems.
-fn check_core() -> Vec<Check> {
-    let mut checks = Vec::new();
-
-    let commands = tc_core::CommandId::ALL.len();
-    checks.push(if commands == 46 {
-        Check::pass("core.commands", format!("{commands} built-in commands"))
-    } else {
-        Check::fail(
-            "core.commands",
-            format!("expected 46 built-in commands, found {commands}"),
-        )
-    });
-
-    let actions = tc_core::SystemActionId::ALL.len();
-    checks.push(if actions == 32 {
-        Check::pass("core.system-actions", format!("{actions} system actions"))
-    } else {
-        Check::fail(
-            "core.system-actions",
-            format!("expected 32 system actions, found {actions}"),
-        )
-    });
-
-    let link = tc_core::DeepLink::parse("tinycast://command/clipboard-history", "tinycast");
-    checks.push(match link {
-        Some(tc_core::DeepLink::Entry { ref entry_id, .. }) => {
-            Check::pass("core.deeplinks", format!("parsed {entry_id}"))
-        }
-        _ => Check::fail("core.deeplinks", "a known deeplink did not parse"),
-    });
-
-    let broken = tc_core::DeepLink::parse("tinycast://command/not-a-command", "tinycast");
-    checks.push(if broken.is_none() {
-        Check::pass(
-            "core.deeplinks.rejects-unknown",
-            "an unknown row is refused",
-        )
-    } else {
-        Check::fail(
-            "core.deeplinks.rejects-unknown",
-            "an unknown row was accepted",
-        )
-    });
-
-    checks
-}
-
-/// The platform traits and their Windows implementation.
-fn check_platform() -> Vec<Check> {
-    let mut checks = Vec::new();
-
-    let paths = tc_platform_win::windows_paths();
-    let data = paths.data_dir.display().to_string();
-    checks.push(
-        if paths.data_dir.is_absolute() && paths.home_dir.is_absolute() {
-            Check::pass("platform.paths", format!("data folder {data}"))
-        } else {
-            Check::fail("platform.paths", "the app's folders are not absolute paths")
-        },
+    let idx_check = Check::new(
+        "launcher.index",
+        launcher.program_count() == count,
+        format!("{count} entries in the index"),
     );
+    let search_check = match tc_platform_win::programs()
+        .into_iter()
+        .find(|p| !p.name.trim().is_empty())
+    {
+        Some(program) => {
+            let found = launcher
+                .search(&program.name)
+                .iter()
+                .any(|r| r.name == program.name);
+            Check::new(
+                "launcher.search",
+                found,
+                format!("`{}` search ok={found}", program.name),
+            )
+        }
+        None => Check::fail("launcher.search", "there was no program to search for"),
+    };
+    vec![prog_check, idx_check, search_check]
+}
 
-    let settings_file = paths.settings_file.display().to_string();
-    checks.push(if paths.settings_file.starts_with(&paths.home_dir) {
-        Check::pass(
-            "platform.settings-path",
-            format!("settings file {settings_file}"),
-        )
-    } else {
-        Check::fail(
-            "platform.settings-path",
-            "the settings file is not inside the user's home folder",
-        )
-    });
+fn check_core() -> Vec<Check> {
+    let commands = tc_core::CommandId::ALL.len();
+    let actions = tc_core::SystemActionId::ALL.len();
+    let link = tc_core::DeepLink::parse("tinycast://command/clipboard-history", "tinycast");
+    let broken = tc_core::DeepLink::parse("tinycast://command/not-a-command", "tinycast");
+    vec![
+        Check::new(
+            "core.commands",
+            commands == 46,
+            format!("{commands} built-in commands"),
+        ),
+        Check::new(
+            "core.system-actions",
+            actions == 32,
+            format!("{actions} system actions"),
+        ),
+        match link {
+            Some(tc_core::DeepLink::Entry { ref entry_id, .. }) => {
+                Check::pass("core.deeplinks", format!("parsed {entry_id}"))
+            }
+            _ => Check::fail("core.deeplinks", "a known deeplink did not parse"),
+        },
+        Check::new(
+            "core.deeplinks.rejects-unknown",
+            broken.is_none(),
+            "an unknown row is refused",
+        ),
+    ]
+}
 
+fn check_platform() -> Vec<Check> {
+    let paths = tc_platform_win::windows_paths();
     let clock = tc_platform_win::SystemClock;
     let start = clock.now_millis();
     let end = clock.now_millis();
-    checks.push(if end >= start {
-        Check::pass("platform.clock", format!("{start} ms since the epoch"))
-    } else {
-        Check::fail("platform.clock", "the clock went backwards")
-    });
-
-    checks
+    vec![
+        Check::new(
+            "platform.paths",
+            paths.data_dir.is_absolute() && paths.home_dir.is_absolute(),
+            format!("data folder {}", paths.data_dir.display()),
+        ),
+        Check::new(
+            "platform.settings-path",
+            paths.settings_file.starts_with(&paths.home_dir),
+            format!("settings file {}", paths.settings_file.display()),
+        ),
+        Check::new(
+            "platform.clock",
+            end >= start,
+            format!("{start} ms since the epoch"),
+        ),
+    ]
 }
 
-/// The Windows subsystems.
 fn check_windows() -> Vec<Check> {
-    let mut checks = Vec::new();
-
     let integrity = tc_platform_win::own_integrity_level();
-    checks.push(Check::pass(
-        "windows.integrity",
-        format!("this process runs at {integrity:?} integrity"),
-    ));
-
     let windows = tc_platform_win::WindowsWindows::new();
-    let foreground = windows.foreground_window();
-    checks.push(match foreground {
-        Some(window) => Check::pass(
-            "windows.foreground-window",
-            format!("{} (pid {})", window.title, window.process_id),
-        ),
-        None => Check::pass("windows.foreground-window", "no foreground window"),
-    });
-
+    let fg_detail = windows.foreground_window().map_or_else(
+        || "no foreground window".to_string(),
+        |w| format!("{} (pid {})", w.title, w.process_id),
+    );
     let count = windows.switchable_windows().len();
-    checks.push(if count > 0 {
-        Check::pass("windows.window-enumeration", format!("{count} windows"))
+    let hotkey = tc_platform_win::WindowsHotkey::new();
+    let hk_check = if hotkey.is_available() {
+        Check::pass("windows.keyboard-hook", "the hook installs and removes")
     } else {
         Check::fail(
-            "windows.window-enumeration",
-            "no window could be enumerated",
-        )
-    });
-
-    let hotkey = tc_platform_win::WindowsHotkey::new();
-    if hotkey.is_available() {
-        checks.push(Check::pass(
-            "windows.keyboard-hook",
-            "the hook installs and removes",
-        ));
-    } else {
-        checks.push(Check::fail(
             "windows.keyboard-hook",
             hotkey
                 .unavailable_reason()
                 .unwrap_or_else(|| "the hook could not be installed".to_string()),
-        ));
-    }
-
+        )
+    };
     let instance = tc_platform_win::WindowsSingleInstance::new();
     let first = instance.acquire();
     let second = instance.acquire();
     instance.release();
-    checks.push(if first && !second {
-        Check::pass("windows.single-instance", "the lock keeps one instance")
-    } else {
-        Check::fail(
+    vec![
+        Check::pass(
+            "windows.integrity",
+            format!("this process runs at {integrity:?} integrity"),
+        ),
+        Check::pass("windows.foreground-window", fg_detail),
+        Check::new(
+            "windows.window-enumeration",
+            count > 0,
+            format!("{count} windows"),
+        ),
+        hk_check,
+        Check::new(
             "windows.single-instance",
-            "the lock did not keep a second instance out",
-        )
-    });
-
-    checks
+            first && !second,
+            "the lock keeps one instance",
+        ),
+    ]
 }

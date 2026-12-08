@@ -41,26 +41,12 @@ impl Duration {
 /// A number and a time unit, or a time unit on its own, which is how a period
 /// reads: `every year` is one year.
 pub fn read(tokens: &[Token], catalog: &dyn Catalog) -> Option<Duration> {
-    let inner = unwrap(tokens);
-    match inner {
-        [Token::Number(amount), Token::Ident(name)] => {
-            let unit = time_unit(name, catalog)?;
-            Some(Duration {
-                amount: *amount,
-                unit,
-            })
-        }
-        [Token::CompactNumber(amount), Token::Ident(name)] => {
-            let unit = time_unit(name, catalog)?;
-            Some(Duration {
-                amount: *amount,
-                unit,
-            })
-        }
-        [Token::Ident(name)] => {
-            let unit = time_unit(name, catalog)?;
-            Some(Duration::single(unit))
-        }
+    match unwrap(tokens) {
+        [num, Token::Ident(name)] => Some(Duration {
+            amount: num.number_value()?,
+            unit: time_unit(name, catalog)?,
+        }),
+        [Token::Ident(name)] => Some(Duration::single(time_unit(name, catalog)?)),
         _ => None,
     }
 }

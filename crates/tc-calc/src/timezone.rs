@@ -11,6 +11,7 @@ use jiff::{Span, Zoned};
 use crate::context::CalcContext;
 use crate::datetime::{format_time, parse_clock_time};
 use crate::formatter::Formatter;
+use crate::helpers::{fold_ascii, time_unit_seconds, MAX_EXACT_INTEGER};
 use crate::result::{CalcResult, Payload};
 
 /// Evaluate world clock, zone conversion, or time-difference queries.
@@ -19,7 +20,7 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     if raw.is_empty() || raw.len() > 200 || !may_be_timezone_query(raw) {
         return None;
     }
-    let folded = fold_ascii(raw);
+    let folded = fold_ascii(raw, true);
 
     // 1. Time difference (`time diff Paris`, `diff Tokyo`, `time difference between London and Tokyo`).
     if let Some(card) = eval_time_diff(&folded, raw, ctx) {
@@ -43,11 +44,6 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     }
 
     None
-}
-
-fn unchained(mut card: CalcResult) -> CalcResult {
-    card.can_chain = false;
-    card
 }
 
 #[inline]
@@ -76,34 +72,6 @@ fn may_be_timezone_query(raw: &str) -> bool {
     false
 }
 
-fn fold_ascii(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        for ch in word.chars() {
-            let mapped = match ch {
-                'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
-                    'a'
-                }
-                'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
-                'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
-                'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => {
-                    'o'
-                }
-                'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
-                'ñ' | 'Ñ' => 'n',
-                'ç' | 'Ç' => 'c',
-                'ß' => 's',
-                other => other.to_ascii_lowercase(),
-            };
-            out.push(mapped);
-        }
-    }
-    out
-}
-
 fn eval_time_diff(folded: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResult> {
     let rest = folded
         .strip_prefix("time difference between ")
@@ -116,25 +84,22 @@ fn eval_time_diff(folded: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResu
         return None;
     }
 
-    let (label_a, tz_a, label_b, tz_b) = if let Some((a, b)) = rest.split_once(" and ") {
-        let pa = resolve_place(a.trim())?;
-        let pb = resolve_place(b.trim())?;
-        (pa.label, pa.tz, pb.label, pb.tz)
-    } else if let Some((a, b)) = rest.split_once(" to ") {
-        let pa = resolve_place(a.trim())?;
-        let pb = resolve_place(b.trim())?;
-        (pa.label, pa.tz, pb.label, pb.tz)
-    } else if let Some(target) = resolve_place(rest) {
-        (
-            "Local".to_string(),
-            ctx.local_tz.clone(),
-            target.label,
-            target.tz,
-        )
-    } else {
-        let (pa, pb) = split_two_places(rest)?;
-        (pa.label, pa.tz, pb.label, pb.tz)
-    };
+    let (label_a, tz_a, label_b, tz_b) =
+        if let Some((a, b)) = rest.split_once(" and ").or_else(|| rest.split_once(" to ")) {
+            let pa = resolve_place(a.trim())?;
+            let pb = resolve_place(b.trim())?;
+            (pa.label, pa.tz, pb.label, pb.tz)
+        } else if let Some(target) = resolve_place(rest) {
+            (
+                "Local".to_string(),
+                ctx.local_tz.clone(),
+                target.label,
+                target.tz,
+            )
+        } else {
+            let (pa, pb) = split_two_places(rest)?;
+            (pa.label, pa.tz, pb.label, pb.tz)
+        };
 
     let off_a = ctx.now_utc.to_zoned(tz_a).offset().seconds();
     let off_b = ctx.now_utc.to_zoned(tz_b).offset().seconds();
@@ -146,12 +111,12 @@ fn eval_time_diff(folded: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResu
         "hours"
     };
     let display = format!("{sign}{} {unit}", Formatter::display(diff_hours));
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         &label_a,
         &label_b,
         Payload::text(&display),
-    )))
+    ))
 }
 
 fn split_two_places(rest: &str) -> Option<(Place, Place)> {
@@ -176,10 +141,7 @@ fn eval_time_in_delay(folded: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
     } else {
         (rest.trim(), None)
     };
-    let (secs, is_duration) = parse_delay_seconds(delay_part)?;
-    if !is_duration {
-        return None;
-    }
+    let secs = parse_delay_seconds(delay_part)?;
     let shifted_ts = ctx
         .now_utc
         .checked_add(Span::new().try_seconds(secs).ok()?)
@@ -193,12 +155,12 @@ fn eval_time_in_delay(folded: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
     };
     let zoned = shifted_ts.to_zoned(tz);
     let display = format_time(zoned.time(), ctx.use_24h_clock);
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         "Time",
         &badge,
         Payload::text(&display),
-    )))
+    ))
 }
 
 fn eval_time_at_place(folded: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResult> {
@@ -218,11 +180,12 @@ fn eval_time_at_place(folded: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
 
     // Optional trailing offset: `brisbane + 4 hours`, `brisbane + 4`, `tokyo - 30 min`.
     let (place_str, offset_secs) = if let Some((p, r)) = body.split_once(" + ") {
-        let (s, _) = parse_delay_seconds_default_hours(r.trim())?;
-        (p.trim(), s)
+        (p.trim(), parse_delay_seconds_default_hours(r.trim())?)
     } else if let Some((p, r)) = body.split_once(" - ") {
-        let (s, _) = parse_delay_seconds_default_hours(r.trim())?;
-        (p.trim(), s.checked_neg()?)
+        (
+            p.trim(),
+            parse_delay_seconds_default_hours(r.trim())?.checked_neg()?,
+        )
     } else {
         (body, 0)
     };
@@ -238,12 +201,12 @@ fn eval_time_at_place(folded: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
     };
     let display = format_time(shifted.time(), ctx.use_24h_clock);
     let badge = format!("{} ({})", place.label, format_offset(shifted.offset()));
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         "World Clock",
         &badge,
         Payload::text(&display),
-    )))
+    ))
 }
 
 fn eval_clock_conversion(folded: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResult> {
@@ -301,15 +264,15 @@ fn eval_clock_conversion(folded: &str, raw: &str, ctx: &CalcContext) -> Option<C
         d => format!("{time_str} ({d}d)"),
     };
 
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         &source_label,
         &target.label,
         Payload::text(&display),
-    )))
+    ))
 }
 
-fn parse_delay_seconds(s: &str) -> Option<(i64, bool)> {
+fn parse_delay_seconds(s: &str) -> Option<i64> {
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() != 2 {
         return None;
@@ -318,33 +281,27 @@ fn parse_delay_seconds(s: &str) -> Option<(i64, bool)> {
     if !val.is_finite() {
         return None;
     }
-    let mult = match parts[1] {
-        "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
-        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
-        "d" | "day" | "days" => 86_400.0,
-        _ => return None,
-    };
+    let mult = time_unit_seconds(parts[1], false)?;
     let total = (val * mult).round();
-    if !total.is_finite() || total.abs() > 9_007_199_254_740_992.0 {
+    if !total.is_finite() || total.abs() > MAX_EXACT_INTEGER {
         return None;
     }
-    Some((total as i64, true))
+    Some(total as i64)
 }
 
-fn parse_delay_seconds_default_hours(s: &str) -> Option<(i64, bool)> {
-    if let Some(res) = parse_delay_seconds(s) {
-        return Some(res);
+fn parse_delay_seconds_default_hours(s: &str) -> Option<i64> {
+    if let Some(secs) = parse_delay_seconds(s) {
+        return Some(secs);
     }
     let hours = s.parse::<f64>().ok()?;
     if !hours.is_finite() {
         return None;
     }
     let total = (hours * 3600.0).round();
-    if !total.is_finite() || total.abs() > 9_007_199_254_740_992.0 {
+    if !total.is_finite() || total.abs() > MAX_EXACT_INTEGER {
         return None;
     }
-    Some((total as i64, true))
+    Some(total as i64)
 }
 
 fn format_offset(offset: Offset) -> String {
@@ -465,7 +422,7 @@ fn parse_utc_offset_place(k: &str) -> Option<Place> {
 }
 
 fn fixed_abbrev(k: &str) -> Option<(&'static str, i32)> {
-    Some(match k {
+    match_map!(k;
         "pst" => ("PST", -8 * 60),
         "pdt" => ("PDT", -7 * 60),
         "mst" => ("MST", -7 * 60),
@@ -491,12 +448,11 @@ fn fixed_abbrev(k: &str) -> Option<(&'static str, i32)> {
         "aedt" => ("AEDT", 11 * 60),
         "nzst" => ("NZST", 12 * 60),
         "nzdt" => ("NZDT", 13 * 60),
-        _ => return None,
-    })
+    )
 }
 
 fn lookup_iana_place(k: &str) -> Option<(&'static str, &'static str)> {
-    Some(match k {
+    match_map!(k;
         // DST-aware regional abbreviations
         "pt" | "pacific" => ("Pacific Time", "America/Los_Angeles"),
         "mt" | "mountain" => ("Mountain Time", "America/Denver"),
@@ -510,9 +466,8 @@ fn lookup_iana_place(k: &str) -> Option<(&'static str, &'static str)> {
         "san francisco" | "sf" | "sfo" => ("San Francisco", "America/Los_Angeles"),
         "los angeles" | "la" | "lax" => ("Los Angeles", "America/Los_Angeles"),
         "seattle" | "sea" => ("Seattle", "America/Los_Angeles"),
-        "portland" | "san diego" | "las vegas" | "vancouver" | "yvr" => {
-            ("Pacific", "America/Los_Angeles")
-        }
+        "portland" | "san diego" | "las vegas" | "vancouver" | "yvr" =>
+            ("Pacific", "America/Los_Angeles"),
         "denver" | "den" | "salt lake city" | "calgary" => ("Denver", "America/Denver"),
         "phoenix" | "phx" => ("Phoenix", "America/Phoenix"),
         "chicago" | "chi" | "ord" => ("Chicago", "America/Chicago"),
@@ -520,31 +475,27 @@ fn lookup_iana_place(k: &str) -> Option<(&'static str, &'static str)> {
         "mexico city" | "mexico" | "mex" => ("Mexico City", "America/Mexico_City"),
         "new york" | "nyc" | "jfk" | "ewr" | "lga" => ("New York", "America/New_York"),
         "boston" | "bos" => ("Boston", "America/New_York"),
-        "miami" | "mia" | "atlanta" | "atl" | "washington" | "dc" | "philadelphia" | "detroit" => {
-            ("New York", "America/New_York")
-        }
+        "miami" | "mia" | "atlanta" | "atl" | "washington" | "dc" | "philadelphia" | "detroit" =>
+            ("New York", "America/New_York"),
         "toronto" | "yyz" | "montreal" | "ottawa" | "canada" => ("Toronto", "America/Toronto"),
         "honolulu" | "hawaii" | "hnl" => ("Honolulu", "Pacific/Honolulu"),
         "anchorage" | "alaska" => ("Anchorage", "America/Anchorage"),
-        "sao paulo" | "rio de janeiro" | "rio" | "brazil" | "gru" => {
-            ("São Paulo", "America/Sao_Paulo")
-        }
+        "sao paulo" | "rio de janeiro" | "rio" | "brazil" | "gru" =>
+            ("São Paulo", "America/Sao_Paulo"),
         "buenos aires" | "argentina" => ("Buenos Aires", "America/Argentina/Buenos_Aires"),
         "santiago" | "chile" => ("Santiago", "America/Santiago"),
         "lima" | "peru" => ("Lima", "America/Lima"),
         "bogota" | "colombia" => ("Bogotá", "America/Bogota"),
 
         // Europe — Cities, Countries & Airports
-        "london" | "ldn" | "lhr" | "lgw" | "uk" | "united kingdom" | "britain" | "england" => {
-            ("London", "Europe/London")
-        }
+        "london" | "ldn" | "lhr" | "lgw" | "uk" | "united kingdom" | "britain" | "england" =>
+            ("London", "Europe/London"),
         "dublin" | "ireland" => ("Dublin", "Europe/Dublin"),
         "lisbon" | "portugal" => ("Lisbon", "Europe/Lisbon"),
         "reykjavik" | "iceland" => ("Reykjavik", "Atlantic/Reykjavik"),
         "paris" | "cdg" | "france" | "chamonix" => ("Paris", "Europe/Paris"),
-        "berlin" | "munich" | "munchen" | "frankfurt" | "fra" | "germany" => {
-            ("Berlin", "Europe/Berlin")
-        }
+        "berlin" | "munich" | "munchen" | "frankfurt" | "fra" | "germany" =>
+            ("Berlin", "Europe/Berlin"),
         "amsterdam" | "ams" | "netherlands" | "holland" => ("Amsterdam", "Europe/Amsterdam"),
         "brussels" | "belgium" => ("Brussels", "Europe/Brussels"),
         "madrid" | "barcelona" | "spain" => ("Madrid", "Europe/Madrid"),
@@ -591,9 +542,8 @@ fn lookup_iana_place(k: &str) -> Option<(&'static str, &'static str)> {
         "manila" | "philippines" => ("Manila", "Asia/Manila"),
         "hong kong" | "hkg" => ("Hong Kong", "Asia/Hong_Kong"),
         "taipei" | "taiwan" => ("Taipei", "Asia/Taipei"),
-        "shanghai" | "beijing" | "shenzhen" | "guangzhou" | "china" => {
-            ("Shanghai", "Asia/Shanghai")
-        }
+        "shanghai" | "beijing" | "shenzhen" | "guangzhou" | "china" =>
+            ("Shanghai", "Asia/Shanghai"),
         "seoul" | "icn" | "south korea" | "korea" => ("Seoul", "Asia/Seoul"),
         "tokyo" | "osaka" | "kyoto" | "nrt" | "hnd" | "japan" => ("Tokyo", "Asia/Tokyo"),
 
@@ -605,8 +555,7 @@ fn lookup_iana_place(k: &str) -> Option<(&'static str, &'static str)> {
         "melbourne" | "mel" => ("Melbourne", "Australia/Melbourne"),
         "auckland" | "wellington" | "new zealand" => ("Auckland", "Pacific/Auckland"),
         "usa" | "us" | "united states" => ("New York", "America/New_York"),
-        _ => return None,
-    })
+    )
 }
 
 #[cfg(test)]

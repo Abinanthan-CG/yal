@@ -18,6 +18,10 @@
 use crate::context::CalcContext;
 use crate::datetime::format_timespan_seconds;
 use crate::formatter::Formatter;
+use crate::helpers::{
+    collapse_ws_lower, finite_unit_card, fold_ascii, gcd_u64, parse_finite_f64, split_attached_qty,
+    stack_lower, MAX_EXACT_INTEGER,
+};
 use crate::result::{CalcResult, Payload};
 
 /// Strip natural-language question leads such as `"what is ..."` or `"convert ..."`.
@@ -80,7 +84,7 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
         }
     }
     if lower.starts_with("molar ") || lower.starts_with("molecular ") {
-        if let Some(c) = eval_molar_mass(raw, &lower) {
+        if let Some(c) = eval_molar_mass(raw) {
             return Some(c);
         }
     }
@@ -125,19 +129,6 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     None
 }
 
-fn collapse_ws_lower(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        for ch in word.chars() {
-            out.push(ch.to_ascii_lowercase());
-        }
-    }
-    out
-}
-
 #[inline]
 fn may_be_specialty_query(raw: &str) -> bool {
     if raw.contains(':') || raw.contains(" @ ") {
@@ -165,36 +156,14 @@ fn may_be_specialty_query(raw: &str) -> bool {
 
 #[inline]
 fn is_specialty_attached_suffix(s: &str) -> bool {
-    let Some(low) = stack_lower_16(s) else {
+    let Some(low) = stack_lower::<16>(s) else {
         return false;
     };
-    matches!(
-        low.as_str(),
-        "rem"
-            | "em"
-            | "px"
-            | "ppi"
-            | "dpi"
-            | "dbm"
-            | "g"
-            | "kg"
-            | "oz"
-            | "lb"
-            | "lbs"
-            | "ml"
-            | "l"
-            | "tsp"
-            | "tbsp"
-            | "cup"
-            | "cups"
-            | "floz"
-            | "h"
-            | "hr"
-            | "hrs"
-            | "d"
-            | "w"
-            | "wk"
-            | "wks"
+    matches_words!(low.as_str();
+        "rem" "em" "px" "ppi" "dpi" "dbm"
+        "g" "kg" "oz" "lb" "lbs"
+        "ml" "l" "tsp" "tbsp" "cup" "cups" "floz"
+        "h" "hr" "hrs" "d" "w" "wk" "wks"
     )
 }
 
@@ -203,115 +172,22 @@ fn is_specialty_trigger_word(w: &str) -> bool {
     if w.eq_ignore_ascii_case("°r") {
         return true;
     }
-    let Some(low) = stack_lower_16(w) else {
+    let Some(low) = stack_lower::<16>(w) else {
         return false;
     };
-    matches!(
-        low.as_str(),
-        "at" | "over"
-            | "distance"
-            | "molar"
-            | "molecular"
-            | "transfer"
-            | "download"
-            | "upload"
-            | "min/km"
-            | "/km"
-            | "min/mile"
-            | "min/mi"
-            | "/mi"
-            | "/mile"
-            | "hz"
-            | "hertz"
-            | "note"
-            | "pitch"
-            | "speed"
-            | "light"
-            | "astronomical"
-            | "planck"
-            | "plancks"
-            | "avogadro"
-            | "gravity"
-            | "golden"
-            | "aspect"
-            | "ppi"
-            | "dpi"
-            | "px"
-            | "pixel"
-            | "pixels"
-            | "rem"
-            | "em"
-            | "water"
-            | "milk"
-            | "flour"
-            | "sugar"
-            | "butter"
-            | "oil"
-            | "honey"
-            | "salt"
-            | "oats"
-            | "rice"
-            | "cocoa"
-            | "baking"
-            | "cent"
-            | "cents"
-            | "pence"
-            | "penny"
-            | "paise"
-            | "paisa"
-            | "improper"
-            | "mixed"
-            | "dbm"
-            | "r"
-            | "rankine"
-            | "chain"
-            | "chains"
-            | "furlong"
-            | "furlongs"
-            | "fortnight"
-            | "fortnights"
-            | "workday"
-            | "workdays"
-            | "workweek"
-            | "workweeks"
-            | "nibble"
-            | "nibbles"
-            | "l/s"
-            | "l/min"
-            | "gpm"
-            | "cfm"
+    matches_words!(low.as_str();
+        "at" "over" "distance" "molar" "molecular" "transfer" "download" "upload"
+        "min/km" "/km" "min/mile" "min/mi" "/mi" "/mile"
+        "hz" "hertz" "note" "pitch"
+        "speed" "light" "astronomical" "planck" "plancks" "avogadro" "gravity" "golden"
+        "aspect" "ppi" "dpi" "px" "pixel" "pixels" "rem" "em"
+        "water" "milk" "flour" "sugar" "butter" "oil" "honey" "salt" "oats" "rice" "cocoa" "baking"
+        "cent" "cents" "pence" "penny" "paise" "paisa"
+        "improper" "mixed" "dbm" "r" "rankine"
+        "chain" "chains" "furlong" "furlongs"
+        "fortnight" "fortnights" "workday" "workdays" "workweek" "workweeks"
+        "nibble" "nibbles" "l/s" "l/min" "gpm" "cfm"
     )
-}
-
-struct StackStr16 {
-    buf: [u8; 16],
-    len: usize,
-}
-
-impl StackStr16 {
-    #[inline]
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-#[inline]
-fn stack_lower_16(s: &str) -> Option<StackStr16> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 16 {
-        return None;
-    }
-    let mut buf = [0u8; 16];
-    for (i, &b) in bytes.iter().enumerate() {
-        if b >= 0x80 {
-            return None;
-        }
-        buf[i] = b.to_ascii_lowercase();
-    }
-    Some(StackStr16 {
-        buf,
-        len: bytes.len(),
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -332,103 +208,54 @@ fn extract_quoted(s: &str) -> Option<(&str, &str)> {
 
 fn eval_text_utility(raw: &str) -> Option<CalcResult> {
     let (prefix_raw, text) = extract_quoted(raw)?;
-    let prefix = prefix_raw
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let prefix = collapse_ws_lower(prefix_raw);
 
-    // `first <n> characters/chars/letters of "..."`
-    if let Some(rest) = prefix.strip_prefix("first ") {
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() >= 2
-            && matches!(
-                parts[1],
-                "character" | "characters" | "char" | "chars" | "letter" | "letters"
-            )
-        {
-            let n = parts[0].parse::<usize>().ok()?;
-            let out: String = text.chars().take(n).collect();
-            let mut card =
-                CalcResult::with_badges(raw.to_string(), "Text", "Substring", Payload::text(&out));
-            card.can_chain = false;
-            return Some(card);
+    // `first|last <n> characters/chars/letters of "..."`
+    if let Some((from_end, rest)) = prefix
+        .strip_prefix("first ")
+        .map(|r| (false, r))
+        .or_else(|| prefix.strip_prefix("last ").map(|r| (true, r)))
+    {
+        let mut parts = rest.split_whitespace();
+        let n_str = parts.next()?;
+        let unit = parts.next()?;
+        if matches_words!(unit; "character" "characters" "char" "chars" "letter" "letters") {
+            let n = n_str.parse::<usize>().ok()?;
+            let out: String = if from_end {
+                let chars: Vec<char> = text.chars().collect();
+                chars[chars.len().saturating_sub(n)..].iter().collect()
+            } else {
+                text.chars().take(n).collect()
+            };
+            return Some(CalcResult::unchained_badges(
+                raw,
+                "Text",
+                "Substring",
+                Payload::text(&out),
+            ));
         }
     }
 
-    // `last <n> characters/chars/letters of "..."`
-    if let Some(rest) = prefix.strip_prefix("last ") {
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() >= 2
-            && matches!(
-                parts[1],
-                "character" | "characters" | "char" | "chars" | "letter" | "letters"
-            )
-        {
-            let n = parts[0].parse::<usize>().ok()?;
-            let chars: Vec<char> = text.chars().collect();
-            let start = chars.len().saturating_sub(n);
-            let out: String = chars[start..].iter().collect();
-            let mut card =
-                CalcResult::with_badges(raw.to_string(), "Text", "Substring", Payload::text(&out));
-            card.can_chain = false;
-            return Some(card);
-        }
-    }
-
-    match prefix.as_str() {
+    let (badge, payload) = match prefix.as_str() {
         "length of" | "length" | "len of" | "len" | "characters in" | "characters of"
-        | "chars in" | "chars of" => {
-            let count = text.chars().count();
-            let mut card = CalcResult::with_badges(
-                raw.to_string(),
-                "Text",
-                "Characters",
-                Payload::number(count as f64),
-            );
-            card.can_chain = false;
-            Some(card)
-        }
-        "words in" | "words of" | "word count" | "word count of" => {
-            let count = text.split_whitespace().count();
-            let mut card = CalcResult::with_badges(
-                raw.to_string(),
-                "Text",
-                "Words",
-                Payload::number(count as f64),
-            );
-            card.can_chain = false;
-            Some(card)
-        }
+        | "chars in" | "chars of" => ("Characters", Payload::number(text.chars().count() as f64)),
+        "words in" | "words of" | "word count" | "word count of" => (
+            "Words",
+            Payload::number(text.split_whitespace().count() as f64),
+        ),
         "uppercase" | "upper" | "uppercase of" => {
-            let mut card = CalcResult::with_badges(
-                raw.to_string(),
-                "Text",
-                "Uppercase",
-                Payload::text(&text.to_uppercase()),
-            );
-            card.can_chain = false;
-            Some(card)
+            ("Uppercase", Payload::text(&text.to_uppercase()))
         }
         "lowercase" | "lower" | "lowercase of" => {
-            let mut card = CalcResult::with_badges(
-                raw.to_string(),
-                "Text",
-                "Lowercase",
-                Payload::text(&text.to_lowercase()),
-            );
-            card.can_chain = false;
-            Some(card)
+            ("Lowercase", Payload::text(&text.to_lowercase()))
         }
         "reverse" | "reverse of" => {
             let rev: String = text.chars().rev().collect();
-            let mut card =
-                CalcResult::with_badges(raw.to_string(), "Text", "Reversed", Payload::text(&rev));
-            card.can_chain = false;
-            Some(card)
+            ("Reversed", Payload::text(&rev))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(CalcResult::unchained_badges(raw, "Text", badge, payload))
 }
 
 // ---------------------------------------------------------------------------
@@ -436,7 +263,7 @@ fn eval_text_utility(raw: &str) -> Option<CalcResult> {
 // ---------------------------------------------------------------------------
 
 fn eval_city_distance(raw: &str) -> Option<CalcResult> {
-    let folded = fold_ascii_simple(raw);
+    let folded = fold_ascii(raw, false);
     let rest = folded
         .strip_prefix("distance between ")
         .or_else(|| folded.strip_prefix("distance from "))
@@ -447,20 +274,12 @@ fn eval_city_distance(raw: &str) -> Option<CalcResult> {
         .rsplit_once(" in ")
         .or_else(|| rest.rsplit_once(" to "))
     {
-        if matches!(
-            r.trim(),
-            "km" | "kilometers"
-                | "kilometres"
-                | "mi"
-                | "mile"
-                | "miles"
-                | "m"
-                | "meters"
-                | "nm"
-                | "nmi"
-                | "nautical miles"
+        let rt = r.trim();
+        if matches_words!(rt;
+            "km" "kilometers" "kilometres" "mi" "mile" "miles"
+            "m" "meters" "nm" "nmi" "nautical miles"
         ) {
-            (l.trim(), Some(r.trim()))
+            (l.trim(), Some(rt))
         } else {
             (rest.trim(), None)
         }
@@ -483,16 +302,14 @@ fn eval_city_distance(raw: &str) -> Option<CalcResult> {
         _ => (km, "km"),
     };
     let rounded = (val * 100.0).round() / 100.0;
-    let text = Formatter::copy_text(rounded);
-    Some(CalcResult::with_badges(
+    finite_unit_card(
         format!("{} → {}", a.0, b.0),
         "Distance",
         sym,
-        Payload::Value {
-            display: format!("{} {sym}", Formatter::grouped(&text)),
-            copy_text: format!("{text} {sym}"),
-        },
-    ))
+        rounded,
+        sym,
+        true,
+    )
 }
 
 fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -506,31 +323,9 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     R_KM * c
 }
 
-fn fold_ascii_simple(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let m = match ch {
-            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
-                'a'
-            }
-            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => {
-                'o'
-            }
-            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
-            'ñ' | 'Ñ' => 'n',
-            'ç' | 'Ç' => 'c',
-            other => other.to_ascii_lowercase(),
-        };
-        out.push(m);
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Curated WGS84 coordinates `(display_name, lat_deg, lon_deg)` for major world cities.
 fn lookup_city_coords(key: &str) -> Option<(&'static str, f64, f64)> {
-    Some(match key {
+    match_map!(key;
         "london" | "ldn" | "lhr" => ("London", 51.5074, -0.1278),
         "paris" | "cdg" => ("Paris", 48.8566, 2.3522),
         "chamonix" => ("Chamonix", 45.9237, 6.8694),
@@ -616,31 +411,24 @@ fn lookup_city_coords(key: &str) -> Option<(&'static str, f64, f64)> {
         "brisbane" | "bne" => ("Brisbane", -27.4705, 153.0260),
         "perth" => ("Perth", -31.9505, 115.8605),
         "auckland" => ("Auckland", -36.8485, 174.7633),
-        _ => return None,
-    })
+    )
 }
 
 // ---------------------------------------------------------------------------
 // 2. Chemistry Molar Mass (full 118-element IUPAC atomic weights)
 // ---------------------------------------------------------------------------
 
-fn eval_molar_mass(raw: &str, lower: &str) -> Option<CalcResult> {
+fn eval_molar_mass(raw: &str) -> Option<CalcResult> {
     // Use `raw.to_ascii_lowercase()` for slice offset alignment when raw has multiple spaces.
     let raw_lower = raw.to_ascii_lowercase();
-    let formula_raw = if let Some(pos) = raw_lower.strip_prefix("molar mass of ") {
-        &raw[raw.len() - pos.len()..]
-    } else if let Some(pos) = raw_lower.strip_prefix("molar mass ") {
-        &raw[raw.len() - pos.len()..]
-    } else if let Some(pos) = raw_lower.strip_prefix("molecular weight of ") {
-        &raw[raw.len() - pos.len()..]
-    } else if let Some(pos) = raw_lower.strip_prefix("molecular mass of ") {
-        &raw[raw.len() - pos.len()..]
-    } else {
-        let _ = lower;
-        return None;
-    };
-
-    let formula = formula_raw.trim();
+    const PREFIXES: &[&str] = &[
+        "molar mass of ",
+        "molar mass ",
+        "molecular weight of ",
+        "molecular mass of ",
+    ];
+    let pos = PREFIXES.iter().find_map(|&p| raw_lower.strip_prefix(p))?;
+    let formula = raw[raw.len() - pos.len()..].trim();
     if formula.is_empty() {
         return None;
     }
@@ -650,15 +438,7 @@ fn eval_molar_mass(raw: &str, lower: &str) -> Option<CalcResult> {
     if !mass.is_finite() || !rounded.is_finite() || rounded <= 0.0 {
         return None;
     }
-    let num = Formatter::copy_text(rounded);
-    let display = format!("{} g/mol", Formatter::grouped(&num));
-    let copy_text = format!("{num} g/mol");
-    Some(CalcResult::with_badges(
-        formula.to_string(),
-        "Chemistry",
-        "Molar Mass",
-        Payload::Value { display, copy_text },
-    ))
+    finite_unit_card(formula, "Chemistry", "Molar Mass", rounded, "g/mol", true)
 }
 
 fn parse_chemical_formula(formula: &str) -> Option<f64> {
@@ -740,127 +520,32 @@ fn parse_leading_uint(chars: &[char], idx: &mut usize) -> Option<u32> {
 
 /// Standard IUPAC atomic weights (g/mol) for all 118 elements.
 fn atomic_weight(symbol: &str) -> Option<f64> {
-    Some(match symbol {
-        "H" => 1.008,
-        "He" => 4.0026,
-        "Li" => 6.94,
-        "Be" => 9.0122,
-        "B" => 10.81,
-        "C" => 12.011,
-        "N" => 14.007,
-        "O" => 15.999,
-        "F" => 18.998,
-        "Ne" => 20.180,
-        "Na" => 22.990,
-        "Mg" => 24.305,
-        "Al" => 26.982,
-        "Si" => 28.085,
-        "P" => 30.974,
-        "S" => 32.06,
-        "Cl" => 35.45,
-        "Ar" => 39.948,
-        "K" => 39.098,
-        "Ca" => 40.078,
-        "Sc" => 44.956,
-        "Ti" => 47.867,
-        "V" => 50.942,
-        "Cr" => 51.996,
-        "Mn" => 54.938,
-        "Fe" => 55.845,
-        "Co" => 58.933,
-        "Ni" => 58.693,
-        "Cu" => 63.546,
-        "Zn" => 65.38,
-        "Ga" => 69.723,
-        "Ge" => 72.630,
-        "As" => 74.922,
-        "Se" => 78.971,
-        "Br" => 79.904,
-        "Kr" => 83.798,
-        "Rb" => 85.468,
-        "Sr" => 87.62,
-        "Y" => 88.906,
-        "Zr" => 91.224,
-        "Nb" => 92.906,
-        "Mo" => 95.95,
-        "Tc" => 98.0,
-        "Ru" => 101.07,
-        "Rh" => 102.91,
-        "Pd" => 106.42,
-        "Ag" => 107.87,
-        "Cd" => 112.41,
-        "In" => 114.82,
-        "Sn" => 118.71,
-        "Sb" => 121.76,
-        "Te" => 127.60,
-        "I" => 126.90,
-        "Xe" => 131.29,
-        "Cs" => 132.91,
-        "Ba" => 137.33,
-        "La" => 138.91,
-        "Ce" => 140.12,
-        "Pr" => 140.91,
-        "Nd" => 144.24,
-        "Pm" => 145.0,
-        "Sm" => 150.36,
-        "Eu" => 151.96,
-        "Gd" => 157.25,
-        "Tb" => 158.93,
-        "Dy" => 162.50,
-        "Ho" => 164.93,
-        "Er" => 167.26,
-        "Tm" => 168.93,
-        "Yb" => 173.05,
-        "Lu" => 174.97,
-        "Hf" => 178.49,
-        "Ta" => 180.95,
-        "W" => 183.84,
-        "Re" => 186.21,
-        "Os" => 190.23,
-        "Ir" => 192.22,
-        "Pt" => 195.08,
-        "Au" => 196.97,
-        "Hg" => 200.59,
-        "Tl" => 204.38,
-        "Pb" => 207.2,
-        "Bi" => 208.98,
-        "Po" => 209.0,
-        "At" => 210.0,
-        "Rn" => 222.0,
-        "Fr" => 223.0,
-        "Ra" => 226.0,
-        "Ac" => 227.0,
-        "Th" => 232.04,
-        "Pa" => 231.04,
-        "U" => 238.03,
-        "Np" => 237.0,
-        "Pu" => 244.0,
-        "Am" => 243.0,
-        "Cm" => 247.0,
-        "Bk" => 247.0,
-        "Cf" => 251.0,
-        "Es" => 252.0,
-        "Fm" => 257.0,
-        "Md" => 258.0,
-        "No" => 259.0,
-        "Lr" => 266.0,
-        "Rf" => 267.0,
-        "Db" => 268.0,
-        "Sg" => 269.0,
-        "Bh" => 270.0,
-        "Hs" => 277.0,
-        "Mt" => 278.0,
-        "Ds" => 281.0,
-        "Rg" => 282.0,
-        "Cn" => 285.0,
-        "Nh" => 286.0,
-        "Fl" => 289.0,
-        "Mc" => 290.0,
-        "Lv" => 293.0,
-        "Ts" => 294.0,
-        "Og" => 294.0,
-        _ => return None,
-    })
+    match_map!(symbol;
+        "H" => 1.008, "He" => 4.0026, "Li" => 6.94, "Be" => 9.0122, "B" => 10.81,
+        "C" => 12.011, "N" => 14.007, "O" => 15.999, "F" => 18.998, "Ne" => 20.180,
+        "Na" => 22.990, "Mg" => 24.305, "Al" => 26.982, "Si" => 28.085, "P" => 30.974,
+        "S" => 32.06, "Cl" => 35.45, "Ar" => 39.948, "K" => 39.098, "Ca" => 40.078,
+        "Sc" => 44.956, "Ti" => 47.867, "V" => 50.942, "Cr" => 51.996, "Mn" => 54.938,
+        "Fe" => 55.845, "Co" => 58.933, "Ni" => 58.693, "Cu" => 63.546, "Zn" => 65.38,
+        "Ga" => 69.723, "Ge" => 72.630, "As" => 74.922, "Se" => 78.971, "Br" => 79.904,
+        "Kr" => 83.798, "Rb" => 85.468, "Sr" => 87.62, "Y" => 88.906, "Zr" => 91.224,
+        "Nb" => 92.906, "Mo" => 95.95, "Tc" => 98.0, "Ru" => 101.07, "Rh" => 102.91,
+        "Pd" => 106.42, "Ag" => 107.87, "Cd" => 112.41, "In" => 114.82, "Sn" => 118.71,
+        "Sb" => 121.76, "Te" => 127.60, "I" => 126.90, "Xe" => 131.29, "Cs" => 132.91,
+        "Ba" => 137.33, "La" => 138.91, "Ce" => 140.12, "Pr" => 140.91, "Nd" => 144.24,
+        "Pm" => 145.0, "Sm" => 150.36, "Eu" => 151.96, "Gd" => 157.25, "Tb" => 158.93,
+        "Dy" => 162.50, "Ho" => 164.93, "Er" => 167.26, "Tm" => 168.93, "Yb" => 173.05,
+        "Lu" => 174.97, "Hf" => 178.49, "Ta" => 180.95, "W" => 183.84, "Re" => 186.21,
+        "Os" => 190.23, "Ir" => 192.22, "Pt" => 195.08, "Au" => 196.97, "Hg" => 200.59,
+        "Tl" => 204.38, "Pb" => 207.2, "Bi" => 208.98, "Po" => 209.0, "At" => 210.0,
+        "Rn" => 222.0, "Fr" => 223.0, "Ra" => 226.0, "Ac" => 227.0, "Th" => 232.04,
+        "Pa" => 231.04, "U" => 238.03, "Np" => 237.0, "Pu" => 244.0, "Am" => 243.0,
+        "Cm" => 247.0, "Bk" => 247.0, "Cf" => 251.0, "Es" => 252.0, "Fm" => 257.0,
+        "Md" => 258.0, "No" => 259.0, "Lr" => 266.0, "Rf" => 267.0, "Db" => 268.0,
+        "Sg" => 269.0, "Bh" => 270.0, "Hs" => 277.0, "Mt" => 278.0, "Ds" => 281.0,
+        "Rg" => 282.0, "Cn" => 285.0, "Nh" => 286.0, "Fl" => 289.0, "Mc" => 290.0,
+        "Lv" => 293.0, "Ts" => 294.0, "Og" => 294.0,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -868,19 +553,23 @@ fn atomic_weight(symbol: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 fn eval_transfer_time(raw: &str, lower: &str) -> Option<CalcResult> {
-    let body = lower
-        .strip_prefix("how long to download ")
-        .or_else(|| lower.strip_prefix("how long to upload "))
-        .or_else(|| lower.strip_prefix("how long to transfer "))
-        .or_else(|| lower.strip_prefix("time to download "))
-        .or_else(|| lower.strip_prefix("time to upload "))
-        .or_else(|| lower.strip_prefix("time to transfer "))
-        .or_else(|| lower.strip_prefix("download time for "))
-        .or_else(|| lower.strip_prefix("upload time for "))
-        .or_else(|| lower.strip_prefix("transfer time for "))
-        .or_else(|| lower.strip_prefix("transfer "))
-        .or_else(|| lower.strip_prefix("download "))
-        .or_else(|| lower.strip_prefix("upload "))
+    const PREFIXES: &[&str] = &[
+        "how long to download ",
+        "how long to upload ",
+        "how long to transfer ",
+        "time to download ",
+        "time to upload ",
+        "time to transfer ",
+        "download time for ",
+        "upload time for ",
+        "transfer time for ",
+        "transfer ",
+        "download ",
+        "upload ",
+    ];
+    let body = PREFIXES
+        .iter()
+        .find_map(|&p| lower.strip_prefix(p))
         .unwrap_or(lower);
     let (size_part, speed_part) = body
         .split_once(" at ")
@@ -893,23 +582,20 @@ fn eval_transfer_time(raw: &str, lower: &str) -> Option<CalcResult> {
         return None;
     }
     let seconds = bits / bps;
-    if !seconds.is_finite() || !(0.0..=9_007_199_254_740_992.0).contains(&seconds) {
+    if !seconds.is_finite() || !(0.0..=MAX_EXACT_INTEGER).contains(&seconds) {
         return None;
     }
-    let display = format_timespan_seconds(seconds);
-    let mut card = CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         "Transfer",
         "Duration",
-        Payload::text(&display),
-    );
-    card.can_chain = false;
-    Some(card)
+        Payload::text(&format_timespan_seconds(seconds)),
+    ))
 }
 
 fn parse_data_bits(s: &str) -> Option<f64> {
     let (val, unit) = parse_qty_unit(s)?;
-    let bits_per = match unit {
+    let bits_per = match_map!(unit;
         "b" | "bit" | "bits" => 1.0,
         "byte" | "bytes" => 8.0,
         "kb" | "kilobyte" | "kilobytes" => 8.0 * 1e3,
@@ -921,16 +607,15 @@ fn parse_data_bits(s: &str) -> Option<f64> {
         "mib" => 8.0 * 1024.0_f64.powi(2),
         "gib" => 8.0 * 1024.0_f64.powi(3),
         "tib" => 8.0 * 1024.0_f64.powi(4),
-        _ => return None,
-    };
+    )?;
     Some(val * bits_per)
 }
 
 fn parse_bitrate_bps(s: &str) -> Option<f64> {
     let (val, unit) = parse_qty_unit(s)?;
-    let bps_per = match unit {
+    let bps_per = match_map!(unit;
         "bps" | "b/s" | "bit/s" | "bits/s" => 1.0,
-        "kbps" | "kb/s" if unit == "kbps" => 1e3,
+        "kbps" => 1e3,
         "mbps" => 1e6,
         "gbps" => 1e9,
         "tbps" => 1e12,
@@ -940,8 +625,7 @@ fn parse_bitrate_bps(s: &str) -> Option<f64> {
         "kib/s" => 8.0 * 1024.0,
         "mib/s" => 8.0 * 1024.0_f64.powi(2),
         "gib/s" => 8.0 * 1024.0_f64.powi(3),
-        _ => return None,
-    };
+    )?;
     Some(val * bps_per)
 }
 
@@ -950,102 +634,77 @@ fn parse_bitrate_bps(s: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 fn eval_pace(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
-    if !lhs.contains(':') && !matches!(rhs, "min/km" | "min/mile" | "min/mi") {
+    let rhs_is_pace = matches_words!(rhs; "min/km" "min/mile" "min/mi");
+    if !lhs.contains(':') && !rhs_is_pace {
         return None;
     }
 
     // Pace -> Speed or Pace: `5:00 min/km in km/h`, `13:24 min/mile in mph`
     if let Some((pace_mins, is_mile)) = parse_pace_expr(lhs) {
-        let km_per_unit = if is_mile { 1.609_344 } else { 1.0 };
-        let kmh = (60.0 / pace_mins) * km_per_unit;
+        let kmh = (60.0 / pace_mins) * if is_mile { 1.609_344 } else { 1.0 };
         let mph = kmh / 1.609_344;
         if !kmh.is_finite() || !mph.is_finite() || kmh <= 0.0 || mph <= 0.0 {
             return None;
         }
-        let (display, copy_text, target_badge) = match rhs {
-            "km/h" | "kph" | "kmh" => {
-                let t = Formatter::copy_text(kmh);
-                (
-                    format!("{} km/h", Formatter::grouped(&t)),
-                    format!("{t} km/h"),
-                    "Speed",
-                )
+        return match rhs {
+            "km/h" | "kph" | "kmh" => finite_unit_card(raw, "Pace", "Speed", kmh, "km/h", true),
+            "mph" | "mi/h" => finite_unit_card(raw, "Pace", "Speed", mph, "mph", true),
+            "min/km" | "min/mile" | "min/mi" => {
+                let (mins, label) = if rhs == "min/km" {
+                    (60.0 / kmh, "min/km")
+                } else {
+                    (60.0 / mph, "min/mi")
+                };
+                pace_card(raw, "Pace", mins, label)
             }
-            "mph" | "mi/h" => {
-                let t = Formatter::copy_text(mph);
-                (
-                    format!("{} mph", Formatter::grouped(&t)),
-                    format!("{t} mph"),
-                    "Speed",
-                )
-            }
-            "min/km" => {
-                let mk = 60.0 / kmh;
-                if !mk.is_finite() || !(0.0..=1e12).contains(&mk) {
-                    return None;
-                }
-                let s = format_pace_mmss(mk, "min/km");
-                (s.clone(), s, "Pace")
-            }
-            "min/mile" | "min/mi" => {
-                let mm = 60.0 / mph;
-                if !mm.is_finite() || !(0.0..=1e12).contains(&mm) {
-                    return None;
-                }
-                let s = format_pace_mmss(mm, "min/mi");
-                (s.clone(), s, "Pace")
-            }
-            _ => return None,
+            _ => None,
         };
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Pace",
-            target_badge,
-            Payload::Value { display, copy_text },
-        ));
     }
 
     // Speed -> Pace: `10 km/h in min/km`, `6 mph in min/mile`
-    if matches!(rhs, "min/km" | "min/mile" | "min/mi") {
+    if rhs_is_pace {
         let (speed, unit) = parse_qty_unit(lhs)?;
         if speed <= 0.0 {
             return None;
         }
-        let kmh = match unit {
+        let kmh = match_map!(unit;
             "km/h" | "kph" | "kmh" => speed,
             "mph" | "mi/h" => speed * 1.609_344,
             "m/s" => speed * 3.6,
-            _ => return None,
-        };
+        )?;
         if !kmh.is_finite() || kmh <= 0.0 {
             return None;
         }
-        let (pace_mins, label) = if rhs == "min/km" {
+        let (mins, label) = if rhs == "min/km" {
             (60.0 / kmh, "min/km")
         } else {
             (60.0 / (kmh / 1.609_344), "min/mi")
         };
-        if !pace_mins.is_finite() || !(0.0..=1e12).contains(&pace_mins) {
-            return None;
-        }
-        let s = format_pace_mmss(pace_mins, label);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Speed",
-            "Pace",
-            Payload::text(&s),
-        ));
+        return pace_card(raw, "Speed", mins, label);
     }
 
     None
 }
 
-fn parse_pace_expr(s: &str) -> Option<(f64, bool)> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() != 2 {
+fn pace_card(raw: &str, src_badge: &str, mins: f64, label: &str) -> Option<CalcResult> {
+    if !mins.is_finite() || !(0.0..=1e12).contains(&mins) {
         return None;
     }
-    let (m_str, s_str) = parts[0].split_once(':')?;
+    Some(CalcResult::with_badges(
+        raw.to_string(),
+        src_badge,
+        "Pace",
+        Payload::text(&format_pace_mmss(mins, label)),
+    ))
+}
+
+fn parse_pace_expr(s: &str) -> Option<(f64, bool)> {
+    let mut parts = s.split_whitespace();
+    let (time_str, unit) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let (m_str, s_str) = time_str.split_once(':')?;
     let mins = parse_finite_f64(m_str)?;
     let secs = parse_finite_f64(s_str)?;
     if mins < 0.0 || !(0.0..60.0).contains(&secs) {
@@ -1055,11 +714,10 @@ fn parse_pace_expr(s: &str) -> Option<(f64, bool)> {
     if !total.is_finite() || total <= 0.0 {
         return None;
     }
-    let is_mile = match parts[1] {
+    let is_mile = match_map!(unit;
         "min/km" | "/km" => false,
         "min/mile" | "min/mi" | "/mi" | "/mile" => true,
-        _ => return None,
-    };
+    )?;
     Some((total, is_mile))
 }
 
@@ -1075,24 +733,15 @@ fn format_pace_mmss(total_mins: f64, suffix: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn eval_pitch(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
-    if matches!(rhs, "hz" | "hertz") {
+    if matches_words!(rhs; "hz" "hertz") {
         let (canonical, midi) = parse_musical_note(lhs)?;
         let freq = 440.0 * 2.0_f64.powf((midi as f64 - 69.0) / 12.0);
-        let text = Formatter::copy_text(freq);
-        return Some(CalcResult::with_badges(
-            canonical,
-            "Pitch",
-            "Frequency",
-            Payload::Value {
-                display: format!("{} Hz", Formatter::grouped(&text)),
-                copy_text: format!("{text} Hz"),
-            },
-        ));
+        return finite_unit_card(canonical, "Pitch", "Frequency", freq, "Hz", true);
     }
 
-    if matches!(rhs, "note" | "pitch") {
+    if matches_words!(rhs; "note" "pitch") {
         let (freq, unit) = parse_qty_unit(lhs)?;
-        if !matches!(unit, "hz" | "hertz") || !freq.is_finite() || freq <= 0.0 {
+        if !matches_words!(unit; "hz" "hertz") || !freq.is_finite() || freq <= 0.0 {
             return None;
         }
         let midi_f = 69.0 + 12.0 * (freq / 440.0).log2();
@@ -1106,9 +755,7 @@ fn eval_pitch(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
         const NAMES: [&str; 12] = [
             "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
         ];
-        let note_name = NAMES[(midi.rem_euclid(12)) as usize];
-        let octave = (midi / 12) - 1;
-        let out = format!("{note_name}{octave}");
+        let out = format!("{}{}", NAMES[midi.rem_euclid(12) as usize], (midi / 12) - 1);
         return Some(CalcResult::with_badges(
             raw.to_string(),
             "Frequency",
@@ -1193,86 +840,41 @@ fn eval_physical_constants(
         if !seconds.is_finite() {
             return None;
         }
-        let (val, sym) = match target {
+        let (val, sym) = match_map!(target;
             "s" | "sec" | "secs" | "second" | "seconds" => (seconds, "s"),
             "min" | "mins" | "minute" | "minutes" => (seconds / 60.0, "min"),
             "h" | "hr" | "hrs" | "hour" | "hours" => (seconds / 3600.0, "hr"),
-            _ => return None,
-        };
-        let t = Formatter::copy_text(val);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Physics",
-            "Light Time",
-            Payload::Value {
-                display: format!("{} {sym}", Formatter::grouped(&t)),
-                copy_text: format!("{t} {sym}"),
-            },
-        ));
+        )?;
+        return finite_unit_card(raw, "Physics", "Light Time", val, sym, true);
     }
 
     // `speed of light [in <speed_unit>]`
     if lower == "speed of light" {
-        return Some(CalcResult::with_badges(
-            "Speed of Light".to_string(),
-            "Constant",
-            "m/s",
-            Payload::Value {
-                display: "299,792,458 m/s".to_string(),
-                copy_text: "299792458 m/s".to_string(),
-            },
-        ));
+        return finite_unit_card("Speed of Light", "Constant", "m/s", C_MPS, "m/s", true);
     }
-    if let Some((lhs, rhs)) = conn {
-        if lhs == "speed of light" {
-            let (val, sym) = match rhs {
-                "m/s" => (C_MPS, "m/s"),
-                "km/s" => (C_MPS / 1000.0, "km/s"),
-                "km/h" | "kph" => (C_MPS * 3.6, "km/h"),
-                "mph" | "mi/h" => (C_MPS * 2.236_936_292_054_4, "mph"),
-                "mi/s" | "miles/s" => (C_MPS / 1609.344, "mi/s"),
-                _ => return None,
-            };
-            let t = Formatter::copy_text(val);
-            return Some(CalcResult::with_badges(
-                "Speed of Light".to_string(),
-                "Constant",
-                sym,
-                Payload::Value {
-                    display: format!("{} {sym}", Formatter::grouped(&t)),
-                    copy_text: format!("{t} {sym}"),
-                },
-            ));
-        }
+    if let Some(("speed of light", rhs)) = conn {
+        let (val, sym) = match_map!(rhs;
+            "m/s" => (C_MPS, "m/s"),
+            "km/s" => (C_MPS / 1000.0, "km/s"),
+            "km/h" | "kph" => (C_MPS * 3.6, "km/h"),
+            "mph" | "mi/h" => (C_MPS * 2.236_936_292_054_4, "mph"),
+            "mi/s" | "miles/s" => (C_MPS / 1609.344, "mi/s"),
+        )?;
+        return finite_unit_card("Speed of Light", "Constant", sym, val, sym, true);
     }
 
-    match lower {
-        "planck constant" | "plancks constant" => Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Constant",
-            "J·s",
-            Payload::text("6.62607015e-34 J·s"),
-        )),
-        "avogadro" | "avogadro constant" | "avogadro number" => Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Constant",
-            "1/mol",
-            Payload::text("6.02214076e23 /mol"),
-        )),
-        "standard gravity" => Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Constant",
-            "m/s²",
-            Payload::text("9.80665 m/s²"),
-        )),
-        "golden ratio" => Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Constant",
-            "φ",
-            Payload::number(std::f64::consts::GOLDEN_RATIO),
-        )),
-        _ => None,
-    }
+    let (badge, payload) = match_map!(lower;
+        "planck constant" | "plancks constant" => ("J·s", Payload::text("6.62607015e-34 J·s")),
+        "avogadro" | "avogadro constant" | "avogadro number" => ("1/mol", Payload::text("6.02214076e23 /mol")),
+        "standard gravity" => ("m/s²", Payload::text("9.80665 m/s²")),
+        "golden ratio" => ("φ", Payload::number(std::f64::consts::GOLDEN_RATIO)),
+    )?;
+    Some(CalcResult::with_badges(
+        raw.to_string(),
+        "Constant",
+        badge,
+        payload,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,14 +904,12 @@ fn eval_pixel_density_and_css(
         }
         let g = gcd_u64(w, h);
         let ratio = format!("{}:{}", w / g, h / g);
-        let mut card = CalcResult::with_badges(
+        return Some(CalcResult::unchained_badges(
             format!("{w}×{h}"),
             "Resolution",
             "Aspect Ratio",
             Payload::text(&ratio),
-        );
-        card.can_chain = false;
-        return Some(card);
+        ));
     }
 
     // Physical <-> Pixels at PPI/DPI: `2 inches in px at 72 ppi`, `300 px in inches at 300 dpi`
@@ -1317,117 +917,46 @@ fn eval_pixel_density_and_css(
         lower.split_once(" at ").or_else(|| lower.split_once(" @ "))
     {
         let (ppi, ppi_u) = parse_qty_unit(ppi_part.trim())?;
-        if !matches!(ppi_u, "ppi" | "dpi") || ppi <= 0.0 {
+        if !matches_words!(ppi_u; "ppi" "dpi") || ppi <= 0.0 {
             return None;
         }
         let (lhs, rhs) = split_connector(conv_part.trim())?;
         let (val, src_u) = parse_qty_unit(lhs)?;
-        if matches!(rhs, "px" | "pixel" | "pixels") {
-            let inches = physical_to_inches(val, src_u)?;
-            let px = inches * ppi;
-            if !px.is_finite() {
-                return None;
-            }
-            let t = Formatter::copy_text(px);
-            return Some(CalcResult::with_badges(
-                raw.to_string(),
-                &format!("{} {ppi_u}", Formatter::display(ppi)),
-                "Pixels",
-                Payload::Value {
-                    display: format!("{}px", Formatter::grouped(&t)),
-                    copy_text: format!("{t}px"),
-                },
-            ));
+        let ppi_badge = format!("{} {ppi_u}", Formatter::display(ppi));
+        if matches_words!(rhs; "px" "pixel" "pixels") {
+            let (per_in, _) = physical_per_inch(src_u)?;
+            return finite_unit_card(raw, &ppi_badge, "Pixels", (val / per_in) * ppi, "px", false);
         }
-        if matches!(src_u, "px" | "pixel" | "pixels") {
-            let inches = val / ppi;
-            let (out, sym) = inches_to_physical(inches, rhs)?;
-            if !out.is_finite() {
-                return None;
-            }
-            let t = Formatter::copy_text(out);
-            return Some(CalcResult::with_badges(
-                raw.to_string(),
-                &format!("{} {ppi_u}", Formatter::display(ppi)),
-                sym,
-                Payload::Value {
-                    display: format!("{} {sym}", Formatter::grouped(&t)),
-                    copy_text: format!("{t} {sym}"),
-                },
-            ));
+        if matches_words!(src_u; "px" "pixel" "pixels") {
+            let (per_in, sym) = physical_per_inch(rhs)?;
+            return finite_unit_card(raw, &ppi_badge, sym, (val / ppi) * per_in, sym, true);
         }
     }
 
     // CSS `rem` / `em` <-> `px` using `ctx.rem_px` (default 16px).
     if let Some((lhs, rhs)) = conn {
-        if !matches!(rhs, "px" | "pixel" | "pixels" | "rem" | "em") {
+        if !matches_words!(rhs; "px" "pixel" "pixels" "rem" "em") {
             return None;
         }
         let (val, src_u) = parse_qty_unit(lhs)?;
-        if matches!(src_u, "rem" | "em") && matches!(rhs, "px" | "pixel" | "pixels") {
-            let px = val * ctx.rem_px;
-            if !px.is_finite() {
-                return None;
-            }
-            let t = Formatter::copy_text(px);
-            return Some(CalcResult::with_badges(
-                raw.to_string(),
-                src_u,
-                "Pixels",
-                Payload::Value {
-                    display: format!("{}px", Formatter::grouped(&t)),
-                    copy_text: format!("{t}px"),
-                },
-            ));
+        if matches_words!(src_u; "rem" "em") && matches_words!(rhs; "px" "pixel" "pixels") {
+            return finite_unit_card(raw, src_u, "Pixels", val * ctx.rem_px, "px", false);
         }
-        if matches!(src_u, "px" | "pixel" | "pixels") && matches!(rhs, "rem" | "em") {
-            let out = val / ctx.rem_px;
-            if !out.is_finite() {
-                return None;
-            }
-            let t = Formatter::copy_text(out);
-            return Some(CalcResult::with_badges(
-                raw.to_string(),
-                "Pixels",
-                rhs,
-                Payload::Value {
-                    display: format!("{}{rhs}", Formatter::grouped(&t)),
-                    copy_text: format!("{t}{rhs}"),
-                },
-            ));
+        if matches_words!(src_u; "px" "pixel" "pixels") && matches_words!(rhs; "rem" "em") {
+            return finite_unit_card(raw, "Pixels", rhs, val / ctx.rem_px, rhs, false);
         }
     }
 
     None
 }
 
-fn physical_to_inches(val: f64, unit: &str) -> Option<f64> {
-    Some(match unit {
-        "in" | "inch" | "inches" => val,
-        "cm" | "centimeter" | "centimeters" => val / 2.54,
-        "mm" | "millimeter" | "millimeters" => val / 25.4,
-        "pt" | "point" | "points" => val / 72.0,
-        _ => return None,
-    })
-}
-
-fn inches_to_physical(inches: f64, unit: &str) -> Option<(f64, &'static str)> {
-    Some(match unit {
-        "in" | "inch" | "inches" => (inches, "in"),
-        "cm" | "centimeter" | "centimeters" => (inches * 2.54, "cm"),
-        "mm" | "millimeter" | "millimeters" => (inches * 25.4, "mm"),
-        "pt" | "point" | "points" => (inches * 72.0, "pt"),
-        _ => return None,
-    })
-}
-
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
+fn physical_per_inch(u: &str) -> Option<(f64, &'static str)> {
+    match_map!(u;
+        "in" | "inch" | "inches" => (1.0, "in"),
+        "cm" | "centimeter" | "centimeters" => (2.54, "cm"),
+        "mm" | "millimeter" | "millimeters" => (25.4, "mm"),
+        "pt" | "point" | "points" => (72.0, "pt"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1452,27 +981,14 @@ fn eval_prime_height(_raw: &str, lower: &str, conn: Option<(&str, &str)>) -> Opt
     if !meters.is_finite() {
         return None;
     }
-    let (val, sym, badge) = match target {
+    let (val, sym, badge) = match_map!(target;
         "m" | "meter" | "meters" | "metre" | "metres" => (meters, "m", "Meters"),
         "cm" | "centimeter" | "centimeters" => (meters * 100.0, "cm", "Centimeters"),
         "mm" | "millimeter" | "millimeters" => (meters * 1000.0, "mm", "Millimeters"),
         "in" | "inch" | "inches" => (meters / 0.0254, "in", "Inches"),
         "ft" | "foot" | "feet" => (meters / 0.3048, "ft", "Feet"),
-        _ => return None,
-    };
-    if !val.is_finite() {
-        return None;
-    }
-    let t = Formatter::copy_text(val);
-    Some(CalcResult::with_badges(
-        lhs.to_string(),
-        "Height",
-        badge,
-        Payload::Value {
-            display: format!("{} {sym}", Formatter::grouped(&t)),
-            copy_text: format!("{t} {sym}"),
-        },
-    ))
+    )?;
+    finite_unit_card(lhs, "Height", badge, val, sym, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1490,7 +1006,7 @@ fn eval_cooking(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
             return None;
         }
         (v, parts[1], 2usize)
-    } else if let Some((v, u)) = split_attached(parts[0]) {
+    } else if let Some((v, u)) = split_attached_qty(parts[0], true) {
         (v, u, 1usize)
     } else {
         return None;
@@ -1507,46 +1023,19 @@ fn eval_cooking(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     let (density_g_per_ml, label) = cooking_density(&ing_name)?;
 
     // Volume -> Mass
-    if let Some(src_ml) = cooking_volume_ml(src_unit) {
-        if let Some((dst_g, dst_sym)) = cooking_mass_grams(rhs) {
-            let grams = qty * src_ml * density_g_per_ml;
-            let out = grams / dst_g;
-            if !out.is_finite() {
-                return None;
-            }
-            let t = Formatter::copy_text(out);
-            return Some(CalcResult::with_badges(
-                raw.to_string(),
-                label,
-                dst_sym,
-                Payload::Value {
-                    display: format!("{} {dst_sym}", Formatter::grouped(&t)),
-                    copy_text: format!("{t} {dst_sym}"),
-                },
-            ));
-        }
+    if let (Some((src_ml, _)), Some((dst_g, dst_sym))) =
+        (cooking_volume(src_unit), cooking_mass_grams(rhs))
+    {
+        let out = (qty * src_ml * density_g_per_ml) / dst_g;
+        return finite_unit_card(raw, label, dst_sym, out, dst_sym, true);
     }
 
     // Mass -> Volume
-    if let Some((src_g, _)) = cooking_mass_grams(src_unit) {
-        if let Some(dst_ml) = cooking_volume_ml(rhs) {
-            let ml = (qty * src_g) / density_g_per_ml;
-            let out = ml / dst_ml;
-            if !out.is_finite() {
-                return None;
-            }
-            let sym = cooking_volume_symbol(rhs);
-            let t = Formatter::copy_text(out);
-            return Some(CalcResult::with_badges(
-                raw.to_string(),
-                label,
-                sym,
-                Payload::Value {
-                    display: format!("{} {sym}", Formatter::grouped(&t)),
-                    copy_text: format!("{t} {sym}"),
-                },
-            ));
-        }
+    if let (Some((src_g, _)), Some((dst_ml, dst_sym))) =
+        (cooking_mass_grams(src_unit), cooking_volume(rhs))
+    {
+        let out = (qty * src_g) / density_g_per_ml / dst_ml;
+        return finite_unit_card(raw, label, dst_sym, out, dst_sym, true);
     }
 
     None
@@ -1554,7 +1043,7 @@ fn eval_cooking(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
 
 fn cooking_density(name: &str) -> Option<(f64, &'static str)> {
     // Standard culinary densities (g/mL).
-    Some(match name {
+    match_map!(name;
         "water" => (1.0, "Water"),
         "milk" => (1.03, "Milk"),
         "flour" | "all purpose flour" | "all-purpose flour" | "wheat flour" => (0.593, "Flour"),
@@ -1571,41 +1060,27 @@ fn cooking_density(name: &str) -> Option<(f64, &'static str)> {
         "cocoa" | "cocoa powder" => (0.423, "Cocoa Powder"),
         "baking powder" => (0.90, "Baking Powder"),
         "baking soda" => (0.93, "Baking Soda"),
-        _ => return None,
-    })
+    )
 }
 
-fn cooking_volume_ml(u: &str) -> Option<f64> {
-    Some(match u {
-        "ml" | "milliliter" | "milliliters" => 1.0,
-        "l" | "liter" | "liters" => 1000.0,
-        "tsp" | "teaspoon" | "teaspoons" => 4.928_921_593_75,
-        "tbsp" | "tablespoon" | "tablespoons" => 14.786_764_781_25,
-        "cup" | "cups" => 236.588_236_5,
-        "fl oz" | "floz" => 29.573_529_562_5,
-        _ => return None,
-    })
-}
-
-fn cooking_volume_symbol(u: &str) -> &'static str {
-    match u {
-        "ml" | "milliliter" | "milliliters" => "mL",
-        "l" | "liter" | "liters" => "L",
-        "tsp" | "teaspoon" | "teaspoons" => "tsp",
-        "tbsp" | "tablespoon" | "tablespoons" => "tbsp",
-        "cup" | "cups" => "cups",
-        _ => "mL",
-    }
+fn cooking_volume(u: &str) -> Option<(f64, &'static str)> {
+    match_map!(u;
+        "ml" | "milliliter" | "milliliters" => (1.0, "mL"),
+        "l" | "liter" | "liters" => (1000.0, "L"),
+        "tsp" | "teaspoon" | "teaspoons" => (4.928_921_593_75, "tsp"),
+        "tbsp" | "tablespoon" | "tablespoons" => (14.786_764_781_25, "tbsp"),
+        "cup" | "cups" => (236.588_236_5, "cups"),
+        "fl oz" | "floz" => (29.573_529_562_5, "fl oz"),
+    )
 }
 
 fn cooking_mass_grams(u: &str) -> Option<(f64, &'static str)> {
-    Some(match u {
+    match_map!(u;
         "g" | "gram" | "grams" => (1.0, "g"),
         "kg" | "kilogram" | "kilograms" => (1000.0, "kg"),
         "oz" | "ounce" | "ounces" => (28.349_523_125, "oz"),
         "lb" | "lbs" | "pound" | "pounds" => (453.592_37, "lb"),
-        _ => return None,
-    })
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,30 +1089,15 @@ fn cooking_mass_grams(u: &str) -> Option<(f64, &'static str)> {
 
 fn eval_minor_currency(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     // Major -> Minor (`$12 in cents`, `12 usd in cents`, `£5 in pence`, `€2.50 in euro cents`, `₹10 in paise`)
-    if matches!(
-        rhs,
-        "cent" | "cents" | "euro cent" | "euro cents" | "pence" | "penny" | "paise" | "paisa"
-    ) {
-        let amt = parse_major_currency_amount(lhs)?;
-        let minor = amt * 100.0;
-        if !minor.is_finite() {
-            return None;
-        }
+    if matches_words!(rhs; "cent" "cents" "euro cent" "euro cents" "pence" "penny" "paise" "paisa")
+    {
+        let minor = parse_major_currency_amount(lhs)? * 100.0;
         let unit = match rhs {
             "pence" | "penny" => "pence",
             "paise" | "paisa" => "paise",
             _ => "cents",
         };
-        let t = Formatter::copy_text(minor);
-        let mut card = CalcResult::with_badges(
-            raw.to_string(),
-            "Currency",
-            "Minor Unit",
-            Payload::Value {
-                display: format!("{} {unit}", Formatter::grouped(&t)),
-                copy_text: format!("{t} {unit}"),
-            },
-        );
+        let mut card = finite_unit_card(raw, "Currency", "Minor Unit", minor, unit, true)?;
         card.is_currency = true;
         return Some(card);
     }
@@ -1650,57 +1110,48 @@ fn eval_minor_currency(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     {
         return None;
     }
-    if let Some((amt, unit)) = parse_qty_unit(lhs) {
-        if matches!(unit, "cent" | "cents" | "pence" | "paise") {
-            let code = match rhs {
-                "usd" | "dollar" | "dollars" | "$" => "USD",
-                "eur" | "euro" | "euros" | "€" => "EUR",
-                "gbp" | "pound" | "pounds" | "£" => "GBP",
-                "inr" | "rupee" | "rupees" | "₹" => "INR",
-                _ => return None,
-            };
-            let major = amt / 100.0;
-            let mut card = CalcResult::with_badges(
-                raw.to_string(),
-                "Minor Unit",
-                code,
-                Payload::money(major, code),
-            );
-            card.is_currency = true;
-            return Some(card);
-        }
+    let (amt, unit) = parse_qty_unit(lhs)?;
+    if !matches_words!(unit; "cent" "cents" "pence" "paise") {
+        return None;
     }
-
-    None
+    let code = match_map!(rhs;
+        "usd" | "dollar" | "dollars" | "$" => "USD",
+        "eur" | "euro" | "euros" | "€" => "EUR",
+        "gbp" | "pound" | "pounds" | "£" => "GBP",
+        "inr" | "rupee" | "rupees" | "₹" => "INR",
+    )?;
+    let major = amt / 100.0;
+    if !major.is_finite() {
+        return None;
+    }
+    let mut card = CalcResult::with_badges(
+        raw.to_string(),
+        "Minor Unit",
+        code,
+        Payload::money(major, code),
+    );
+    card.is_currency = true;
+    Some(card)
 }
 
 fn parse_major_currency_amount(s: &str) -> Option<f64> {
     let t = s.trim();
     for sym in ['$', '£', '€', '₹'] {
         if let Some(rest) = t.strip_prefix(sym) {
-            return parse_finite_f64(&rest.trim().replace(',', ""));
+            let rest = rest.trim();
+            return if rest.contains(',') {
+                parse_finite_f64(&rest.replace(',', ""))
+            } else {
+                parse_finite_f64(rest)
+            };
         }
     }
     let (v, u) = parse_qty_unit(t)?;
-    if matches!(
-        u,
-        "usd"
-            | "dollar"
-            | "dollars"
-            | "eur"
-            | "euro"
-            | "euros"
-            | "gbp"
-            | "pound"
-            | "pounds"
-            | "inr"
-            | "rupee"
-            | "rupees"
-    ) {
-        Some(v)
-    } else {
-        None
-    }
+    matches_words!(u;
+        "usd" "dollar" "dollars" "eur" "euro" "euros"
+        "gbp" "pound" "pounds" "inr" "rupee" "rupees"
+    )
+    .then_some(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -1708,22 +1159,20 @@ fn parse_major_currency_amount(s: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 fn eval_fraction_forms(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
-    if !matches!(
-        rhs,
-        "improper" | "improper fraction" | "mixed" | "mixed number" | "mixed fraction"
-    ) {
+    if !matches_words!(rhs; "improper" "improper fraction" "mixed" "mixed number" "mixed fraction")
+    {
         return None;
     }
 
     let val = parse_simple_number_or_ratio(lhs)?;
     let (num, den) = approximate_fraction(val.abs(), 1000)?;
     let sign = if val < 0.0 { "-" } else { "" };
+    let is_improper = rhs.starts_with("improper");
 
-    let out = if rhs.starts_with("improper") {
+    let out = if is_improper {
         format!("{sign}{num}/{den}")
     } else {
-        let whole = num / den;
-        let rem = num % den;
+        let (whole, rem) = (num / den, num % den);
         if rem == 0 {
             format!("{sign}{whole}")
         } else if whole == 0 {
@@ -1736,7 +1185,7 @@ fn eval_fraction_forms(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     Some(CalcResult::with_badges(
         raw.to_string(),
         "Number",
-        if rhs.starts_with("improper") {
+        if is_improper {
             "Improper Fraction"
         } else {
             "Mixed Number"
@@ -1753,7 +1202,7 @@ fn parse_simple_number_or_ratio(s: &str) -> Option<f64> {
             return None;
         }
         let q = n / d;
-        return if q.is_finite() { Some(q) } else { None };
+        return q.is_finite().then_some(q);
     }
     parse_finite_f64(s)
 }
@@ -1782,29 +1231,100 @@ fn approximate_fraction(x: f64, max_den: u64) -> Option<(u64, u64)> {
 }
 
 fn format_vulgar_or_slash(n: u64, d: u64) -> String {
-    match (n, d) {
-        (1, 2) => "½".to_string(),
-        (1, 3) => "⅓".to_string(),
-        (2, 3) => "⅔".to_string(),
-        (1, 4) => "¼".to_string(),
-        (3, 4) => "¾".to_string(),
-        (1, 5) => "⅕".to_string(),
-        (2, 5) => "⅖".to_string(),
-        (3, 5) => "⅗".to_string(),
-        (4, 5) => "⅘".to_string(),
-        (1, 6) => "⅙".to_string(),
-        (5, 6) => "⅚".to_string(),
-        (1, 8) => "⅛".to_string(),
-        (3, 8) => "⅜".to_string(),
-        (5, 8) => "⅝".to_string(),
-        (7, 8) => "⅞".to_string(),
-        _ => format!("{n}/{d}"),
-    }
+    const VULGAR: &[(u64, u64, &str)] = &[
+        (1, 2, "½"),
+        (1, 3, "⅓"),
+        (2, 3, "⅔"),
+        (1, 4, "¼"),
+        (3, 4, "¾"),
+        (1, 5, "⅕"),
+        (2, 5, "⅖"),
+        (3, 5, "⅗"),
+        (4, 5, "⅘"),
+        (1, 6, "⅙"),
+        (5, 6, "⅚"),
+        (1, 8, "⅛"),
+        (3, 8, "⅜"),
+        (5, 8, "⅝"),
+        (7, 8, "⅞"),
+    ];
+    VULGAR
+        .iter()
+        .find(|&&(vn, vd, _)| vn == n && vd == d)
+        .map_or_else(|| format!("{n}/{d}"), |&(_, _, s)| s.to_string())
 }
 
 // ---------------------------------------------------------------------------
 // 12. Specialized Units (`dBm`, `Rankine`, `chain`, `fortnight`, `nibble`, `workdays`, `L/s -> gpm`)
 // ---------------------------------------------------------------------------
+
+struct SpecGroup {
+    badge: &'static str,
+    triggers: &'static [&'static str],
+    require_both: bool,
+    units: &'static [(&'static [&'static str], f64, &'static str)],
+}
+
+const SPEC_GROUPS: &[SpecGroup] = &[
+    // Surveying length: `chain` (22 yd), `furlong` (220 yd); base = meters
+    SpecGroup {
+        badge: "Length",
+        triggers: &["chain", "chains", "furlong", "furlongs"],
+        require_both: false,
+        units: &[
+            (&["chain", "chains"], 20.1168, "ch"),
+            (&["furlong", "furlongs"], 201.168, "fur"),
+            (&["yd", "yard", "yards"], 0.9144, "yd"),
+            (&["ft", "foot", "feet"], 0.3048, "ft"),
+            (&["m", "meter", "meters"], 1.0, "m"),
+            (&["mi", "mile", "miles"], 1609.344, "mi"),
+        ],
+    },
+    // `fortnight` (14 days) and `workday` (8 hours); base = hours
+    SpecGroup {
+        badge: "Time",
+        triggers: &[
+            "fortnight",
+            "fortnights",
+            "workday",
+            "workdays",
+            "workweek",
+            "workweeks",
+        ],
+        require_both: false,
+        units: &[
+            (&["h", "hr", "hrs", "hour", "hours"], 1.0, "hours"),
+            (&["d", "day", "days"], 24.0, "days"),
+            (&["w", "wk", "wks", "week", "weeks"], 168.0, "weeks"),
+            (&["fortnight", "fortnights"], 336.0, "fortnights"),
+            (&["workday", "workdays"], 8.0, "workdays"),
+            (&["workweek", "workweeks"], 40.0, "workweeks"),
+        ],
+    },
+    // `nibble` (4 bits); base = bits
+    SpecGroup {
+        badge: "Data",
+        triggers: &["nibble", "nibbles"],
+        require_both: false,
+        units: &[
+            (&["nibble", "nibbles"], 4.0, "nibbles"),
+            (&["b", "bit", "bits"], 1.0, "bit"),
+            (&["byte", "bytes"], 8.0, "B"),
+        ],
+    },
+    // Volumetric flow rate: `L/s` <-> `gpm` <-> `L/min` <-> `cfm`; base = L/s
+    SpecGroup {
+        badge: "Flow Rate",
+        triggers: &["l/s", "l/min", "gpm", "cfm"],
+        require_both: true,
+        units: &[
+            (&["l/s"], 1.0, "L/s"),
+            (&["l/min"], 1.0 / 60.0, "L/min"),
+            (&["gpm"], 0.063_090_196_4, "gpm"),
+            (&["cfm"], 0.471_947_443_2, "cfm"),
+        ],
+    },
+];
 
 fn eval_specialized_units(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult> {
     if !is_possible_specialized_target_or_source(lhs, rhs) {
@@ -1815,31 +1335,13 @@ fn eval_specialized_units(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult>
     // dBm <-> Watts / mW (logarithmic power scale: P_W = 10^((dBm - 30) / 10))
     if src == "dbm" {
         let watts = 10.0_f64.powf((val - 30.0) / 10.0);
-        let (out, sym) = match rhs {
+        let (out, sym) = match_map!(rhs;
             "w" | "watt" | "watts" => (watts, "W"),
             "mw" | "milliwatt" | "milliwatts" => (watts * 1000.0, "mW"),
-            _ => return None,
-        };
-        if !out.is_finite() {
-            return None;
-        }
-        let t = Formatter::copy_text(out);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "dBm",
-            sym,
-            Payload::Value {
-                display: format!("{} {sym}", Formatter::grouped(&t)),
-                copy_text: format!("{t} {sym}"),
-            },
-        ));
+        )?;
+        return finite_unit_card(raw, "dBm", sym, out, sym, true);
     }
-    if rhs == "dbm"
-        && matches!(
-            src,
-            "w" | "watt" | "watts" | "mw" | "milliwatt" | "milliwatts"
-        )
-    {
+    if rhs == "dbm" && matches_words!(src; "w" "watt" "watts" "mw" "milliwatt" "milliwatts") {
         let watts = if src.starts_with("mw") || src.starts_with("milli") {
             val / 1000.0
         } else {
@@ -1849,191 +1351,43 @@ fn eval_specialized_units(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult>
             return None;
         }
         let dbm = 10.0 * watts.log10() + 30.0;
-        if !dbm.is_finite() {
-            return None;
-        }
-        let t = Formatter::copy_text(dbm);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Power",
-            "dBm",
-            Payload::Value {
-                display: format!("{} dBm", Formatter::grouped(&t)),
-                copy_text: format!("{t} dBm"),
-            },
-        ));
+        return finite_unit_card(raw, "Power", "dBm", dbm, "dBm", true);
     }
 
     // Rankine <-> Celsius / Fahrenheit / Kelvin
-    if matches!(src, "r" | "rankine" | "°r") || matches!(rhs, "r" | "rankine" | "°r") {
-        let kelvin = match src {
+    if matches_words!(src; "r" "rankine" "°r") || matches_words!(rhs; "r" "rankine" "°r") {
+        let kelvin = match_map!(src;
             "r" | "rankine" | "°r" => val * 5.0 / 9.0,
             "c" | "celsius" | "°c" => val + 273.15,
             "f" | "fahrenheit" | "°f" => (val + 459.67) * 5.0 / 9.0,
             "k" | "kelvin" => val,
-            _ => return None,
-        };
-        let (out, sym) = match rhs {
+        )?;
+        let (out, sym) = match_map!(rhs;
             "r" | "rankine" | "°r" => (kelvin * 9.0 / 5.0, "°R"),
             "c" | "celsius" | "°c" => (kelvin - 273.15, "°C"),
             "f" | "fahrenheit" | "°f" => (kelvin * 9.0 / 5.0 - 459.67, "°F"),
             "k" | "kelvin" => (kelvin, "K"),
-            _ => return None,
-        };
+        )?;
         if !out.is_finite() {
             return None;
         }
         let clean = if out.abs() < 1e-9 { 0.0 } else { out };
-        let t = Formatter::copy_text(clean);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Temperature",
-            sym,
-            Payload::Value {
-                display: format!("{} {sym}", Formatter::grouped(&t)),
-                copy_text: format!("{t} {sym}"),
-            },
-        ));
+        return finite_unit_card(raw, "Temperature", sym, clean, sym, true);
     }
 
-    // Surveying length: `chain` (22 yd), `furlong` (220 yd)
-    if matches!(src, "chain" | "chains" | "furlong" | "furlongs")
-        || matches!(rhs, "chain" | "chains" | "furlong" | "furlongs")
-    {
-        let meters = match src {
-            "chain" | "chains" => val * 20.1168,
-            "furlong" | "furlongs" => val * 201.168,
-            "yd" | "yard" | "yards" => val * 0.9144,
-            "ft" | "foot" | "feet" => val * 0.3048,
-            "m" | "meter" | "meters" => val,
-            "mi" | "mile" | "miles" => val * 1609.344,
-            _ => return None,
+    // Linear specialty unit groups (Length, Time, Data, Flow Rate).
+    for group in SPEC_GROUPS {
+        let triggered = if group.require_both {
+            group.triggers.contains(&src) && group.triggers.contains(&rhs)
+        } else {
+            group.triggers.contains(&src) || group.triggers.contains(&rhs)
         };
-        let (out, sym) = match rhs {
-            "chain" | "chains" => (meters / 20.1168, "ch"),
-            "furlong" | "furlongs" => (meters / 201.168, "fur"),
-            "yd" | "yard" | "yards" => (meters / 0.9144, "yd"),
-            "ft" | "foot" | "feet" => (meters / 0.3048, "ft"),
-            "m" | "meter" | "meters" => (meters, "m"),
-            "mi" | "mile" | "miles" => (meters / 1609.344, "mi"),
-            _ => return None,
-        };
-        if !out.is_finite() {
-            return None;
+        if triggered {
+            let &(_, src_factor, _) = group.units.iter().find(|u| u.0.contains(&src))?;
+            let &(_, dst_factor, sym) = group.units.iter().find(|u| u.0.contains(&rhs))?;
+            let out = (val * src_factor) / dst_factor;
+            return finite_unit_card(raw, group.badge, sym, out, sym, true);
         }
-        let t = Formatter::copy_text(out);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Length",
-            sym,
-            Payload::Value {
-                display: format!("{} {sym}", Formatter::grouped(&t)),
-                copy_text: format!("{t} {sym}"),
-            },
-        ));
-    }
-
-    // `fortnight` (14 days) and `workday` (8 hours)
-    if matches!(
-        src,
-        "fortnight" | "fortnights" | "workday" | "workdays" | "workweek" | "workweeks"
-    ) || matches!(
-        rhs,
-        "fortnight" | "fortnights" | "workday" | "workdays" | "workweek" | "workweeks"
-    ) {
-        let hours = match src {
-            "h" | "hr" | "hrs" | "hour" | "hours" => val,
-            "d" | "day" | "days" => val * 24.0,
-            "w" | "wk" | "wks" | "week" | "weeks" => val * 168.0,
-            "fortnight" | "fortnights" => val * 336.0,
-            "workday" | "workdays" => val * 8.0,
-            "workweek" | "workweeks" => val * 40.0,
-            _ => return None,
-        };
-        let (out, sym) = match rhs {
-            "h" | "hr" | "hrs" | "hour" | "hours" => (hours, "hours"),
-            "d" | "day" | "days" => (hours / 24.0, "days"),
-            "w" | "wk" | "wks" | "week" | "weeks" => (hours / 168.0, "weeks"),
-            "fortnight" | "fortnights" => (hours / 336.0, "fortnights"),
-            "workday" | "workdays" => (hours / 8.0, "workdays"),
-            "workweek" | "workweeks" => (hours / 40.0, "workweeks"),
-            _ => return None,
-        };
-        if !out.is_finite() {
-            return None;
-        }
-        let t = Formatter::copy_text(out);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Time",
-            sym,
-            Payload::Value {
-                display: format!("{} {sym}", Formatter::grouped(&t)),
-                copy_text: format!("{t} {sym}"),
-            },
-        ));
-    }
-
-    // `nibble` (4 bits)
-    if matches!(src, "nibble" | "nibbles") || matches!(rhs, "nibble" | "nibbles") {
-        let bits = match src {
-            "nibble" | "nibbles" => val * 4.0,
-            "b" | "bit" | "bits" => val,
-            "byte" | "bytes" => val * 8.0,
-            _ => return None,
-        };
-        let (out, sym) = match rhs {
-            "nibble" | "nibbles" => (bits / 4.0, "nibbles"),
-            "b" | "bit" | "bits" => (bits, "bit"),
-            "byte" | "bytes" => (bits / 8.0, "B"),
-            _ => return None,
-        };
-        if !out.is_finite() {
-            return None;
-        }
-        let t = Formatter::copy_text(out);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Data",
-            sym,
-            Payload::Value {
-                display: format!("{} {sym}", Formatter::grouped(&t)),
-                copy_text: format!("{t} {sym}"),
-            },
-        ));
-    }
-
-    // Volumetric flow rate: `L/s` <-> `gpm` (US gallons per minute) <-> `L/min`
-    if matches!(src, "l/s" | "l/min" | "gpm" | "cfm")
-        && matches!(rhs, "l/s" | "l/min" | "gpm" | "cfm")
-    {
-        let lps = match src {
-            "l/s" => val,
-            "l/min" => val / 60.0,
-            "gpm" => val * 0.063_090_196_4,
-            "cfm" => val * 0.471_947_443_2,
-            _ => return None,
-        };
-        let (out, sym) = match rhs {
-            "l/s" => (lps, "L/s"),
-            "l/min" => (lps * 60.0, "L/min"),
-            "gpm" => (lps / 0.063_090_196_4, "gpm"),
-            "cfm" => (lps / 0.471_947_443_2, "cfm"),
-            _ => return None,
-        };
-        if !out.is_finite() {
-            return None;
-        }
-        let t = Formatter::copy_text(out);
-        return Some(CalcResult::with_badges(
-            raw.to_string(),
-            "Flow Rate",
-            sym,
-            Payload::Value {
-                display: format!("{} {sym}", Formatter::grouped(&t)),
-                copy_text: format!("{t} {sym}"),
-            },
-        ));
     }
 
     None
@@ -2044,33 +1398,27 @@ fn eval_specialized_units(raw: &str, lhs: &str, rhs: &str) -> Option<CalcResult>
 // ---------------------------------------------------------------------------
 
 #[inline]
+fn is_special_unit(u: &str) -> bool {
+    matches_words!(u;
+        "dbm" "r" "rankine" "°r"
+        "chain" "chains" "furlong" "furlongs"
+        "fortnight" "fortnights" "workday" "workdays" "workweek" "workweeks"
+        "nibble" "nibbles" "l/s" "l/min" "gpm" "cfm"
+    )
+}
+
+#[inline]
 fn is_possible_specialized_target_or_source(lhs: &str, rhs: &str) -> bool {
-    const SPECIAL: &[&str] = &[
-        "dbm",
-        "r",
-        "rankine",
-        "°r",
-        "chain",
-        "chains",
-        "furlong",
-        "furlongs",
-        "fortnight",
-        "fortnights",
-        "workday",
-        "workdays",
-        "workweek",
-        "workweeks",
-        "nibble",
-        "nibbles",
-        "l/s",
-        "l/min",
-        "gpm",
-        "cfm",
-    ];
-    if SPECIAL.contains(&rhs) {
+    if is_special_unit(rhs) {
         return true;
     }
-    SPECIAL.iter().any(|&s| lhs.ends_with(s))
+    let tail = lhs
+        .rsplit_once(char::is_whitespace)
+        .map(|(_, u)| u)
+        .unwrap_or_else(|| {
+            lhs.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == ',')
+        });
+    is_special_unit(tail)
 }
 
 fn split_connector(s: &str) -> Option<(&str, &str)> {
@@ -2086,36 +1434,20 @@ fn split_connector(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_finite_f64(s: &str) -> Option<f64> {
-    let v = s.trim().parse::<f64>().ok()?;
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
-}
-
 fn parse_qty_unit(s: &str) -> Option<(f64, &str)> {
-    let t = s.trim();
-    let parts: Vec<&str> = t.split_whitespace().collect();
-    match parts.as_slice() {
-        [num, unit] => Some((parse_finite_f64(&num.replace(',', ""))?, *unit)),
-        [attached] => split_attached(attached),
+    let mut parts = s.split_whitespace();
+    let first = parts.next()?;
+    match (parts.next(), parts.next()) {
+        (None, _) => split_attached_qty(first, true),
+        (Some(unit), None) => {
+            let v = if first.contains(',') {
+                parse_finite_f64(&first.replace(',', ""))?
+            } else {
+                parse_finite_f64(first)?
+            };
+            Some((v, unit))
+        }
         _ => None,
-    }
-}
-
-fn split_attached(s: &str) -> Option<(f64, &str)> {
-    let idx = s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != ',')?;
-    if idx == 0 {
-        return None;
-    }
-    let val = parse_finite_f64(&s[..idx].replace(',', ""))?;
-    let unit = s[idx..].trim();
-    if unit.is_empty() {
-        None
-    } else {
-        Some((val, unit))
     }
 }
 

@@ -26,22 +26,32 @@ pub struct Value {
 impl Value {
     /// A plain scalar value.
     pub fn scalar(amount: f64) -> Self {
+        Self::with_currency(amount, None)
+    }
+
+    /// An amount of money, as upstream's `CalcValue(kind: .currency(def))`.
+    pub fn money(amount: f64, currency: CurrencyDef) -> Self {
+        Self::with_currency(amount, Some(currency))
+    }
+
+    /// A boolean comparison value.
+    pub(crate) fn boolean(is_true: bool) -> Self {
         Self {
-            amount,
+            amount: if is_true { 1.0 } else { 0.0 },
             is_percent: false,
-            is_boolean: false,
+            is_boolean: true,
             currency: None,
             unit: None,
         }
     }
 
-    /// An amount of money, as upstream's `CalcValue(kind: .currency(def))`.
-    pub fn money(amount: f64, currency: CurrencyDef) -> Self {
+    /// A plain or money value depending on whether a currency is present.
+    pub(crate) fn with_currency(amount: f64, currency: Option<CurrencyDef>) -> Self {
         Self {
             amount,
             is_percent: false,
             is_boolean: false,
-            currency: Some(currency),
+            currency,
             unit: None,
         }
     }

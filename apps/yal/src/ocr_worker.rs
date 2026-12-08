@@ -1,11 +1,4 @@
 //! Ephemeral `yal.exe --ocr-worker` subprocess and warm IPC client for pure-Rust `PP-OCRv6 Small`.
-//!
-//! Running neural OCR inference inside a dedicated child process bound to a
-//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Win32 Job Object guarantees:
-//! - **0.0 MiB idle tray RAM** in the resident `yal.exe` daemon (worker stays warm ~25 s for
-//!   consecutive captures, then exits so Windows reclaims 100% of inference memory and threads).
-//! - **Zero orphaned processes** if YAL quits or restarts while a worker is warm.
-//! - **Zero temp image files on disk** — raw RGBA frames stream directly over anonymous pipes.
 
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
@@ -20,18 +13,14 @@ use serde::{Deserialize, Serialize};
 use tc_ocr::{ensure_models_with, ModelPaths, NeuralOcrEngine};
 use tc_platform_win::ChildJobGuard;
 
-/// Win32 `CREATE_NO_WINDOW` creation flag so the worker subprocess never flashes a console.
+use crate::lock_or_recover;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// Maximum raw RGBA payload accepted over the pipe (64 MiB — e.g. 4096×4096).
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum JSON response payload accepted over the pipe (4 MiB).
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// How long an idle worker stays warm for rapid back-to-back captures before exiting.
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
-/// Timeout per file when downloading ONNX model weights via WinHTTP.
 const MODEL_DOWNLOAD_TIMEOUT_MS: i32 = 90_000;
 
-/// Serialized per-line bounding box returned by `--ocr-worker` alongside plain text lines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrBoxWire {
     pub x0: f32,
@@ -64,9 +53,7 @@ struct WarmWorker {
 
 impl Drop for WarmWorker {
     fn drop(&mut self) {
-        // Close stdin first so `--ocr-worker` observes EOF and exits cleanly.
         let _ = self.stdin.take();
-        // Give the worker a brief moment to exit cleanly; otherwise kill it.
         for _ in 0..10 {
             if let Ok(Some(_)) = self.child.try_wait() {
                 return;
@@ -90,57 +77,45 @@ fn download_lock() -> &'static Mutex<()> {
     DOWNLOAD_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Directory storing YAL's on-demand neural OCR model weights (`%APPDATA%\yal\models`).
 pub fn models_dir() -> PathBuf {
     tc_platform_win::windows_paths().data_dir.join("models")
 }
 
-/// Fast non-network check confirming all three `PP-OCRv6 Small` files are present on disk.
 pub fn neural_models_ready() -> bool {
     ModelPaths::in_dir(&models_dir()).is_ready()
 }
 
-/// Download (if missing/corrupt) and SHA-256 verify all `PP-OCRv6 Small` artifacts into `models_dir()`.
 pub fn ensure_neural_models() -> Result<ModelPaths, String> {
-    let _guard = download_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = models_dir();
-    ensure_models_with(&dir, |url, tmp_path, max_bytes| {
+    let _guard = lock_or_recover(download_lock());
+    ensure_models_with(&models_dir(), |url, tmp_path, max_bytes| {
         tc_platform_win::https_download_to_file(url, tmp_path, max_bytes, MODEL_DOWNLOAD_TIMEOUT_MS)
             .map(|_| ())
     })
     .map_err(|err| err.to_string())
 }
 
-/// Drop any warm `--ocr-worker` subprocess immediately (called on YAL shutdown).
 pub fn shutdown_warm_worker() {
     if let Some(slot) = WARM_WORKER.get() {
-        let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = guard.take();
+        let _ = lock_or_recover(slot).take();
     }
 }
 
-/// Recognize text lines from tightly-packed RGBA pixels via the ephemeral `yal.exe --ocr-worker`.
 pub fn recognize_rgba_neural(
     models_dir: &Path,
     rgba: &[u8],
     width: u32,
     height: u32,
 ) -> Result<Vec<String>, String> {
-    let resp = send_worker_request(models_dir, rgba, width, height)?;
-    Ok(resp.lines)
+    Ok(send_worker_request(models_dir, rgba, width, height)?.lines)
 }
 
-/// Recognize text lines together with pixel bounding boxes via the ephemeral `yal.exe --ocr-worker`.
 pub fn recognize_rgba_neural_boxes(
     models_dir: &Path,
     rgba: &[u8],
     width: u32,
     height: u32,
 ) -> Result<Vec<OcrBoxWire>, String> {
-    let resp = send_worker_request(models_dir, rgba, width, height)?;
-    Ok(resp.boxes)
+    Ok(send_worker_request(models_dir, rgba, width, height)?.boxes)
 }
 
 fn send_worker_request(
@@ -157,11 +132,8 @@ fn send_worker_request(
         return Err("invalid RGBA frame for neural OCR".to_string());
     }
 
-    // Retry once if a previously warm worker exited right before our request.
     for attempt in 0..2 {
-        let mut guard = worker_slot()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = lock_or_recover(worker_slot());
         if guard.is_none() {
             *guard = Some(spawn_worker(models_dir)?);
         }
@@ -179,7 +151,6 @@ fn send_worker_request(
                     .unwrap_or_else(|| "neural OCR worker returned an error".to_string()));
             }
             Err(err) => {
-                // Drop broken/stale worker and retry once on a fresh child.
                 let _ = guard.take();
                 if attempt == 1 {
                     return Err(err);
@@ -187,7 +158,6 @@ fn send_worker_request(
             }
         }
     }
-
     Err("neural OCR worker failed after retry".to_string())
 }
 
@@ -195,8 +165,7 @@ fn spawn_worker(models_dir: &Path) -> Result<WarmWorker, String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to locate yal.exe for OCR worker: {err}"))?;
     let mut child = Command::new(exe)
-        .arg("--ocr-worker")
-        .arg("--models-dir")
+        .args(["--ocr-worker", "--models-dir"])
         .arg(models_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -209,12 +178,11 @@ fn spawn_worker(models_dir: &Path) -> Result<WarmWorker, String> {
     let stdin = child
         .stdin
         .take()
-        .ok_or_else(|| "OCR worker stdin pipe unavailable".to_string())?;
+        .ok_or("OCR worker stdin pipe unavailable")?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "OCR worker stdout pipe unavailable".to_string())?;
-
+        .ok_or("OCR worker stdout pipe unavailable")?;
     let generation = WORKER_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     spawn_idle_reaper(generation);
 
@@ -233,9 +201,7 @@ fn spawn_idle_reaper(generation: u64) {
         .name("yal-ocr-reaper".to_string())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(5));
-            let mut guard = worker_slot()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = lock_or_recover(worker_slot());
             let Some(worker) = guard.as_ref() else {
                 return;
             };
@@ -258,8 +224,7 @@ fn exchange_frame(
     let stdin = worker
         .stdin
         .as_mut()
-        .ok_or_else(|| "OCR worker stdin already closed".to_string())?;
-
+        .ok_or("OCR worker stdin already closed")?;
     let len = u32::try_from(rgba.len()).map_err(|_| "RGBA frame exceeds u32".to_string())?;
     let mut header = [0u8; 12];
     header[0..4].copy_from_slice(&width.to_le_bytes());
@@ -292,10 +257,6 @@ fn exchange_frame(
         .map_err(|err| format!("malformed OCR worker response JSON: {err}"))
 }
 
-/// Entry point for the `yal.exe --ocr-worker` subprocess.
-///
-/// Loads `PP-OCRv6 Small` once, serves framed RGBA requests from `stdin` -> `stdout`,
-/// and exits cleanly on stdin EOF.
 pub fn run_worker(arguments: &[String]) -> ExitCode {
     let dir = arguments
         .iter()
@@ -304,18 +265,11 @@ pub fn run_worker(arguments: &[String]) -> ExitCode {
         .map(PathBuf::from)
         .unwrap_or_else(models_dir);
 
-    let paths = ModelPaths::in_dir(&dir);
-    let engine = match NeuralOcrEngine::load(&paths) {
-        Ok(engine) => Ok(engine),
-        Err(err) => Err(err.to_string()),
-    };
-
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
-
+    let engine = NeuralOcrEngine::load(&ModelPaths::in_dir(&dir)).map_err(|err| err.to_string());
+    let mut reader = io::stdin().lock();
+    let mut writer = io::stdout().lock();
     let mut header = [0u8; 12];
+
     loop {
         match read_exact_or_eof(&mut reader, &mut header) {
             Ok(false) => return ExitCode::SUCCESS,
@@ -392,14 +346,12 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<bool>
     let mut filled = 0usize;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
             Ok(0) => {
-                if filled == 0 {
-                    return Ok(false);
-                }
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "truncated frame header",
-                ));
+                ))
             }
             Ok(n) => filled += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,

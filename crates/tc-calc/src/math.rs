@@ -2,10 +2,8 @@
 //!
 //! Mirrors upstream `CalcMath.swift`.
 
+use crate::helpers::{exact_integer, gcd_u64, MAX_EXACT_INTEGER};
 use crate::token::Operator;
-
-/// Every integer up to 2^53 is exactly representable as a double.
-const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
 
 /// The functions, constants and bit operations of the calculator.
 ///
@@ -135,7 +133,7 @@ impl Math {
                     let second = values[1];
                     match name {
                         "round" => {
-                            let digits = exact_integer(second)?;
+                            let digits = exact_integer(second, MAX_EXACT_INTEGER)?;
                             if !(-308..=308).contains(&digits) {
                                 return None;
                             }
@@ -181,26 +179,19 @@ impl Math {
     /// The greatest common divisor or the least common multiple, as upstream's
     /// `CalcMath.evaluate` does for `gcd` and `lcm`.
     fn greatest_common_multiple(name: &str, values: &[f64]) -> Option<f64> {
-        let mut accumulator: i64 = if name == "gcd" { 0 } else { 1 };
+        let mut accumulator: u64 = if name == "gcd" { 0 } else { 1 };
         for value in values {
-            let integer = exact_integer(*value)?;
-            let positive = integer.abs();
-            let mut left = accumulator;
-            let mut right = positive;
-            while right != 0 {
-                let next = left % right;
-                left = right;
-                right = next;
-            }
-            if name == "gcd" {
-                accumulator = left;
-            } else if left == 0 {
-                accumulator = 0;
+            let positive = exact_integer(*value, MAX_EXACT_INTEGER)?.unsigned_abs();
+            let g = gcd_u64(accumulator, positive);
+            accumulator = if name == "gcd" {
+                g
+            } else if g == 0 {
+                0
             } else {
-                accumulator = accumulator.checked_div(left)?.checked_mul(positive)?;
-            }
+                accumulator.checked_div(g)?.checked_mul(positive)?
+            };
         }
-        if (accumulator.unsigned_abs() as f64) < MAX_EXACT_INTEGER {
+        if (accumulator as f64) < MAX_EXACT_INTEGER {
             Some(accumulator as f64)
         } else {
             None
@@ -212,8 +203,8 @@ impl Math {
     /// Upstream answers `nil` when an operand is not an exact integer or the result
     /// leaves the exactly representable range.
     pub fn bitwise(op: Operator, left: f64, right: f64) -> Option<f64> {
-        let lhs = exact_integer(left)?;
-        let rhs = exact_integer(right)?;
+        let lhs = exact_integer(left, MAX_EXACT_INTEGER)?;
+        let rhs = exact_integer(right, MAX_EXACT_INTEGER)?;
         let result: i64 = match op {
             Operator::BitAnd => lhs & rhs,
             Operator::BitOr => lhs | rhs,
@@ -247,56 +238,16 @@ impl Math {
 
 /// The one-argument function a name stands for, as upstream's `CalcMath.functions`.
 fn single_argument(name: &str) -> Option<fn(f64) -> f64> {
-    Some(match name {
-        "sqrt" => f64::sqrt,
-        "log" | "log10" => f64::log10,
-        "ln" => f64::ln,
-        "sin" => f64::sin,
-        "cos" => f64::cos,
-        "tan" => f64::tan,
-        "abs" => f64::abs,
-        "floor" => f64::floor,
-        "ceil" => f64::ceil,
-        "round" => f64::round,
-        "cot" => |value| 1.0 / value.tan(),
-        "sec" => |value| 1.0 / value.cos(),
-        "csc" => |value| 1.0 / value.sin(),
-        "asin" => f64::asin,
-        "acos" => f64::acos,
-        "atan" => f64::atan,
-        "arcsin" => f64::asin,
-        "arccos" => f64::acos,
-        "arctan" => f64::atan,
-        "sinh" => f64::sinh,
-        "cosh" => f64::cosh,
-        "tanh" => f64::tanh,
-        "asinh" => f64::asinh,
-        "acosh" => f64::acosh,
-        "atanh" => f64::atanh,
-        "cbrt" => f64::cbrt,
-        "exp" => f64::exp,
-        "log2" => f64::log2,
-        "sign" => |value| {
-            if value > 0.0 {
-                1.0
-            } else if value < 0.0 {
-                -1.0
-            } else {
-                0.0
-            }
-        },
+    match_map!(name;
+        "sqrt" => f64::sqrt as fn(f64) -> f64, "log" | "log10" => f64::log10, "ln" => f64::ln,
+        "sin" => f64::sin, "cos" => f64::cos, "tan" => f64::tan, "abs" => f64::abs,
+        "floor" => f64::floor, "ceil" => f64::ceil, "round" => f64::round,
+        "cot" => |v| 1.0 / v.tan(), "sec" => |v| 1.0 / v.cos(), "csc" => |v| 1.0 / v.sin(),
+        "asin" | "arcsin" => f64::asin, "acos" | "arccos" => f64::acos,
+        "atan" | "arctan" => f64::atan, "sinh" => f64::sinh, "cosh" => f64::cosh,
+        "tanh" => f64::tanh, "asinh" => f64::asinh, "acosh" => f64::acosh,
+        "atanh" => f64::atanh, "cbrt" => f64::cbrt, "exp" => f64::exp, "log2" => f64::log2,
+        "sign" => |v| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 },
         "trunc" => f64::trunc,
-        _ => return None,
-    })
-}
-
-/// A double that is an exact integer inside the exactly representable range.
-fn exact_integer(value: f64) -> Option<i64> {
-    if value.abs() >= MAX_EXACT_INTEGER {
-        return None;
-    }
-    if value.round() != value {
-        return None;
-    }
-    Some(value as i64)
+    )
 }

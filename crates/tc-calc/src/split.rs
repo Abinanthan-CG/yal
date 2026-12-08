@@ -8,24 +8,32 @@
 
 use crate::catalog::Catalog;
 use crate::formatter::Formatter;
+use crate::helpers::money_or_number_payload;
 use crate::percent;
-use crate::result::{CalcResult, Payload};
+use crate::result::CalcResult;
 use crate::token::{Operator, Token};
 use crate::value::{UnsupportedArea, Value};
-
-/// The words that join an amount to its headcount.
-const JOINERS: [&str; 5] = ["between", "among", "by", "into", "in"];
-
-/// The nouns that name the people an amount is shared between.
-const HEADCOUNTS: [&str; 8] = [
-    "people", "persons", "person", "ways", "way", "guests", "friends", "diners",
-];
 
 /// The longest query the splitter looks at.
 const MAX_QUERY_LENGTH: usize = 128;
 
 /// The largest headcount it shares between.
 const MAX_HEADCOUNT: u32 = 10_000;
+
+/// Whether `word` joins an amount to its headcount.
+fn is_joiner(word: &str) -> bool {
+    matches_words!(word; "between" "among" "by" "into" "in")
+}
+
+/// Whether `word` names the people an amount is shared between.
+fn is_headcount(word: &str) -> bool {
+    matches_words!(word; "people" "persons" "person" "ways" "way" "guests" "friends" "diners")
+}
+
+/// Whether `word` marks a split phrase.
+fn is_marker(word: &str) -> bool {
+    matches_words!(word; "split" "between" "among")
+}
 
 /// A shared amount: the amount and the headcount it is shared between.
 struct Phrase {
@@ -39,14 +47,11 @@ struct Phrase {
 ///
 /// A query without these words pays nothing more than a scan of its tokens.
 pub fn mentions(tokens: &[Token]) -> bool {
-    tokens.iter().any(|token| match token {
-        Token::Ident(name) => {
-            name == "split"
-                || name == "between"
-                || name == "among"
-                || HEADCOUNTS.contains(&name.as_str())
-        }
-        _ => false,
+    tokens.iter().any(|token| {
+        token.is_ident("split")
+            || token.is_ident("between")
+            || token.is_ident("among")
+            || matches!(token, Token::Ident(name) if is_headcount(name))
     })
 }
 
@@ -82,20 +87,16 @@ pub fn evaluate(query: &str, catalog: &dyn Catalog) -> Result<Option<CalcResult>
 }
 
 /// The card of an amount shared out.
-fn share_out(query: &str, amount: Value, count: f64) -> CalcResult {
-    let mut value = amount;
-    value.amount = amount.amount / count;
-    let payload = match value.currency {
-        Some(currency) => Payload::money(value.amount, currency.code),
-        None => Payload::number(value.amount),
-    };
-    CalcResult::phrase(query, payload, "Per Person")
+fn share_out(query: &str, mut amount: Value, count: f64) -> CalcResult {
+    amount.amount /= count;
+    CalcResult::phrase(query, money_or_number_payload(&amount), "Per Person")
 }
 
 /// The tokens of an amount with the headcount divided into it.
 fn divide(tokens: &[Token], count: f64) -> Vec<Token> {
-    let mut divided = vec![Token::Op(Operator::Open)];
-    divided.extend(tokens.to_vec());
+    let mut divided = Vec::with_capacity(tokens.len() + 4);
+    divided.push(Token::Op(Operator::Open));
+    divided.extend_from_slice(tokens);
     divided.extend([
         Token::Op(Operator::Close),
         Token::Op(Operator::Divide),
@@ -121,7 +122,7 @@ fn parse(query: &str) -> Option<Phrase> {
             .iter()
             .enumerate()
             .skip(2)
-            .find(|(_, word)| JOINERS.contains(&word.as_str()))
+            .find(|(_, word)| is_joiner(word))
             .map(|(index, _)| index)
         {
             return phrase(&words[1..joiner], &lower[joiner + 1..]);
@@ -132,35 +133,30 @@ fn parse(query: &str) -> Option<Phrase> {
         .iter()
         .enumerate()
         .skip(1)
-        .find(|(_, word)| ["split", "between", "among"].contains(&word.as_str()))
+        .find(|(_, word)| is_marker(word))
         .map(|(index, _)| index)
     {
-        let mut tail: Vec<String> = lower[marker + 1..].to_vec();
-        if let Some(first) = tail.first() {
-            if JOINERS.contains(&first.as_str()) {
-                tail.remove(0);
-            }
+        let mut tail = &lower[marker + 1..];
+        if tail.first().is_some_and(|first| is_joiner(first)) {
+            tail = &tail[1..];
         }
-        return phrase(&words[..marker], &tail);
+        return phrase(&words[..marker], tail);
     }
     // `120 / 4 people`: the divide is already there, so only the trailing noun is dropped.
     let last = lower.len() - 1;
-    if HEADCOUNTS.contains(&lower[last].as_str())
+    if is_headcount(&lower[last])
         && lower[last - 1].parse::<u32>().is_ok()
-        && (lower[last - 2] == "/" || lower[last - 2] == "÷")
+        && matches_words!(lower[last - 2].as_str(); "/" "÷")
     {
-        return phrase(&words[..last - 2], &[lower[last - 1].clone()]);
+        return phrase(&words[..last - 2], &lower[last - 1..last]);
     }
     None
 }
 
 /// The phrase an amount and a headcount make.
-fn phrase(amount: &[&str], tail: &[String]) -> Option<Phrase> {
-    let mut tail = tail.to_vec();
-    if let Some(last) = tail.last() {
-        if HEADCOUNTS.contains(&last.as_str()) {
-            tail.pop();
-        }
+fn phrase(amount: &[&str], mut tail: &[String]) -> Option<Phrase> {
+    if tail.last().is_some_and(|last| is_headcount(last)) {
+        tail = &tail[..tail.len() - 1];
     }
     if amount.is_empty() || tail.len() != 1 {
         return None;

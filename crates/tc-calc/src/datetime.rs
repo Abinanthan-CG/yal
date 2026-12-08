@@ -6,7 +6,17 @@ use jiff::{Span, Timestamp, Zoned};
 
 use crate::context::CalcContext;
 use crate::formatter::Formatter;
+use crate::helpers::{
+    collapse_ws_lower, plural, split_attached_qty, stack_lower, time_unit_seconds,
+    MAX_EXACT_INTEGER,
+};
 use crate::result::{CalcResult, Payload};
+
+macro_rules! span {
+    ($method:ident,$n:expr) => {
+        Span::new().$method($n).ok()
+    };
+}
 
 /// Evaluate date, calendar, workday, holiday, clock-span, timespan, or
 /// timestamp expressions against `ctx`.
@@ -95,24 +105,6 @@ pub fn evaluate(query: &str, ctx: &CalcContext) -> Option<CalcResult> {
     None
 }
 
-fn unchained(mut card: CalcResult) -> CalcResult {
-    card.can_chain = false;
-    card
-}
-
-fn collapse_ws_lower(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for word in s.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        for ch in word.chars() {
-            out.push(ch.to_ascii_lowercase());
-        }
-    }
-    out
-}
-
 #[inline]
 fn may_be_datetime_query(raw: &str) -> bool {
     if raw.contains(':') {
@@ -146,44 +138,19 @@ fn may_be_datetime_query(raw: &str) -> bool {
 
 #[inline]
 fn is_attached_time_suffix(s: &str) -> bool {
-    let Some(low) = stack_lower_16(s) else {
+    let Some(low) = stack_lower::<16>(s) else {
         return false;
     };
-    matches!(
-        low.as_str(),
-        "am" | "pm"
-            | "s"
-            | "sec"
-            | "secs"
-            | "second"
-            | "seconds"
-            | "m"
-            | "min"
-            | "mins"
-            | "minute"
-            | "minutes"
-            | "h"
-            | "hr"
-            | "hrs"
-            | "hour"
-            | "hours"
-            | "d"
-            | "day"
-            | "days"
-            | "w"
-            | "wk"
-            | "wks"
-            | "week"
-            | "weeks"
-            | "mo"
-            | "mos"
-            | "month"
-            | "months"
-            | "y"
-            | "yr"
-            | "yrs"
-            | "year"
-            | "years"
+    matches_words!(
+        low.as_str();
+        "am" "pm"
+        "s" "sec" "secs" "second" "seconds"
+        "m" "min" "mins" "minute" "minutes"
+        "h" "hr" "hrs" "hour" "hours"
+        "d" "day" "days"
+        "w" "wk" "wks" "week" "weeks"
+        "mo" "mos" "month" "months"
+        "y" "yr" "yrs" "year" "years"
     )
 }
 
@@ -193,188 +160,71 @@ fn is_datetime_word_ci(w: &str) -> bool {
     if !(b0.is_ascii_alphabetic() || b0 == b'\'') {
         return false;
     }
-    let Some(low) = stack_lower_16(w) else {
+    let Some(low) = stack_lower::<16>(w) else {
         return false;
     };
-    matches!(
-        low.as_str(),
-        "now"
-            | "time"
-            | "today"
-            | "tomorrow"
-            | "yesterday"
-            | "unix"
-            | "timestamp"
-            | "iso"
-            | "timespan"
-            | "mixed"
-            | "duration"
-            | "human"
-            | "week"
-            | "weeks"
-            | "wk"
-            | "wks"
-            | "day"
-            | "days"
-            | "d"
-            | "hour"
-            | "hours"
-            | "hr"
-            | "hrs"
-            | "h"
-            | "minute"
-            | "minutes"
-            | "min"
-            | "mins"
-            | "second"
-            | "seconds"
-            | "sec"
-            | "secs"
-            | "s"
-            | "month"
-            | "months"
-            | "mo"
-            | "mos"
-            | "year"
-            | "years"
-            | "yr"
-            | "yrs"
-            | "y"
-            | "workday"
-            | "workdays"
-            | "workhours"
-            | "business"
-            | "weekday"
-            | "weekdays"
-            | "moon"
-            | "lunar"
-            | "leap"
-            | "q1"
-            | "q2"
-            | "q3"
-            | "q4"
-            | "until"
-            | "till"
-            | "til"
-            | "'til"
-            | "before"
-            | "since"
-            | "between"
-            | "ago"
-            | "from"
-            | "when"
-            | "next"
-            | "last"
-            | "this"
-            | "mon"
-            | "monday"
-            | "tue"
-            | "tues"
-            | "tuesday"
-            | "wed"
-            | "weds"
-            | "wednesday"
-            | "thu"
-            | "thur"
-            | "thurs"
-            | "thursday"
-            | "fri"
-            | "friday"
-            | "sat"
-            | "saturday"
-            | "sun"
-            | "sunday"
-            | "jan"
-            | "january"
-            | "feb"
-            | "february"
-            | "mar"
-            | "march"
-            | "apr"
-            | "april"
-            | "may"
-            | "jun"
-            | "june"
-            | "jul"
-            | "july"
-            | "aug"
-            | "august"
-            | "sep"
-            | "sept"
-            | "september"
-            | "oct"
-            | "october"
-            | "nov"
-            | "november"
-            | "dec"
-            | "december"
-            | "christmas"
-            | "xmas"
-            | "thanksgiving"
-            | "easter"
-            | "halloween"
-            | "valentine"
-            | "valentines"
-            | "nye"
-            | "independence"
-            | "patricks"
-            | "fools"
+    matches_words!(
+        low.as_str();
+        "now" "time" "today" "tomorrow" "yesterday"
+        "unix" "timestamp" "iso" "timespan" "mixed" "duration" "human"
+        "week" "weeks" "wk" "wks" "day" "days" "d"
+        "hour" "hours" "hr" "hrs" "h"
+        "minute" "minutes" "min" "mins"
+        "second" "seconds" "sec" "secs" "s"
+        "month" "months" "mo" "mos"
+        "year" "years" "yr" "yrs" "y"
+        "workday" "workdays" "workhours" "business" "weekday" "weekdays"
+        "moon" "lunar" "leap" "q1" "q2" "q3" "q4"
+        "until" "till" "til" "'til" "before" "since" "between" "ago" "from"
+        "when" "next" "last" "this"
+        "mon" "monday" "tue" "tues" "tuesday" "wed" "weds" "wednesday"
+        "thu" "thur" "thurs" "thursday" "fri" "friday" "sat" "saturday" "sun" "sunday"
+        "jan" "january" "feb" "february" "mar" "march" "apr" "april" "may"
+        "jun" "june" "jul" "july" "aug" "august" "sep" "sept" "september"
+        "oct" "october" "nov" "november" "dec" "december"
+        "christmas" "xmas" "thanksgiving" "easter" "halloween"
+        "valentine" "valentines" "nye" "independence" "patricks" "fools"
     )
 }
 
-struct StackStr16 {
-    buf: [u8; 16],
-    len: usize,
+fn time_secs(t: Time) -> i64 {
+    t.hour() as i64 * 3600 + t.minute() as i64 * 60 + t.second() as i64
 }
 
-impl StackStr16 {
-    #[inline]
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+fn clock_diff_ge(from: Time, to: Time) -> i64 {
+    let (s1, s2) = (time_secs(from), time_secs(to));
+    if s2 >= s1 {
+        s2 - s1
+    } else {
+        86_400 - s1 + s2
     }
 }
 
-#[inline]
-fn stack_lower_16(s: &str) -> Option<StackStr16> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 16 {
-        return None;
+fn weekday_step(from: Weekday, to: Weekday, forward: bool, nonzero_if_same: bool) -> i64 {
+    let cur = from.to_monday_zero_offset() as i64;
+    let tgt = to.to_monday_zero_offset() as i64;
+    let d = if forward {
+        (tgt - cur).rem_euclid(7)
+    } else {
+        (cur - tgt).rem_euclid(7)
+    };
+    let mag = if d == 0 && nonzero_if_same { 7 } else { d };
+    if forward {
+        mag
+    } else {
+        -mag
     }
-    let mut buf = [0u8; 16];
-    for (i, &b) in bytes.iter().enumerate() {
-        if b >= 0x80 {
-            return None;
-        }
-        buf[i] = b.to_ascii_lowercase();
-    }
-    Some(StackStr16 {
-        buf,
-        len: bytes.len(),
-    })
 }
 
-fn span_days(n: i64) -> Option<Span> {
-    Span::new().try_days(n).ok()
+fn month_bounds(year: i16, month: i8) -> Option<(Date, Date)> {
+    let first = Date::new(year, month, 1).ok()?;
+    let last = Date::new(year, month, first.days_in_month()).ok()?;
+    Some((first, last))
 }
 
-fn span_months(n: i64) -> Option<Span> {
-    Span::new().try_months(n).ok()
-}
-
-fn span_years(n: i64) -> Option<Span> {
-    Span::new().try_years(n).ok()
-}
-
-fn span_hours(n: i64) -> Option<Span> {
-    Span::new().try_hours(n).ok()
-}
-
-fn span_minutes(n: i64) -> Option<Span> {
-    Span::new().try_minutes(n).ok()
-}
-
-fn span_seconds(n: i64) -> Option<Span> {
-    Span::new().try_seconds(n).ok()
+fn grouped_plural(n: i64, singular: &str, plural_word: &str) -> String {
+    let word = if n.abs() == 1 { singular } else { plural_word };
+    format!("{} {word}", Formatter::grouped(&n.to_string()))
 }
 
 fn eval_named_moment(
@@ -386,48 +236,51 @@ fn eval_named_moment(
     match lower {
         "now" | "time" => {
             let text = format_time(local.time(), ctx.use_24h_clock);
-            Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            Some(CalcResult::unchained_badges(
+                raw,
                 "Now",
                 "Your time",
                 Payload::text(&text),
-            )))
+            ))
         }
         "today" => Some(date_card(raw, "Today", local.date())),
         "tomorrow" => Some(date_card(raw, "Tomorrow", local.date().tomorrow().ok()?)),
         "yesterday" => Some(date_card(raw, "Yesterday", local.date().yesterday().ok()?)),
         "end of month" | "end of this month" => {
             let d = local.date();
-            let last = Date::new(d.year(), d.month(), d.days_in_month()).ok()?;
-            Some(date_card(raw, "End of Month", last))
+            Some(date_card(
+                raw,
+                "End of Month",
+                month_bounds(d.year(), d.month())?.1,
+            ))
         }
         "end of year" | "end of this year" => {
             let last = Date::new(local.date().year(), 12, 31).ok()?;
             Some(date_card(raw, "End of Year", last))
         }
         "start of next month" | "next month" => {
-            let next = local.date().checked_add(span_months(1)?).ok()?;
+            let next = local.date().checked_add(span!(try_months, 1)?).ok()?;
             let first = Date::new(next.year(), next.month(), 1).ok()?;
             Some(date_card(raw, "Next Month", first))
         }
         "now as unix" | "now to unix" | "now in unix" | "unix now" | "timestamp now"
         | "unix timestamp" | "today as unix" | "today to unix" => {
             let secs = ctx.now_utc.as_second().to_string();
-            Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            Some(CalcResult::unchained_badges(
+                raw,
                 "Now",
                 "Unix Timestamp",
                 Payload::text(&secs),
-            )))
+            ))
         }
         "now as iso" | "now to iso" | "now in iso" | "iso now" => {
             let iso = local.timestamp().to_string();
-            Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            Some(CalcResult::unchained_badges(
+                raw,
                 "Now",
                 "ISO 8601",
                 Payload::text(&iso),
-            )))
+            ))
         }
         _ => None,
     }
@@ -457,12 +310,12 @@ fn eval_iso8601(raw: &str, ctx: &CalcContext) -> Option<CalcResult> {
         oh,
         om
     );
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         "ISO 8601",
         "Local Time",
         Payload::text(&display),
-    )))
+    ))
 }
 
 fn eval_unix_timestamp(lower: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResult> {
@@ -472,12 +325,12 @@ fn eval_unix_timestamp(lower: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
         if let (Some(t1), Some(t2)) = (parse_unix_secs(a.trim()), parse_unix_secs(b.trim())) {
             let diff = (t2 - t1).abs();
             let text = format_timespan_seconds(diff as f64);
-            return Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            return Some(CalcResult::unchained_badges(
+                raw,
                 "Unix Range",
                 "Duration",
                 Payload::text(&text),
-            )));
+            ));
         }
     }
 
@@ -499,12 +352,12 @@ fn eval_unix_timestamp(lower: &str, raw: &str, ctx: &CalcContext) -> Option<Calc
         format_date_full(zoned.date()),
         format_time(zoned.time(), ctx.use_24h_clock)
     );
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         "Unix Timestamp",
         weekday_name(zoned.date().weekday()),
         Payload::text(&text),
-    )))
+    ))
 }
 
 fn parse_unix_secs(s: &str) -> Option<i64> {
@@ -524,22 +377,17 @@ fn eval_clock_span(lower: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResu
     let (lhs, rhs) = body.split_once(" to ").or_else(|| body.split_once(" - "))?;
     let t1 = parse_clock_time(lhs.trim())?;
     let t2 = parse_clock_time(rhs.trim())?;
-    let s1 = t1.hour() as i64 * 3600 + t1.minute() as i64 * 60 + t1.second() as i64;
-    let s2 = t2.hour() as i64 * 3600 + t2.minute() as i64 * 60 + t2.second() as i64;
-    let diff = if s2 > s1 {
-        s2 - s1
-    } else {
-        24 * 3600 - s1 + s2
-    };
+    let (s1, s2) = (time_secs(t1), time_secs(t2));
+    let diff = if s2 > s1 { s2 - s1 } else { 86_400 - s1 + s2 };
     let text = format_timespan_seconds(diff as f64);
     let left_pill = format_time_pill(t1, ctx.use_24h_clock);
     let right_pill = format_time_pill(t2, ctx.use_24h_clock);
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         &left_pill,
         &right_pill,
         Payload::text(&text),
-    )))
+    ))
 }
 
 fn eval_clock_math(lower: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResult> {
@@ -550,23 +398,23 @@ fn eval_clock_math(lower: &str, raw: &str, ctx: &CalcContext) -> Option<CalcResu
         return None;
     }
     let delta_f = (amount * unit_secs).round();
-    if !delta_f.is_finite() || delta_f.abs() > 9_007_199_254_740_992.0 {
+    if !delta_f.is_finite() || delta_f.abs() > MAX_EXACT_INTEGER {
         return None;
     }
-    let base_secs = base.hour() as i64 * 3600 + base.minute() as i64 * 60 + base.second() as i64;
+    let base_secs = time_secs(base);
     let delta = (delta_f as i64).checked_mul(sign)?;
-    let wrapped = base_secs.checked_add(delta)?.rem_euclid(24 * 3600);
+    let wrapped = base_secs.checked_add(delta)?.rem_euclid(86_400);
     let h = (wrapped / 3600) as i8;
     let m = ((wrapped % 3600) / 60) as i8;
     let s = (wrapped % 60) as i8;
     let result = Time::new(h, m, s, 0).ok()?;
     let text = format_time(result, ctx.use_24h_clock);
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    Some(CalcResult::unchained_badges(
+        raw,
         "Time",
         "Clock",
         Payload::text(&text),
-    )))
+    ))
 }
 
 fn parse_clock_offset(s: &str) -> Option<(f64, f64)> {
@@ -577,12 +425,12 @@ fn parse_clock_offset(s: &str) -> Option<(f64, f64)> {
             if let Ok(v) = num.parse::<f64>() {
                 return Some((v, 3600.0));
             }
-            let (v, u) = split_attached_number_unit(num)?;
-            Some((v, time_unit_seconds(u)?))
+            let (v, u) = split_attached_qty(num, false)?;
+            Some((v, time_unit_seconds(u, true)?))
         }
         [num, unit] => {
             let v = num.parse::<f64>().ok()?;
-            Some((v, time_unit_seconds(unit)?))
+            Some((v, time_unit_seconds(unit, true)?))
         }
         _ => None,
     }
@@ -602,12 +450,12 @@ fn eval_timespan_phrase(lower: &str, raw: &str) -> Option<CalcResult> {
             if matches!(rhs, "timespan" | "mixed" | "duration" | "human") {
                 let secs = parse_duration_seconds(lhs.trim())?;
                 let text = format_timespan_seconds(secs);
-                return Some(unchained(CalcResult::with_badges(
-                    raw.to_string(),
+                return Some(CalcResult::unchained_badges(
+                    raw,
                     "Duration",
                     "Timespan",
                     Payload::text(&text),
-                )));
+                ));
             }
         }
     }
@@ -621,12 +469,12 @@ fn eval_week_query(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResult> 
     ) {
         let iso = local.date().iso_week_date();
         let text = format!("Week {}, {}", iso.week(), iso.year());
-        return Some(unchained(CalcResult::with_badges(
-            raw.to_string(),
+        return Some(CalcResult::unchained_badges(
+            raw,
             "Calendar",
             "ISO Week",
             Payload::text(&text),
-        )));
+        ));
     }
 
     if let Some(rest) = lower.strip_prefix("week ") {
@@ -642,12 +490,12 @@ fn eval_week_query(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResult> 
         let mon = ISOWeekDate::new(year, week, Weekday::Monday).ok()?.date();
         let sun = ISOWeekDate::new(year, week, Weekday::Sunday).ok()?.date();
         let text = format_week_range(mon, sun);
-        return Some(unchained(CalcResult::with_badges(
-            raw.to_string(),
+        return Some(CalcResult::unchained_badges(
+            raw,
             "ISO Week",
             &format!("Week {week}"),
             Payload::text(&text),
-        )));
+        ));
     }
     None
 }
@@ -669,24 +517,24 @@ fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResu
     // `day of year` / `day of the year`
     if matches!(lower, "day of year" | "day of the year") {
         let doy = today.day_of_year();
-        return Some(unchained(CalcResult::with_badges(
-            raw.to_string(),
+        return Some(CalcResult::unchained_badges(
+            raw,
             "Calendar",
             "Day of Year",
             Payload::number(doy as f64),
-        )));
+        ));
     }
 
     // `moon phase` / `current moon phase` / `lunar phase`
     if matches!(lower, "moon phase" | "current moon phase" | "lunar phase") {
         let (phase_name, illum_pct) = moon_phase_for_timestamp(local.timestamp());
         let badge = format!("Moon ({illum_pct}% lit)");
-        return Some(unchained(CalcResult::with_badges(
-            raw.to_string(),
+        return Some(CalcResult::unchained_badges(
+            raw,
             "Astronomy",
             &badge,
             Payload::text(phase_name),
-        )));
+        ));
     }
 
     // `is 2028 a leap year` / `is 2028 leap year`
@@ -697,30 +545,29 @@ fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResu
         {
             let year = year_str.trim().parse::<i16>().ok()?;
             let is_leap = Date::new(year, 1, 1).ok()?.in_leap_year();
-            return Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            return Some(CalcResult::unchained_badges(
+                raw,
                 "Calendar",
                 "Boolean",
                 Payload::text(if is_leap { "true" } else { "false" }),
-            )));
+            ));
         }
     }
 
     // `hours left in today` / `hours left today`
     if matches!(lower, "hours left in today" | "hours left today") {
-        let t = local.time();
-        let secs_elapsed = t.hour() as f64 * 3600.0 + t.minute() as f64 * 60.0 + t.second() as f64;
+        let secs_elapsed = time_secs(local.time()) as f64;
         let rem_hours = ((86_400.0 - secs_elapsed) / 3600.0).max(0.0);
         let text = format!(
             "{} hours",
             Formatter::display((rem_hours * 100.0).round() / 100.0)
         );
-        return Some(unchained(CalcResult::with_badges(
-            raw.to_string(),
+        return Some(CalcResult::unchained_badges(
+            raw,
             "Today",
             "Remaining",
             Payload::text(&text),
-        )));
+        ));
     }
 
     // `days left in this month/year/week/quarter` and `workdays left in ...`
@@ -732,16 +579,15 @@ fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResu
         if let Some(period) = lower.strip_prefix(prefix) {
             let period = period.trim().strip_prefix("this ").unwrap_or(period.trim());
             let end = match period {
-                "month" => Date::new(today.year(), today.month(), today.days_in_month()).ok()?,
+                "month" => month_bounds(today.year(), today.month())?.1,
                 "year" => Date::new(today.year(), 12, 31).ok()?,
                 "week" => {
                     let offset = 7 - today.weekday().to_monday_one_offset() as i64;
-                    today.checked_add(span_days(offset)?).ok()?
+                    today.checked_add(span!(try_days, offset)?).ok()?
                 }
                 "quarter" => {
                     let q_end_month = ((today.month() - 1) / 3 + 1) * 3;
-                    let d = Date::new(today.year(), q_end_month, 1).ok()?;
-                    Date::new(today.year(), q_end_month, d.days_in_month()).ok()?
+                    month_bounds(today.year(), q_end_month)?.1
                 }
                 _ => return None,
             };
@@ -750,24 +596,17 @@ fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResu
             } else {
                 today.until(end).ok()?.get_days() as i64
             };
-            let unit = if workdays_only {
-                if count == 1 {
-                    "workday"
-                } else {
-                    "workdays"
-                }
-            } else if count == 1 {
-                "day"
+            let text = if workdays_only {
+                grouped_plural(count, "workday", "workdays")
             } else {
-                "days"
+                grouped_plural(count, "day", "days")
             };
-            let text = format!("{} {unit}", Formatter::grouped(&count.to_string()));
-            return Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            return Some(CalcResult::unchained_badges(
+                raw,
                 "Remaining",
                 if workdays_only { "Workdays" } else { "Days" },
                 Payload::text(&text),
-            )));
+            ));
         }
     }
 
@@ -788,10 +627,7 @@ fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResu
                     } else if let Ok(year) = y.parse::<i16>() {
                         (Date::new(year, 1, 1).ok()?, Date::new(year, 12, 31).ok()?)
                     } else {
-                        let month = parse_month(y)?;
-                        let first = Date::new(today.year(), month, 1).ok()?;
-                        let last = Date::new(today.year(), month, first.days_in_month()).ok()?;
-                        (first, last)
+                        month_bounds(today.year(), parse_month(y)?)?
                     }
                 }
                 [m, y] => {
@@ -799,10 +635,7 @@ fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResu
                     if let Some(q) = parse_quarter(m) {
                         quarter_bounds(year, q)?
                     } else {
-                        let month = parse_month(m)?;
-                        let first = Date::new(year, month, 1).ok()?;
-                        let last = Date::new(year, month, first.days_in_month()).ok()?;
-                        (first, last)
+                        month_bounds(year, parse_month(m)?)?
                     }
                 }
                 _ => return None,
@@ -822,12 +655,12 @@ fn eval_calendar_facts(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResu
                 }
             };
             let text = format!("{} {unit}", Formatter::grouped(&count.to_string()));
-            return Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            return Some(CalcResult::unchained_badges(
+                raw,
                 "Calendar",
                 badge,
                 Payload::text(&text),
-            )));
+            ));
         }
     }
 
@@ -868,11 +701,7 @@ fn eval_date_distance(
                     if let (Some(t1), Some(t2)) =
                         (parse_clock_time(a.trim()), parse_clock_time(b.trim()))
                     {
-                        let s1 =
-                            t1.hour() as i64 * 3600 + t1.minute() as i64 * 60 + t1.second() as i64;
-                        let s2 =
-                            t2.hour() as i64 * 3600 + t2.minute() as i64 * 60 + t2.second() as i64;
-                        let diff_secs = if s2 >= s1 { s2 - s1 } else { 86_400 - s1 + s2 };
+                        let diff_secs = clock_diff_ge(t1, t2);
                         let lp = format_time_pill(t1, ctx.use_24h_clock);
                         let rp = format_time_pill(t2, ctx.use_24h_clock);
                         return Some(format_exact_span_card(raw, diff_secs, unit, &lp, &rp));
@@ -895,11 +724,7 @@ fn eval_date_distance(
         // Clock-time target (`hours till 6pm`, `minutes until 11:30pm`, `time till 5pm`).
         if let Some(clock) = parse_clock_time(target_str) {
             let now_t = local.time();
-            let s1 =
-                now_t.hour() as i64 * 3600 + now_t.minute() as i64 * 60 + now_t.second() as i64;
-            let s2 =
-                clock.hour() as i64 * 3600 + clock.minute() as i64 * 60 + clock.second() as i64;
-            let diff_secs = if s2 >= s1 { s2 - s1 } else { 86_400 - s1 + s2 };
+            let diff_secs = clock_diff_ge(now_t, clock);
             let lp = format_time_pill(now_t, ctx.use_24h_clock);
             let rp = format_time_pill(clock, ctx.use_24h_clock);
             return Some(format_exact_span_card(raw, diff_secs, unit, &lp, &rp));
@@ -910,9 +735,7 @@ fn eval_date_distance(
             // Exact wall-clock duration from local `now` to midnight `12:00 am` on `target`
             // (e.g. at 3:47 pm on Nov 25, `hours till 27 nov` = 32.2075 hours, pills `3:47 pm` -> `12:00 am`).
             let diff_secs = if local.time_zone().to_fixed_offset().is_ok() {
-                let elapsed_today = local.time().hour() as i64 * 3600
-                    + local.time().minute() as i64 * 60
-                    + local.time().second() as i64;
+                let elapsed_today = time_secs(local.time());
                 let mut target_date = target;
                 let mut days = today.until(target_date).ok()?.get_days() as i64;
                 if days * 86_400 < elapsed_today {
@@ -955,11 +778,7 @@ fn eval_date_distance(
         let unit = parse_dist_unit(lhs_unit.trim())?;
         if let Some(clock) = parse_clock_time(target_str.trim()) {
             let now_t = local.time();
-            let s1 =
-                clock.hour() as i64 * 3600 + clock.minute() as i64 * 60 + clock.second() as i64;
-            let s2 =
-                now_t.hour() as i64 * 3600 + now_t.minute() as i64 * 60 + now_t.second() as i64;
-            let diff_secs = if s2 >= s1 { s2 - s1 } else { 86_400 - s1 + s2 };
+            let diff_secs = clock_diff_ge(clock, now_t);
             let lp = format_time_pill(clock, ctx.use_24h_clock);
             let rp = format_time_pill(now_t, ctx.use_24h_clock);
             return Some(format_exact_span_card(raw, diff_secs, unit, &lp, &rp));
@@ -1018,7 +837,7 @@ fn split_countdown_clause(lower: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_dist_unit(s: &str) -> Option<DistUnit> {
-    Some(match s {
+    match_map!(s;
         "day" | "days" => DistUnit::Days,
         "how long" | "time" | "time left" => DistUnit::Duration,
         "week" | "weeks" => DistUnit::Weeks,
@@ -1028,8 +847,7 @@ fn parse_dist_unit(s: &str) -> Option<DistUnit> {
         "hour" | "hours" | "hr" | "hrs" => DistUnit::Hours,
         "minute" | "minutes" | "min" | "mins" => DistUnit::Minutes,
         "second" | "seconds" | "sec" | "secs" => DistUnit::Seconds,
-        _ => return None,
-    })
+    )
 }
 
 fn format_exact_span_card(
@@ -1056,22 +874,10 @@ fn format_exact_span_card(
             };
             format!("{formatted} {label}")
         }
-        DistUnit::Seconds => {
-            let label = if diff_secs.abs() == 1 {
-                "second"
-            } else {
-                "seconds"
-            };
-            format!("{} {label}", Formatter::grouped(&diff_secs.to_string()))
-        }
+        DistUnit::Seconds => grouped_plural(diff_secs, "second", "seconds"),
         _ => format_timespan_seconds(diff_secs as f64),
     };
-    unchained(CalcResult::with_badges(
-        raw.to_string(),
-        left_pill,
-        right_pill,
-        Payload::text(&display),
-    ))
+    CalcResult::unchained_badges(raw, left_pill, right_pill, Payload::text(&display))
 }
 
 #[derive(Clone, Copy)]
@@ -1105,11 +911,7 @@ fn format_distance_card(
 ) -> CalcResult {
     let days = start.until(end).map(|s| s.get_days() as i64).unwrap_or(0);
     let display = match unit {
-        DistUnit::Days => format!(
-            "{} {}",
-            Formatter::grouped(&days.to_string()),
-            if days.abs() == 1 { "day" } else { "days" }
-        ),
+        DistUnit::Days => grouped_plural(days, "day", "days"),
         DistUnit::Weeks => {
             let w = days as f64 / 7.0;
             format!("{} weeks", format_decimal_4(w))
@@ -1128,11 +930,7 @@ fn format_distance_card(
             } else {
                 -count_workdays_exclusive_start(end, start)
             };
-            format!(
-                "{} {}",
-                Formatter::grouped(&wd.to_string()),
-                if wd.abs() == 1 { "workday" } else { "workdays" }
-            )
+            grouped_plural(wd, "workday", "workdays")
         }
         DistUnit::Hours => {
             let h = days * 24;
@@ -1150,12 +948,7 @@ fn format_distance_card(
     };
     let left_pill = format_date_pill(start, today);
     let right_pill = format_date_pill(end, today);
-    unchained(CalcResult::with_badges(
-        raw.to_string(),
-        &left_pill,
-        &right_pill,
-        Payload::text(&display),
-    ))
+    CalcResult::unchained_badges(raw, &left_pill, &right_pill, Payload::text(&display))
 }
 
 /// Format a number rounded to up to 4 decimal places with trailing zeros trimmed
@@ -1251,37 +1044,25 @@ fn eval_weekday_query(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResul
         if let Some(rest) = lower.strip_prefix(prefix) {
             let date = parse_date_expr(rest.trim(), today, Bias::Nearest)?;
             let name = weekday_name(date.weekday());
-            return Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            return Some(CalcResult::unchained_badges(
+                raw,
                 &format_date_full(date),
                 "Weekday",
                 Payload::text(name),
-            )));
+            ));
         }
     }
 
     // `next friday`, `last monday`, `this wednesday`
     if let Some((kw, wd_str)) = lower.split_once(' ') {
         if let Some(target_wd) = parse_weekday(wd_str.trim()) {
-            let cur = today.weekday().to_monday_zero_offset() as i64;
-            let tgt = target_wd.to_monday_zero_offset() as i64;
             let delta = match kw {
-                "next" => {
-                    let d = (tgt - cur).rem_euclid(7);
-                    if d == 0 {
-                        7
-                    } else {
-                        d
-                    }
-                }
-                "last" => {
-                    let d = (cur - tgt).rem_euclid(7);
-                    -(if d == 0 { 7 } else { d })
-                }
-                "this" => (tgt - cur).rem_euclid(7),
+                "next" => weekday_step(today.weekday(), target_wd, true, true),
+                "last" => weekday_step(today.weekday(), target_wd, false, true),
+                "this" => weekday_step(today.weekday(), target_wd, true, false),
                 _ => return None,
             };
-            let date = today.checked_add(span_days(delta)?).ok()?;
+            let date = today.checked_add(span!(try_days, delta)?).ok()?;
             return Some(date_card(raw, "Date", date));
         }
     }
@@ -1292,38 +1073,20 @@ fn eval_weekday_query(lower: &str, raw: &str, local: &Zoned) -> Option<CalcResul
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() == 2 && matches!(parts[1], "week" | "weeks" | "wk" | "wks") {
                 let n = parts[0].parse::<i64>().ok()?;
-                // Anchor on the start (Monday) of the current ISO week, advance `n` weeks,
-                // and land on `target_wd`. If `today` is Sunday (end of ISO week) and user
-                // asks `monday in 3 weeks`, Monday of the ISO week 3 weeks from Monday-start
-                // matches Raycast's calendar week (Sun Nov 22 -> Mon Dec 14 = +22 days = 3w + 1d).
-                let cur_offset = today.weekday().to_monday_zero_offset() as i64;
-                let tgt_offset = target_wd.to_monday_zero_offset() as i64;
-                let next_occ = {
-                    let d = (tgt_offset - cur_offset).rem_euclid(7);
-                    if d == 0 {
-                        7
-                    } else {
-                        d
-                    }
-                };
-                let weeks_days = n.checked_mul(7)?;
-                let delta = if tgt_offset <= cur_offset {
-                    next_occ.checked_add(weeks_days)?
-                } else {
-                    (tgt_offset - cur_offset).checked_add(weeks_days)?
-                };
-                let date = today.checked_add(span_days(delta)?).ok()?;
+                let delta = weekday_step(today.weekday(), target_wd, true, true)
+                    .checked_add(n.checked_mul(7)?)?;
+                let date = today.checked_add(span!(try_days, delta)?).ok()?;
                 let text = format!(
                     "{}, {}",
                     weekday_name(date.weekday()),
                     format_date_full(date)
                 );
-                return Some(unchained(CalcResult::with_badges(
-                    raw.to_string(),
+                return Some(CalcResult::unchained_badges(
+                    raw,
                     "Date",
                     weekday_name(date.weekday()),
                     Payload::text(&text),
-                )));
+                ));
             }
         }
     }
@@ -1376,9 +1139,9 @@ fn apply_relative(
     match unit {
         RelUnit::Seconds | RelUnit::Minutes | RelUnit::Hours => {
             let shifted = match unit {
-                RelUnit::Seconds => local.checked_add(span_seconds(n)?).ok()?,
-                RelUnit::Minutes => local.checked_add(span_minutes(n)?).ok()?,
-                RelUnit::Hours => local.checked_add(span_hours(n)?).ok()?,
+                RelUnit::Seconds => local.checked_add(span!(try_seconds, n)?).ok()?,
+                RelUnit::Minutes => local.checked_add(span!(try_minutes, n)?).ok()?,
+                RelUnit::Hours => local.checked_add(span!(try_hours, n)?).ok()?,
                 _ => return None,
             };
             let text = if shifted.date() == local.date() {
@@ -1394,12 +1157,12 @@ fn apply_relative(
                 "Today, {}",
                 format_time_pill(local.time(), ctx.use_24h_clock)
             );
-            Some(unchained(CalcResult::with_badges(
-                raw.to_string(),
+            Some(CalcResult::unchained_badges(
+                raw,
                 &left_pill,
                 weekday_name(shifted.date().weekday()),
                 Payload::text(&text),
-            )))
+            ))
         }
         _ => {
             let date = add_date_unit(local.date(), n, unit)?;
@@ -1423,35 +1186,27 @@ fn eval_date_subtraction(lower: &str, raw: &str, local: &Zoned) -> Option<CalcRe
     let d1 = parse_date_expr(l, today, Bias::Nearest)?;
     let d2 = parse_date_expr(r, today, Bias::Nearest)?;
     let days = d2.until(d1).ok()?.get_days() as i64;
-    let display = format!(
-        "{} {}",
-        Formatter::grouped(&days.to_string()),
-        if days.abs() == 1 { "day" } else { "days" }
-    );
-    Some(unchained(CalcResult::with_badges(
-        raw.to_string(),
+    let display = grouped_plural(days, "day", "days");
+    Some(CalcResult::unchained_badges(
+        raw,
         "Date Difference",
         "Days",
         Payload::text(&display),
-    )))
+    ))
 }
 
 fn parse_quarter(s: &str) -> Option<i8> {
-    match s {
-        "q1" => Some(1),
-        "q2" => Some(2),
-        "q3" => Some(3),
-        "q4" => Some(4),
-        _ => None,
-    }
+    match_map!(s;
+        "q1" => 1,
+        "q2" => 2,
+        "q3" => 3,
+        "q4" => 4,
+    )
 }
 
 fn quarter_bounds(year: i16, quarter: i8) -> Option<(Date, Date)> {
-    let start_month = (quarter - 1) * 3 + 1;
-    let end_month = quarter * 3;
-    let start = Date::new(year, start_month, 1).ok()?;
-    let end_first = Date::new(year, end_month, 1).ok()?;
-    let end = Date::new(year, end_month, end_first.days_in_month()).ok()?;
+    let start = Date::new(year, (quarter - 1) * 3 + 1, 1).ok()?;
+    let (_, end) = month_bounds(year, quarter * 3)?;
     Some((start, end))
 }
 
@@ -1542,8 +1297,8 @@ fn parse_span_qty(s: &str) -> Option<(i64, RelUnit)> {
             Some((num.parse::<i64>().ok()?, RelUnit::Workdays))
         }
         [attached] => {
-            let (v, u) = split_attached_number_unit(attached)?;
-            if !v.is_finite() || v.fract() != 0.0 || v.abs() > 9_007_199_254_740_992.0 {
+            let (v, u) = split_attached_qty(attached, false)?;
+            if !v.is_finite() || v.fract() != 0.0 || v.abs() > MAX_EXACT_INTEGER {
                 return None;
             }
             Some((v as i64, parse_rel_unit(u)?))
@@ -1553,7 +1308,7 @@ fn parse_span_qty(s: &str) -> Option<(i64, RelUnit)> {
 }
 
 fn parse_rel_unit(u: &str) -> Option<RelUnit> {
-    Some(match u {
+    match_map!(u;
         "s" | "sec" | "secs" | "second" | "seconds" => RelUnit::Seconds,
         "min" | "mins" | "minute" | "minutes" => RelUnit::Minutes,
         "h" | "hr" | "hrs" | "hour" | "hours" => RelUnit::Hours,
@@ -1562,19 +1317,18 @@ fn parse_rel_unit(u: &str) -> Option<RelUnit> {
         "w" | "wk" | "wks" | "week" | "weeks" => RelUnit::Weeks,
         "mo" | "mos" | "month" | "months" => RelUnit::Months,
         "y" | "yr" | "yrs" | "year" | "years" => RelUnit::Years,
-        _ => return None,
-    })
+    )
 }
 
 fn add_date_unit(base: Date, n: i64, unit: RelUnit) -> Option<Date> {
     match unit {
-        RelUnit::Days => base.checked_add(span_days(n)?).ok(),
+        RelUnit::Days => base.checked_add(span!(try_days, n)?).ok(),
         RelUnit::Weeks => {
             let days = n.checked_mul(7)?;
-            base.checked_add(span_days(days)?).ok()
+            base.checked_add(span!(try_days, days)?).ok()
         }
-        RelUnit::Months => base.checked_add(span_months(n)?).ok(),
-        RelUnit::Years => base.checked_add(span_years(n)?).ok(),
+        RelUnit::Months => base.checked_add(span!(try_months, n)?).ok(),
+        RelUnit::Years => base.checked_add(span!(try_years, n)?).ok(),
         RelUnit::Workdays => add_workdays(base, n),
         _ => None,
     }
@@ -1603,7 +1357,7 @@ fn add_workdays(mut date: Date, n: i64) -> Option<Date> {
         }
     }
     let week_days = weeks.checked_mul(7)?;
-    date.checked_add(span_days(week_days)?).ok()
+    date.checked_add(span!(try_days, week_days)?).ok()
 }
 
 fn is_workday(date: Date) -> bool {
@@ -1618,7 +1372,7 @@ fn count_workdays_inclusive(start: Date, end: Date) -> i64 {
     let full_weeks = total_days / 7;
     let rem = total_days % 7;
     let mut count = full_weeks * 5;
-    let mut cur = span_days(full_weeks * 7)
+    let mut cur = span!(try_days, full_weeks * 7)
         .and_then(|s| start.checked_add(s).ok())
         .unwrap_or(end);
     for _ in 0..rem {
@@ -1677,23 +1431,13 @@ fn parse_date_expr(input: &str, today: Date, bias: Bias) -> Option<Date> {
 
     // Bare weekday (`days till friday`, `days since monday`).
     if let Some(target_wd) = parse_weekday(s) {
-        let cur = today.weekday().to_monday_zero_offset() as i64;
-        let tgt = target_wd.to_monday_zero_offset() as i64;
-        let delta = match bias {
-            Bias::Future | Bias::Nearest => {
-                let d = (tgt - cur).rem_euclid(7);
-                if d == 0 {
-                    7
-                } else {
-                    d
-                }
-            }
-            Bias::Past => {
-                let d = (cur - tgt).rem_euclid(7);
-                -(if d == 0 { 7 } else { d })
-            }
-        };
-        return today.checked_add(span_days(delta)?).ok();
+        let delta = weekday_step(
+            today.weekday(),
+            target_wd,
+            !matches!(bias, Bias::Past),
+            true,
+        );
+        return today.checked_add(span!(try_days, delta)?).ok();
     }
 
     // Bare month name (only used in `days until december` / `days since march`).
@@ -1822,18 +1566,20 @@ fn holiday_date(name: &str, year: i16) -> Option<Date> {
     } else {
         name
     };
+    if let Some((m, d)) = match_map!(norm;
+        "new year" | "new years" | "new years day" => (1, 1),
+        "valentine" | "valentines" | "valentines day" => (2, 14),
+        "st patricks" | "st patricks day" | "saint patricks day" => (3, 17),
+        "april fools" | "april fools day" => (4, 1),
+        "independence day" | "4th of july" | "july 4th" | "fourth of july" => (7, 4),
+        "halloween" => (10, 31),
+        "christmas eve" | "xmas eve" => (12, 24),
+        "christmas" | "christmas day" | "xmas" => (12, 25),
+        "new years eve" | "nye" => (12, 31),
+    ) {
+        return Date::new(year, m, d).ok();
+    }
     match norm {
-        "new year" | "new years" | "new years day" => Date::new(year, 1, 1).ok(),
-        "valentine" | "valentines" | "valentines day" => Date::new(year, 2, 14).ok(),
-        "st patricks" | "st patricks day" | "saint patricks day" => Date::new(year, 3, 17).ok(),
-        "april fools" | "april fools day" => Date::new(year, 4, 1).ok(),
-        "independence day" | "4th of july" | "july 4th" | "fourth of july" => {
-            Date::new(year, 7, 4).ok()
-        }
-        "halloween" => Date::new(year, 10, 31).ok(),
-        "christmas eve" | "xmas eve" => Date::new(year, 12, 24).ok(),
-        "christmas" | "christmas day" | "xmas" => Date::new(year, 12, 25).ok(),
-        "new years eve" | "nye" => Date::new(year, 12, 31).ok(),
         "thanksgiving" => {
             // 4th Thursday of November.
             let nov1 = Date::new(year, 11, 1).ok()?;
@@ -1979,12 +1725,12 @@ pub(crate) fn format_timespan_seconds(total_secs: f64) -> String {
 
 fn date_card(raw: &str, source: &str, date: Date) -> CalcResult {
     let text = format_date_full(date);
-    unchained(CalcResult::with_badges(
-        raw.to_string(),
+    CalcResult::unchained_badges(
+        raw,
         source,
         weekday_name(date.weekday()),
         Payload::text(&text),
-    ))
+    )
 }
 
 fn format_date_full(date: Date) -> String {
@@ -2027,42 +1773,22 @@ fn parse_duration_seconds(s: &str) -> Option<f64> {
             if !v.is_finite() || v < 0.0 {
                 return None;
             }
-            v * time_unit_seconds(unit)?
+            v * time_unit_seconds(unit, true)?
         }
         [attached] => {
-            let (v, u) = split_attached_number_unit(attached)?;
+            let (v, u) = split_attached_qty(attached, false)?;
             if !v.is_finite() || v < 0.0 {
                 return None;
             }
-            v * time_unit_seconds(u)?
+            v * time_unit_seconds(u, true)?
         }
         _ => return None,
     };
-    if secs.is_finite() && (0.0..=9_007_199_254_740_992.0).contains(&secs) {
+    if secs.is_finite() && (0.0..=MAX_EXACT_INTEGER).contains(&secs) {
         Some(secs)
     } else {
         None
     }
-}
-
-fn time_unit_seconds(u: &str) -> Option<f64> {
-    Some(match u {
-        "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
-        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
-        "d" | "day" | "days" => 86_400.0,
-        "w" | "wk" | "wks" | "week" | "weeks" => 604_800.0,
-        _ => return None,
-    })
-}
-
-fn split_attached_number_unit(s: &str) -> Option<(f64, &str)> {
-    let split_idx = s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')?;
-    if split_idx == 0 {
-        return None;
-    }
-    let v = s[..split_idx].parse::<f64>().ok()?;
-    Some((v, &s[split_idx..]))
 }
 
 fn split_plus_minus(s: &str) -> Option<(&str, i64, &str)> {
@@ -2116,8 +1842,37 @@ fn parse_ordinal_day(s: &str) -> Option<i8> {
     }
 }
 
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+const MONTHS_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+const WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
 fn parse_month(s: &str) -> Option<i8> {
-    Some(match s.trim_end_matches('.') {
+    match_map!(s.trim_end_matches('.');
         "jan" | "january" => 1,
         "feb" | "february" => 2,
         "mar" | "march" => 3,
@@ -2130,12 +1885,11 @@ fn parse_month(s: &str) -> Option<i8> {
         "oct" | "october" => 10,
         "nov" | "november" => 11,
         "dec" | "december" => 12,
-        _ => return None,
-    })
+    )
 }
 
 fn parse_weekday(s: &str) -> Option<Weekday> {
-    Some(match s {
+    match_map!(s;
         "mon" | "monday" => Weekday::Monday,
         "tue" | "tues" | "tuesday" => Weekday::Tuesday,
         "wed" | "weds" | "wednesday" => Weekday::Wednesday,
@@ -2143,60 +1897,27 @@ fn parse_weekday(s: &str) -> Option<Weekday> {
         "fri" | "friday" => Weekday::Friday,
         "sat" | "saturday" => Weekday::Saturday,
         "sun" | "sunday" => Weekday::Sunday,
-        _ => return None,
-    })
+    )
 }
 
 fn month_name(m: i8) -> &'static str {
-    match m {
-        1 => "January",
-        2 => "February",
-        3 => "March",
-        4 => "April",
-        5 => "May",
-        6 => "June",
-        7 => "July",
-        8 => "August",
-        9 => "September",
-        10 => "October",
-        11 => "November",
-        12 => "December",
-        _ => "",
+    if (1..=12).contains(&m) {
+        MONTHS[(m - 1) as usize]
+    } else {
+        ""
     }
 }
 
 fn month_short(m: i8) -> &'static str {
-    match m {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "",
+    if (1..=12).contains(&m) {
+        MONTHS_SHORT[(m - 1) as usize]
+    } else {
+        ""
     }
 }
 
 fn weekday_name(w: Weekday) -> &'static str {
-    match w {
-        Weekday::Monday => "Monday",
-        Weekday::Tuesday => "Tuesday",
-        Weekday::Wednesday => "Wednesday",
-        Weekday::Thursday => "Thursday",
-        Weekday::Friday => "Friday",
-        Weekday::Saturday => "Saturday",
-        Weekday::Sunday => "Sunday",
-    }
-}
-
-fn plural(n: i64, singular: &str, plural_word: &str) -> String {
-    format!("{n} {}", if n.abs() == 1 { singular } else { plural_word })
+    WEEKDAYS[w.to_monday_zero_offset() as usize]
 }
 
 #[cfg(test)]
