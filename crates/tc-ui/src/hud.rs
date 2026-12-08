@@ -119,6 +119,7 @@ pub fn show_hud(message: impl Into<String>, dark: bool) {
         .name("yal-hud".to_string())
         .spawn(move || {
             let _ = run_hud_window(&text, dark);
+            crate::d2d_shared::release_thread_d2d_factories();
         });
 }
 

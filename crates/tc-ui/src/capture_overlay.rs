@@ -574,8 +574,11 @@ pub fn run_capture_overlay(
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
         }
-        let state = Box::from_raw(state_ptr);
-        Ok(state.result.unwrap_or(CaptureResult::Cancelled))
+        let mut state = Box::from_raw(state_ptr);
+        let result = state.result.take().unwrap_or(CaptureResult::Cancelled);
+        drop(state);
+        crate::d2d_shared::release_thread_d2d_factories();
+        Ok(result)
     }
 }
 

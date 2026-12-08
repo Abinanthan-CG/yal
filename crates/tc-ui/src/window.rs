@@ -506,6 +506,7 @@ impl Drop for Palette {
                 self.state = std::ptr::null_mut();
                 drop(state);
             }
+            crate::d2d_shared::release_thread_d2d_factories();
         }
     }
 }

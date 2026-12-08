@@ -2,6 +2,7 @@
 //! typography helpers, and idle working-set reclamation.
 
 use std::cell::RefCell;
+use std::mem::ManuallyDrop;
 
 use windows::core::{w, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -44,9 +45,13 @@ pub(crate) const MONO_FONT_FAMILY: &str = "Cascadia Mono";
 pub(crate) const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
 pub(crate) const D2DERR_RECREATE_TARGET_HRESULT: HRESULT = HRESULT(0x8899_000C_u32 as i32);
 
+// Store shared factories inside `ManuallyDrop` so Windows never invokes COM
+// `IUnknown::Release()` inside `LdrShutdownProcess` TLS teardown (which raises
+// `0x0000087a` in `KERNELBASE.dll` when `d2d1.dll`/`dwrite.dll` are detaching).
+// Callers invoke `release_thread_d2d_factories()` explicitly before thread/app exit.
 thread_local! {
-    static D2D_FACTORY: RefCell<Option<ID2D1Factory>> = const { RefCell::new(None) };
-    static DWRITE_FACTORY: RefCell<Option<IDWriteFactory>> = const { RefCell::new(None) };
+    static D2D_FACTORY: RefCell<Option<ManuallyDrop<ID2D1Factory>>> = const { RefCell::new(None) };
+    static DWRITE_FACTORY: RefCell<Option<ManuallyDrop<IDWriteFactory>>> = const { RefCell::new(None) };
 }
 
 /// Axis-aligned rectangle in device-independent pixels (DIPs) shared across
@@ -139,14 +144,14 @@ pub(crate) fn shared_d2d_factory() -> Result<ID2D1Factory, String> {
     D2D_FACTORY.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(existing) = guard.as_ref() {
-            return Ok(existing.clone());
+            return Ok((**existing).clone());
         }
         // SAFETY: Valid Direct2D factory creation with no external pointers.
         let factory: ID2D1Factory = unsafe {
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
                 .map_err(|error| format!("Direct2D could not start: {error}"))?
         };
-        *guard = Some(factory.clone());
+        *guard = Some(ManuallyDrop::new(factory.clone()));
         Ok(factory)
     })
 }
@@ -156,16 +161,32 @@ pub(crate) fn shared_dwrite_factory() -> Result<IDWriteFactory, String> {
     DWRITE_FACTORY.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(existing) = guard.as_ref() {
-            return Ok(existing.clone());
+            return Ok((**existing).clone());
         }
         // SAFETY: DirectWrite shared factory creation is self-contained.
         let dwrite: IDWriteFactory = unsafe {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|error| format!("DirectWrite could not start: {error}"))?
         };
-        *guard = Some(dwrite.clone());
+        *guard = Some(ManuallyDrop::new(dwrite.clone()));
         Ok(dwrite)
     })
+}
+
+/// Explicitly releases this thread's cached Direct2D and DirectWrite factories
+/// before thread or process shutdown so COM `Release()` runs safely outside
+/// Windows' `LdrShutdownProcess` TLS destructor phase.
+pub(crate) fn release_thread_d2d_factories() {
+    let _ = D2D_FACTORY.try_with(|slot| {
+        if let Some(factory) = slot.borrow_mut().take() {
+            drop(ManuallyDrop::into_inner(factory));
+        }
+    });
+    let _ = DWRITE_FACTORY.try_with(|slot| {
+        if let Some(dwrite) = slot.borrow_mut().take() {
+            drop(ManuallyDrop::into_inner(dwrite));
+        }
+    });
 }
 
 /// Compacts the process heap and advises Windows to trim unused pages from the working set.
