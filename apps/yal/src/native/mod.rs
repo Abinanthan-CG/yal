@@ -215,16 +215,16 @@ fn open_or_focus_onboarding(
     }
 }
 
-pub(super) struct CachedDetailModel {
-    pub(super) mode: Mode,
-    pub(super) query: String,
-    pub(super) show_detail: bool,
-    pub(super) compact_expanded: bool,
-    pub(super) settings_revision: u64,
-    pub(super) model: Model,
+struct CachedDetailModel {
+    mode: Mode,
+    query: String,
+    show_detail: bool,
+    compact_expanded: bool,
+    settings_revision: u64,
+    model: Model,
 }
 
-pub(super) fn handle_refresh_event(
+fn handle_refresh_event(
     shown: &mut Shown,
     launcher: &LauncherState,
     ctx: Option<&NativeContext>,

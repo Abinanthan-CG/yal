@@ -514,7 +514,7 @@ fn bench_launcher_refresh_selection_and_root_search_1000_iters() {
         model: initial,
     }));
 
-    let mut measure = |label: &str, mut f: impl FnMut(usize)| {
+    fn measure(label: &str, mut f: impl FnMut(usize)) {
         let mut samples = Vec::with_capacity(1000);
         for i in 0..1000 {
             let start = Instant::now();
@@ -523,7 +523,7 @@ fn bench_launcher_refresh_selection_and_root_search_1000_iters() {
         }
         samples.sort_unstable();
         eprintln!("{label}: p50={}ns p95={}ns", samples[500], samples[950]);
-    };
+    }
 
     measure("refresh_clipboard_in_launcher", |_| {
         shown

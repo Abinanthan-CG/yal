@@ -252,6 +252,7 @@ pub fn set_alias(
     settings.set(&alias_key(entry_id), alias.map(str::trim).unwrap_or(""))
 }
 
+#[cfg(test)]
 pub fn all_aliases(settings: &impl Settings) -> BTreeMap<String, String> {
     settings
         .all()
@@ -264,6 +265,7 @@ pub fn all_aliases(settings: &impl Settings) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn find_alias_matches(settings: &impl Settings, query: &str) -> (Vec<String>, Vec<String>) {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -358,10 +360,6 @@ pub struct SettingsIndexCache {
 }
 
 impl SettingsIndexCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn snapshot(&self, settings: &WindowsSettings) -> Arc<SettingsDerivedSnapshot> {
         let rev = settings.revision();
         {
@@ -686,7 +684,7 @@ mod tests {
         let file = dir.join("settings.json");
 
         let settings = WindowsSettings::load(file.clone());
-        let cache = SettingsIndexCache::new();
+        let cache = SettingsIndexCache::default();
 
         let s0 = cache.snapshot(&settings);
         assert!(s0.aliases.is_empty());
