@@ -513,7 +513,7 @@ pub(super) fn handle_action(
         (Mode::Clipboard, ActionKey::CtrlDelete) => {
             if let Some(item) = shown.clipboard_items.get(selected).cloned() {
                 ctx.features.remove_clipboard_item(&item);
-                shown.clipboard_thumbs.remove(&item.id);
+                lock_or_recover(&shown.clipboard_thumbs).remove(&item.id);
                 let q = shown.query.clone();
                 let items = ctx
                     .features
@@ -1044,7 +1044,7 @@ pub(super) fn handle_action_menu_choice(
             };
             let removed = ctx.features.clear_unpinned_clipboard();
             let mut shown = lock_shown(shown_lock);
-            shown.clipboard_thumbs.clear();
+            lock_or_recover(&shown.clipboard_thumbs).clear();
             let q = shown.query.clone();
             let items = ctx
                 .features

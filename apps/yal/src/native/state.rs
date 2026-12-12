@@ -1,5 +1,5 @@
 //! Shared native palette constants, runtime state (`Shown`, `Mode`), bounded `IconCache`,
-//! and clipboard thumbnail lookup.
+//! and async clipboard thumbnail cache and worker.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -213,6 +213,109 @@ impl IconCache {
     }
 }
 
+pub(super) type ClipboardThumbEntry = (u32, u32, Arc<IconBitmap>, Arc<IconBitmap>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ClipboardThumbJob {
+    pub(super) id: String,
+    pub(super) image_path: String,
+}
+
+pub(super) struct ClipboardThumbCache {
+    capacity: usize,
+    next_stamp: u64,
+    generation: u64,
+    entries: HashMap<String, (u64, Option<ClipboardThumbEntry>)>,
+    queued: HashSet<String>,
+}
+
+impl Default for ClipboardThumbCache {
+    fn default() -> Self {
+        Self::new(CLIPBOARD_THUMB_CACHE_CAPACITY)
+    }
+}
+
+impl ClipboardThumbCache {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            next_stamp: 0,
+            generation: 0,
+            entries: HashMap::new(),
+            queued: HashSet::new(),
+        }
+    }
+
+    /// Look up `id` in the cache, promoting its recency on a hit.
+    ///
+    /// Returns:
+    /// - `None` if `id` is not cached.
+    /// - `Some(None)` if `id` is negatively cached (previous decode failed).
+    /// - `Some(Some(entry))` if `id` is positively cached.
+    pub(super) fn get(&mut self, id: &str) -> Option<Option<ClipboardThumbEntry>> {
+        let slot = self.entries.get_mut(id)?;
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        slot.0 = self.next_stamp;
+        Some(slot.1.clone())
+    }
+
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    pub(super) fn insert(&mut self, id: String, value: Option<ClipboardThumbEntry>) {
+        self.queued.remove(&id);
+        if self.capacity == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&id) && self.entries.len() >= self.capacity {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        self.entries.insert(id, (self.next_stamp, value));
+    }
+
+    pub(super) fn mark_queued(&mut self, id: &str) -> bool {
+        self.queued.insert(id.to_string())
+    }
+
+    pub(super) fn unmark_queued(&mut self, id: &str) {
+        self.queued.remove(id);
+    }
+
+    pub(super) fn remove(&mut self, id: &str) {
+        self.entries.remove(id);
+        self.queued.remove(id);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.queued.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_queued(&self, id: &str) -> bool {
+        self.queued.contains(id)
+    }
+}
+
 pub(super) struct Shown {
     pub(super) mode: Mode,
     pub(super) visible: bool,
@@ -228,7 +331,8 @@ pub(super) struct Shown {
     pub(super) rows: Vec<ResultRow>,
     pub(super) clipboard_items: Vec<ClipboardItem>,
     pub(super) clipboard_filter: ClipboardViewFilter,
-    pub(super) clipboard_thumbs: HashMap<String, (u32, u32, Arc<IconBitmap>, Arc<IconBitmap>)>,
+    pub(super) clipboard_thumbs: Arc<Mutex<ClipboardThumbCache>>,
+    pub(super) clipboard_thumb_tx: Option<mpsc::Sender<ClipboardThumbJob>>,
     pub(super) emoji_cells: Vec<GridCell>,
     pub(super) snippets: Vec<StoredSnippet>,
     pub(super) notes: Vec<NoteItem>,
@@ -250,7 +354,12 @@ pub(super) struct Shown {
 }
 
 impl Shown {
-    pub(super) fn new(icons: Arc<Mutex<IconCache>>, icon_tx: mpsc::Sender<String>) -> Self {
+    pub(super) fn new(
+        icons: Arc<Mutex<IconCache>>,
+        icon_tx: mpsc::Sender<String>,
+        clipboard_thumbs: Arc<Mutex<ClipboardThumbCache>>,
+        clipboard_thumb_tx: mpsc::Sender<ClipboardThumbJob>,
+    ) -> Self {
         Self {
             mode: Mode::Launcher,
             visible: false,
@@ -266,7 +375,8 @@ impl Shown {
             rows: Vec::new(),
             clipboard_items: Vec::new(),
             clipboard_filter: ClipboardViewFilter::All,
-            clipboard_thumbs: HashMap::new(),
+            clipboard_thumbs,
+            clipboard_thumb_tx: Some(clipboard_thumb_tx),
             emoji_cells: Vec::new(),
             snippets: Vec::new(),
             notes: Vec::new(),
@@ -387,36 +497,127 @@ pub(super) fn lookup_or_queue_icon_in(
     None
 }
 
-pub(super) type ClipboardThumbMap = HashMap<String, (u32, u32, Arc<IconBitmap>, Arc<IconBitmap>)>;
-
-pub(super) fn lookup_clipboard_thumb_in(
-    thumbs: &mut ClipboardThumbMap,
-    features: &FeatureStores,
+pub(super) fn lookup_or_queue_clipboard_thumb_in(
+    thumbs: &Mutex<ClipboardThumbCache>,
+    thumb_tx: Option<&mpsc::Sender<ClipboardThumbJob>>,
     item: &ClipboardItem,
     load_if_missing: bool,
-) -> Option<(u32, u32, Arc<IconBitmap>, Arc<IconBitmap>)> {
+) -> Option<ClipboardThumbEntry> {
     if item.kind != ItemKind::Image {
         return None;
     }
-    if let Some(cached) = thumbs.get(&item.id) {
-        return Some(cached.clone());
+    let job_to_send = {
+        let mut cache = lock_or_recover(thumbs);
+        if let Some(cached) = cache.get(&item.id) {
+            return cached;
+        }
+        if !load_if_missing {
+            return None;
+        }
+        let Some(path) = item
+            .image_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            cache.insert(item.id.clone(), None);
+            return None;
+        };
+        if thumb_tx.is_some() && cache.mark_queued(&item.id) {
+            Some(ClipboardThumbJob {
+                id: item.id.clone(),
+                image_path: path.to_string(),
+            })
+        } else {
+            None
+        }
+    };
+    if let (Some(job), Some(tx)) = (job_to_send, thumb_tx) {
+        if tx.send(job).is_err() {
+            lock_or_recover(thumbs).unmark_queued(&item.id);
+        }
     }
-    if !load_if_missing {
-        return None;
-    }
-    let (width, height, rgba) = features.load_clipboard_image_rgba(item)?;
+    None
+}
+
+pub(super) fn decode_clipboard_thumb(image_path: &str) -> Option<ClipboardThumbEntry> {
+    let bytes = std::fs::read(image_path).ok()?;
+    let (width, height, rgba) = tc_clipboard::decode_png_rgba(&bytes)?;
     let detail_bitmap = Arc::new(downsample_rgba_premultiplied(
         width, height, &rgba, 440, 260,
     )?);
     let row_thumb = Arc::new(downsample_square_cover_premultiplied(
         width, height, &rgba, 44,
     )?);
-    if thumbs.len() >= CLIPBOARD_THUMB_CACHE_CAPACITY {
-        thumbs.clear();
-    }
-    let entry = (width, height, detail_bitmap, row_thumb);
-    thumbs.insert(item.id.clone(), entry.clone());
-    Some(entry)
+    Some((width, height, detail_bitmap, row_thumb))
+}
+
+pub(super) fn spawn_clipboard_thumb_worker(
+    thumbs: Arc<Mutex<ClipboardThumbCache>>,
+    handle_slot: Arc<Mutex<Option<PaletteHandle>>>,
+) -> mpsc::Sender<ClipboardThumbJob> {
+    spawn_clipboard_thumb_worker_with_notifier(thumbs, move || {
+        if let Some(handle) = *lock_or_recover(&handle_slot) {
+            tc_ui::post_refresh(handle);
+        }
+    })
+}
+
+pub(super) fn spawn_clipboard_thumb_worker_with_notifier<F>(
+    thumbs: Arc<Mutex<ClipboardThumbCache>>,
+    mut notify_refresh: F,
+) -> mpsc::Sender<ClipboardThumbJob>
+where
+    F: FnMut() + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<ClipboardThumbJob>();
+    let _ = std::thread::Builder::new()
+        .name("yal-clip-thumbs".to_string())
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut batch = vec![first];
+                while let Ok(next) = rx.recv_timeout(Duration::from_millis(8)) {
+                    batch.push(next);
+                    if batch.len() >= 8 {
+                        break;
+                    }
+                }
+                let mut decoded_since_notify = false;
+                let mut last_notify = Instant::now();
+                for job in batch {
+                    let generation = {
+                        let mut cache = lock_or_recover(&thumbs);
+                        if cache.contains(&job.id) {
+                            cache.unmark_queued(&job.id);
+                            continue;
+                        }
+                        cache.generation()
+                    };
+                    let decoded = decode_clipboard_thumb(&job.image_path);
+                    let succeeded = decoded.is_some();
+                    {
+                        let mut cache = lock_or_recover(&thumbs);
+                        if cache.generation() == generation {
+                            cache.insert(job.id, decoded);
+                        } else {
+                            cache.unmark_queued(&job.id);
+                        }
+                    }
+                    if succeeded {
+                        decoded_since_notify = true;
+                        if last_notify.elapsed() >= Duration::from_millis(60) {
+                            notify_refresh();
+                            decoded_since_notify = false;
+                            last_notify = Instant::now();
+                        }
+                    }
+                }
+                if decoded_since_notify {
+                    notify_refresh();
+                }
+            }
+        });
+    tx
 }
 
 pub(super) fn lock_shown(lock: &Arc<Mutex<Shown>>) -> std::sync::MutexGuard<'_, Shown> {
