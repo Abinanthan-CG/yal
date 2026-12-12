@@ -42,7 +42,7 @@ pub struct IndexStore {
     connection: Connection,
 }
 
-const UPSERT_ENTRY_SQL: &str = "INSERT INTO file_index_entries
+const UPSERT_ENTRY_RETURNING_SQL: &str = "INSERT INTO file_index_entries
         (path, name, parent, size, modified_ns, is_dir, name_folded, path_folded, dir_folded, dir_id)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
      ON CONFLICT(path) DO UPDATE SET
@@ -54,7 +54,8 @@ const UPSERT_ENTRY_SQL: &str = "INSERT INTO file_index_entries
         name_folded = excluded.name_folded,
         path_folded = excluded.path_folded,
         dir_folded = excluded.dir_folded,
-        dir_id = excluded.dir_id";
+        dir_id = excluded.dir_id
+     RETURNING rowid";
 
 const WALK_BATCH_DIRS: usize = 250;
 const MAX_SQL_LIKE_WORDS: usize = 32;
@@ -142,6 +143,18 @@ impl IndexStore {
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS file_index_name_grams (
+                gram        TEXT NOT NULL,
+                entry_rowid INTEGER NOT NULL,
+                PRIMARY KEY (gram, entry_rowid)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS file_index_dir_grams (
+                gram   TEXT NOT NULL,
+                dir_id INTEGER NOT NULL,
+                PRIMARY KEY (gram, dir_id)
+            ) WITHOUT ROWID;
             "#,
         )?;
 
@@ -209,149 +222,212 @@ impl IndexStore {
                 |row| row.get(0),
             )
             .optional()?;
+        let gram_version: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM file_index_meta WHERE key = 'gram_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
 
-        if fold_version.as_deref() != Some("3") || fts_version.as_deref() != Some("5") {
+        let need_fold_migration = fold_version.as_deref() != Some("3");
+        let need_fts_migration = need_fold_migration || fts_version.as_deref() != Some("5");
+        let need_gram_migration = need_fold_migration || gram_version.as_deref() != Some("1");
+
+        if need_fts_migration || need_gram_migration {
             let tx = self.connection.transaction()?;
-            tx.execute_batch(
-                r#"
-                DROP TRIGGER IF EXISTS file_index_entries_ai;
-                DROP TRIGGER IF EXISTS file_index_entries_ad;
-                DROP TRIGGER IF EXISTS file_index_entries_au;
-                DROP TRIGGER IF EXISTS file_index_dir_texts_ai;
-                DROP TRIGGER IF EXISTS file_index_dir_texts_ad;
-                DROP TRIGGER IF EXISTS file_index_dir_texts_au;
-                DROP TABLE IF EXISTS file_index_fts;
-                DROP TABLE IF EXISTS file_index_name_fts;
-                DROP TABLE IF EXISTS file_index_dir_fts;
-                "#,
-            )?;
+            if need_fts_migration {
+                tx.execute_batch(
+                    r#"
+                    DROP TRIGGER IF EXISTS file_index_entries_ai;
+                    DROP TRIGGER IF EXISTS file_index_entries_ad;
+                    DROP TRIGGER IF EXISTS file_index_entries_au;
+                    DROP TRIGGER IF EXISTS file_index_dir_texts_ai;
+                    DROP TRIGGER IF EXISTS file_index_dir_texts_ad;
+                    DROP TRIGGER IF EXISTS file_index_dir_texts_au;
+                    DROP TABLE IF EXISTS file_index_fts;
+                    DROP TABLE IF EXISTS file_index_name_fts;
+                    DROP TABLE IF EXISTS file_index_dir_fts;
+                    "#,
+                )?;
 
-            if fold_version.as_deref() != Some("3") {
-                tx.execute("DELETE FROM file_index_dir_texts", [])?;
-                let mut to_backfill: Vec<(i64, String, String)> = Vec::new();
-                {
-                    let mut stmt =
-                        tx.prepare("SELECT rowid, name, path FROM file_index_entries")?;
-                    let rows =
-                        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-                    for row in rows {
-                        to_backfill.push(row?);
+                if need_fold_migration {
+                    tx.execute("DELETE FROM file_index_dir_texts", [])?;
+                    let mut to_backfill: Vec<(i64, String, String)> = Vec::new();
+                    {
+                        let mut stmt =
+                            tx.prepare("SELECT rowid, name, path FROM file_index_entries")?;
+                        let rows =
+                            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                        for row in rows {
+                            to_backfill.push(row?);
+                        }
+                    }
+                    if !to_backfill.is_empty() {
+                        let mut last_dir: Option<(String, i64)> = None;
+                        let mut update = tx.prepare(
+                            "UPDATE file_index_entries
+                             SET name_folded = ?1, path_folded = ?2, dir_folded = ?3, dir_id = ?4
+                             WHERE rowid = ?5",
+                        )?;
+                        for (rowid, name, path) in to_backfill {
+                            let nf = fold(&name);
+                            let pf = fold(&path);
+                            let df = compute_dir_folded(&nf, &pf);
+                            let dir_id = resolve_dir_id(&tx, df, &mut last_dir, false)?;
+                            update.execute(params![nf, pf, df, dir_id, rowid])?;
+                        }
                     }
                 }
-                if !to_backfill.is_empty() {
-                    let mut last_dir: Option<(String, i64)> = None;
-                    let mut update = tx.prepare(
-                        "UPDATE file_index_entries
-                         SET name_folded = ?1, path_folded = ?2, dir_folded = ?3, dir_id = ?4
-                         WHERE rowid = ?5",
+
+                tx.execute_batch(
+                    r#"
+                    CREATE VIRTUAL TABLE file_index_name_fts USING fts5(
+                        name_folded,
+                        content='file_index_entries',
+                        content_rowid='rowid',
+                        tokenize='trigram case_sensitive 1',
+                        columnsize=0
+                    );
+
+                    INSERT INTO file_index_name_fts(file_index_name_fts, rank) VALUES('automerge', 2);
+                    INSERT INTO file_index_name_fts(file_index_name_fts, rank) VALUES('crisismerge', 2);
+
+                    CREATE VIRTUAL TABLE file_index_dir_fts USING fts5(
+                        dir_folded,
+                        content='file_index_dir_texts',
+                        content_rowid='id',
+                        tokenize='trigram case_sensitive 1',
+                        columnsize=0
+                    );
+
+                    INSERT INTO file_index_dir_fts(file_index_dir_fts, rank) VALUES('automerge', 2);
+                    INSERT INTO file_index_dir_fts(file_index_dir_fts, rank) VALUES('crisismerge', 2);
+
+                    CREATE TRIGGER file_index_entries_ai
+                    AFTER INSERT ON file_index_entries BEGIN
+                        INSERT INTO file_index_name_fts(rowid, name_folded)
+                        VALUES (new.rowid, new.name_folded);
+                    END;
+
+                    CREATE TRIGGER file_index_entries_ad
+                    AFTER DELETE ON file_index_entries BEGIN
+                        INSERT INTO file_index_name_fts(file_index_name_fts, rowid, name_folded)
+                        VALUES ('delete', old.rowid, old.name_folded);
+                    END;
+
+                    CREATE TRIGGER file_index_entries_au
+                    AFTER UPDATE OF name, name_folded ON file_index_entries BEGIN
+                        INSERT INTO file_index_name_fts(file_index_name_fts, rowid, name_folded)
+                        VALUES ('delete', old.rowid, old.name_folded);
+                        INSERT INTO file_index_name_fts(rowid, name_folded)
+                        VALUES (new.rowid, new.name_folded);
+                    END;
+
+                    CREATE TRIGGER file_index_dir_texts_ai
+                    AFTER INSERT ON file_index_dir_texts BEGIN
+                        INSERT INTO file_index_dir_fts(rowid, dir_folded)
+                        VALUES (new.id, new.dir_folded);
+                    END;
+
+                    CREATE TRIGGER file_index_dir_texts_ad
+                    AFTER DELETE ON file_index_dir_texts BEGIN
+                        INSERT INTO file_index_dir_fts(file_index_dir_fts, rowid, dir_folded)
+                        VALUES ('delete', old.id, old.dir_folded);
+                    END;
+
+                    CREATE TRIGGER file_index_dir_texts_au
+                    AFTER UPDATE OF dir_folded ON file_index_dir_texts BEGIN
+                        INSERT INTO file_index_dir_fts(file_index_dir_fts, rowid, dir_folded)
+                        VALUES ('delete', old.id, old.dir_folded);
+                        INSERT INTO file_index_dir_fts(rowid, dir_folded)
+                        VALUES (new.id, new.dir_folded);
+                    END;
+                    "#,
+                )?;
+
+                let entry_count: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM file_index_entries", [], |row| {
+                        row.get(0)
+                    })?;
+                if entry_count > 0 {
+                    tx.execute(
+                        "INSERT INTO file_index_name_fts(file_index_name_fts) VALUES('rebuild')",
+                        [],
                     )?;
-                    for (rowid, name, path) in to_backfill {
-                        let nf = fold(&name);
-                        let pf = fold(&path);
-                        let df = compute_dir_folded(&nf, &pf);
-                        let dir_id = resolve_dir_id(&tx, df, &mut last_dir)?;
-                        update.execute(params![nf, pf, df, dir_id, rowid])?;
+                }
+                let dir_count: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM file_index_dir_texts", [], |row| {
+                        row.get(0)
+                    })?;
+                if dir_count > 0 {
+                    tx.execute(
+                        "INSERT INTO file_index_dir_fts(file_index_dir_fts) VALUES('rebuild')",
+                        [],
+                    )?;
+                }
+
+                tx.execute(
+                    "INSERT INTO file_index_meta (key, value) VALUES ('fold_version', '3')
+                     ON CONFLICT(key) DO UPDATE SET value = '3'",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO file_index_meta (key, value) VALUES ('fts_version', '5')
+                     ON CONFLICT(key) DO UPDATE SET value = '5'",
+                    [],
+                )?;
+            }
+
+            if need_gram_migration {
+                tx.execute_batch(
+                    "DELETE FROM file_index_name_grams;
+                     DELETE FROM file_index_dir_grams;",
+                )?;
+
+                let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(64);
+                {
+                    let mut sel =
+                        tx.prepare("SELECT rowid, name_folded FROM file_index_entries")?;
+                    let mut ins = tx.prepare(
+                        "INSERT OR IGNORE INTO file_index_name_grams (gram, entry_rowid)
+                         VALUES (?1, ?2)",
+                    )?;
+                    let mut rows = sel.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let rowid: i64 = row.get(0)?;
+                        let name_folded: String = row.get(1)?;
+                        extract_short_gram_ranges(&name_folded, &mut ranges);
+                        for &(start, end) in &ranges {
+                            ins.execute(params![&name_folded[start..end], rowid])?;
+                        }
                     }
                 }
-            }
+                {
+                    let mut sel = tx.prepare("SELECT id, dir_folded FROM file_index_dir_texts")?;
+                    let mut ins = tx.prepare(
+                        "INSERT OR IGNORE INTO file_index_dir_grams (gram, dir_id)
+                         VALUES (?1, ?2)",
+                    )?;
+                    let mut rows = sel.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let dir_id: i64 = row.get(0)?;
+                        let dir_folded: String = row.get(1)?;
+                        extract_short_gram_ranges(&dir_folded, &mut ranges);
+                        for &(start, end) in &ranges {
+                            ins.execute(params![&dir_folded[start..end], dir_id])?;
+                        }
+                    }
+                }
 
-            tx.execute_batch(
-                r#"
-                CREATE VIRTUAL TABLE file_index_name_fts USING fts5(
-                    name_folded,
-                    content='file_index_entries',
-                    content_rowid='rowid',
-                    tokenize='trigram case_sensitive 1',
-                    columnsize=0
-                );
-
-                INSERT INTO file_index_name_fts(file_index_name_fts, rank) VALUES('automerge', 2);
-                INSERT INTO file_index_name_fts(file_index_name_fts, rank) VALUES('crisismerge', 2);
-
-                CREATE VIRTUAL TABLE file_index_dir_fts USING fts5(
-                    dir_folded,
-                    content='file_index_dir_texts',
-                    content_rowid='id',
-                    tokenize='trigram case_sensitive 1',
-                    columnsize=0
-                );
-
-                INSERT INTO file_index_dir_fts(file_index_dir_fts, rank) VALUES('automerge', 2);
-                INSERT INTO file_index_dir_fts(file_index_dir_fts, rank) VALUES('crisismerge', 2);
-
-                CREATE TRIGGER file_index_entries_ai
-                AFTER INSERT ON file_index_entries BEGIN
-                    INSERT INTO file_index_name_fts(rowid, name_folded)
-                    VALUES (new.rowid, new.name_folded);
-                END;
-
-                CREATE TRIGGER file_index_entries_ad
-                AFTER DELETE ON file_index_entries BEGIN
-                    INSERT INTO file_index_name_fts(file_index_name_fts, rowid, name_folded)
-                    VALUES ('delete', old.rowid, old.name_folded);
-                END;
-
-                CREATE TRIGGER file_index_entries_au
-                AFTER UPDATE OF name, name_folded ON file_index_entries BEGIN
-                    INSERT INTO file_index_name_fts(file_index_name_fts, rowid, name_folded)
-                    VALUES ('delete', old.rowid, old.name_folded);
-                    INSERT INTO file_index_name_fts(rowid, name_folded)
-                    VALUES (new.rowid, new.name_folded);
-                END;
-
-                CREATE TRIGGER file_index_dir_texts_ai
-                AFTER INSERT ON file_index_dir_texts BEGIN
-                    INSERT INTO file_index_dir_fts(rowid, dir_folded)
-                    VALUES (new.id, new.dir_folded);
-                END;
-
-                CREATE TRIGGER file_index_dir_texts_ad
-                AFTER DELETE ON file_index_dir_texts BEGIN
-                    INSERT INTO file_index_dir_fts(file_index_dir_fts, rowid, dir_folded)
-                    VALUES ('delete', old.id, old.dir_folded);
-                END;
-
-                CREATE TRIGGER file_index_dir_texts_au
-                AFTER UPDATE OF dir_folded ON file_index_dir_texts BEGIN
-                    INSERT INTO file_index_dir_fts(file_index_dir_fts, rowid, dir_folded)
-                    VALUES ('delete', old.id, old.dir_folded);
-                    INSERT INTO file_index_dir_fts(rowid, dir_folded)
-                    VALUES (new.id, new.dir_folded);
-                END;
-                "#,
-            )?;
-
-            let entry_count: i64 =
-                tx.query_row("SELECT COUNT(*) FROM file_index_entries", [], |row| {
-                    row.get(0)
-                })?;
-            if entry_count > 0 {
                 tx.execute(
-                    "INSERT INTO file_index_name_fts(file_index_name_fts) VALUES('rebuild')",
-                    [],
-                )?;
-            }
-            let dir_count: i64 =
-                tx.query_row("SELECT COUNT(*) FROM file_index_dir_texts", [], |row| {
-                    row.get(0)
-                })?;
-            if dir_count > 0 {
-                tx.execute(
-                    "INSERT INTO file_index_dir_fts(file_index_dir_fts) VALUES('rebuild')",
+                    "INSERT INTO file_index_meta (key, value) VALUES ('gram_version', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = '1'",
                     [],
                 )?;
             }
 
-            tx.execute(
-                "INSERT INTO file_index_meta (key, value) VALUES ('fold_version', '3')
-                 ON CONFLICT(key) DO UPDATE SET value = '3'",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO file_index_meta (key, value) VALUES ('fts_version', '5')
-                 ON CONFLICT(key) DO UPDATE SET value = '5'",
-                [],
-            )?;
             tx.commit()?;
         }
 
@@ -560,6 +636,7 @@ impl IndexStore {
                             &mut results,
                         )?;
                         if results.len() < limit {
+                            ensure_seen(&seen_rowids, &mut seen);
                             let all_sql_refs: Vec<&str> =
                                 sql_words.iter().map(String::as_str).collect();
                             self.append_name_fts_matches(
@@ -599,6 +676,7 @@ impl IndexStore {
                             &mut results,
                         )?;
                         if results.len() < limit {
+                            ensure_seen(&seen_rowids, &mut seen);
                             self.append_name_fts_matches(
                                 &anchor_query,
                                 true,
@@ -627,7 +705,38 @@ impl IndexStore {
             return Ok(results);
         }
 
-        // Short query (all words < 3 chars): indexed prefix pass first, then contains.
+        // Short query (all words < 3 chars): indexed prefix pass first, then
+        // indexed unigram/bigram posting lookups on `file_index_name_grams`
+        // and (when `allow_path_match`) `file_index_dir_grams`.
+        if sql_words.is_empty() {
+            // Pure-NUL query (only `extra_words` present).
+            self.append_scan_matches(
+                false,
+                true,
+                &sql_words,
+                &extra_words,
+                limit,
+                &mut seen_rowids,
+                &mut seen,
+                &mut results,
+            )?;
+            if results.len() < limit && allow_path_match {
+                ensure_seen(&seen_rowids, &mut seen);
+                self.append_scan_matches(
+                    true,
+                    false,
+                    &sql_words,
+                    &extra_words,
+                    limit,
+                    &mut seen_rowids,
+                    &mut seen,
+                    &mut results,
+                )?;
+            }
+            return Ok(results);
+        }
+
+        // Pass 1: indexed prefix range scan on `idx_file_index_name_folded`.
         self.append_scan_matches(
             false,
             true,
@@ -639,12 +748,23 @@ impl IndexStore {
             &mut results,
         )?;
 
-        if results.len() < limit && !sql_words.is_empty() {
+        // Pass 2: indexed unigram/bigram lookup on `file_index_name_grams`.
+        if results.len() < limit {
             ensure_seen(&seen_rowids, &mut seen);
-            self.append_scan_matches(
+            let anchor = sql_words
+                .iter()
+                .map(String::as_str)
+                .max_by_key(|w| (w.chars().count(), w.len()))
+                .unwrap_or(sql_words[0].as_str());
+            let other_words: Vec<&str> = sql_words
+                .iter()
+                .map(String::as_str)
+                .filter(|&w| w != anchor)
+                .collect();
+            self.append_name_gram_matches(
+                anchor,
                 false,
-                false,
-                &sql_words,
+                &other_words,
                 &extra_words,
                 limit,
                 &mut seen_rowids,
@@ -653,18 +773,66 @@ impl IndexStore {
             )?;
         }
 
+        // Pass 3: indexed path lookup via `file_index_dir_grams` + `file_index_name_grams`.
         if results.len() < limit && allow_path_match {
             ensure_seen(&seen_rowids, &mut seen);
-            self.append_scan_matches(
-                true,
-                false,
-                &sql_words,
-                &extra_words,
-                limit,
-                &mut seen_rowids,
-                &mut seen,
-                &mut results,
-            )?;
+            let mut best_path_anchor: Option<&str> = None;
+            for w in &sql_words {
+                for part in w.split(['\\', '/']) {
+                    if !part.is_empty()
+                        && best_path_anchor.is_none_or(|b| {
+                            (part.chars().count(), part.len()) > (b.chars().count(), b.len())
+                        })
+                    {
+                        best_path_anchor = Some(part);
+                    }
+                }
+            }
+            if let Some(path_anchor) = best_path_anchor {
+                let other_words: Vec<&str> = sql_words
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|&w| w != path_anchor)
+                    .collect();
+                self.append_dir_gram_matches(
+                    path_anchor,
+                    &other_words,
+                    &extra_words,
+                    limit,
+                    &mut seen_rowids,
+                    &mut seen,
+                    &mut results,
+                )?;
+                let name_already_covered =
+                    sql_words.len() == 1 && other_words.is_empty() && extra_words.is_empty();
+                if results.len() < limit && !name_already_covered {
+                    ensure_seen(&seen_rowids, &mut seen);
+                    self.append_name_gram_matches(
+                        path_anchor,
+                        true,
+                        &other_words,
+                        &extra_words,
+                        limit,
+                        &mut seen_rowids,
+                        &mut seen,
+                        &mut results,
+                    )?;
+                }
+            } else {
+                // Every word consists solely of path separators (`\` or `/`),
+                // which can span the stripped separator between `dir_folded`
+                // and `name_folded` on root-level paths like `C:\foo.txt`.
+                self.append_scan_matches(
+                    true,
+                    false,
+                    &sql_words,
+                    &extra_words,
+                    limit,
+                    &mut seen_rowids,
+                    &mut seen,
+                    &mut results,
+                )?;
+            }
         }
 
         Ok(results)
@@ -912,6 +1080,266 @@ impl IndexStore {
         );
         let mut bind_values: Vec<Value> = Vec::with_capacity(filter_words.len() + 2);
         bind_values.push(Value::Text(fts_expr.to_string()));
+
+        for word in filter_words {
+            let idx = bind_values.len() + 1;
+            sql.push_str(&format!(" AND INSTR(e.path_folded, ?{idx}) > 0"));
+            bind_values.push(Value::Text((*word).to_string()));
+        }
+        if extra_words.is_empty() {
+            let idx = bind_values.len() + 1;
+            sql.push_str(&format!(" LIMIT ?{idx}"));
+            bind_values.push(Value::Integer(limit as i64));
+        }
+
+        let mut stmt = self.connection.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params_from_iter(bind_values))?;
+        collect_rows(&mut rows, extra_words, true, limit, seen_rowids, seen, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_name_gram_matches(
+        &self,
+        anchor: &str,
+        check_path: bool,
+        filter_words: &[&str],
+        extra_words: &[String],
+        limit: usize,
+        seen_rowids: &mut Vec<i64>,
+        seen: &mut Option<HashSet<i64>>,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), StoreError> {
+        if extra_words.is_empty() {
+            match (check_path, filter_words) {
+                (_, []) => {
+                    let mut stmt = self.connection.prepare_cached(
+                        "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM file_index_name_grams AS g
+                         CROSS JOIN file_index_entries AS e ON e.rowid = g.entry_rowid
+                         WHERE g.gram = ?1
+                         LIMIT ?2",
+                    )?;
+                    let mut rows = stmt.query(params![anchor, limit as i64])?;
+                    return collect_rows(
+                        &mut rows,
+                        extra_words,
+                        check_path,
+                        limit,
+                        seen_rowids,
+                        seen,
+                        out,
+                    );
+                }
+                (false, [w0]) => {
+                    let mut stmt = self.connection.prepare_cached(
+                        "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM file_index_name_grams AS g0
+                         CROSS JOIN file_index_name_grams AS g1
+                           ON g1.gram = ?2 AND g1.entry_rowid = g0.entry_rowid
+                         CROSS JOIN file_index_entries AS e ON e.rowid = g0.entry_rowid
+                         WHERE g0.gram = ?1
+                         LIMIT ?3",
+                    )?;
+                    let mut rows = stmt.query(params![anchor, *w0, limit as i64])?;
+                    return collect_rows(
+                        &mut rows,
+                        extra_words,
+                        false,
+                        limit,
+                        seen_rowids,
+                        seen,
+                        out,
+                    );
+                }
+                (false, [w0, w1]) => {
+                    let mut stmt = self.connection.prepare_cached(
+                        "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM file_index_name_grams AS g0
+                         CROSS JOIN file_index_name_grams AS g1
+                           ON g1.gram = ?2 AND g1.entry_rowid = g0.entry_rowid
+                         CROSS JOIN file_index_name_grams AS g2
+                           ON g2.gram = ?3 AND g2.entry_rowid = g0.entry_rowid
+                         CROSS JOIN file_index_entries AS e ON e.rowid = g0.entry_rowid
+                         WHERE g0.gram = ?1
+                         LIMIT ?4",
+                    )?;
+                    let mut rows = stmt.query(params![anchor, *w0, *w1, limit as i64])?;
+                    return collect_rows(
+                        &mut rows,
+                        extra_words,
+                        false,
+                        limit,
+                        seen_rowids,
+                        seen,
+                        out,
+                    );
+                }
+                (true, [w0]) => {
+                    let mut stmt = self.connection.prepare_cached(
+                        "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM file_index_name_grams AS g
+                         CROSS JOIN file_index_entries AS e ON e.rowid = g.entry_rowid
+                         WHERE g.gram = ?1 AND INSTR(e.path_folded, ?2) > 0
+                         LIMIT ?3",
+                    )?;
+                    let mut rows = stmt.query(params![anchor, *w0, limit as i64])?;
+                    return collect_rows(
+                        &mut rows,
+                        extra_words,
+                        true,
+                        limit,
+                        seen_rowids,
+                        seen,
+                        out,
+                    );
+                }
+                (true, [w0, w1]) => {
+                    let mut stmt = self.connection.prepare_cached(
+                        "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM file_index_name_grams AS g
+                         CROSS JOIN file_index_entries AS e ON e.rowid = g.entry_rowid
+                         WHERE g.gram = ?1
+                           AND INSTR(e.path_folded, ?2) > 0
+                           AND INSTR(e.path_folded, ?3) > 0
+                         LIMIT ?4",
+                    )?;
+                    let mut rows = stmt.query(params![anchor, *w0, *w1, limit as i64])?;
+                    return collect_rows(
+                        &mut rows,
+                        extra_words,
+                        true,
+                        limit,
+                        seen_rowids,
+                        seen,
+                        out,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let column = if check_path {
+            "e.path_folded"
+        } else {
+            "e.name_folded"
+        };
+        let mut sql = String::from(
+            "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+             FROM file_index_name_grams AS g
+             CROSS JOIN file_index_entries AS e ON e.rowid = g.entry_rowid
+             WHERE g.gram = ?1",
+        );
+        let mut bind_values: Vec<Value> = Vec::with_capacity(filter_words.len() + 2);
+        bind_values.push(Value::Text(anchor.to_string()));
+
+        for word in filter_words {
+            let idx = bind_values.len() + 1;
+            sql.push_str(&format!(" AND INSTR({column}, ?{idx}) > 0"));
+            bind_values.push(Value::Text((*word).to_string()));
+        }
+        if extra_words.is_empty() {
+            let idx = bind_values.len() + 1;
+            sql.push_str(&format!(" LIMIT ?{idx}"));
+            bind_values.push(Value::Integer(limit as i64));
+        }
+
+        let mut stmt = self.connection.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params_from_iter(bind_values))?;
+        collect_rows(
+            &mut rows,
+            extra_words,
+            check_path,
+            limit,
+            seen_rowids,
+            seen,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_dir_gram_matches(
+        &self,
+        anchor: &str,
+        filter_words: &[&str],
+        extra_words: &[String],
+        limit: usize,
+        seen_rowids: &mut Vec<i64>,
+        seen: &mut Option<HashSet<i64>>,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), StoreError> {
+        if extra_words.is_empty() {
+            match filter_words {
+                [] => {
+                    let mut stmt = self.connection.prepare_cached(
+                        "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM file_index_dir_grams AS g
+                         CROSS JOIN file_index_entries AS e ON e.dir_id = g.dir_id
+                         WHERE g.gram = ?1
+                         LIMIT ?2",
+                    )?;
+                    let mut rows = stmt.query(params![anchor, limit as i64])?;
+                    return collect_rows(
+                        &mut rows,
+                        extra_words,
+                        true,
+                        limit,
+                        seen_rowids,
+                        seen,
+                        out,
+                    );
+                }
+                [w0] => {
+                    let mut stmt = self.connection.prepare_cached(
+                        "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM file_index_dir_grams AS g
+                         CROSS JOIN file_index_entries AS e ON e.dir_id = g.dir_id
+                         WHERE g.gram = ?1 AND INSTR(e.path_folded, ?2) > 0
+                         LIMIT ?3",
+                    )?;
+                    let mut rows = stmt.query(params![anchor, *w0, limit as i64])?;
+                    return collect_rows(
+                        &mut rows,
+                        extra_words,
+                        true,
+                        limit,
+                        seen_rowids,
+                        seen,
+                        out,
+                    );
+                }
+                [w0, w1] => {
+                    let mut stmt = self.connection.prepare_cached(
+                        "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM file_index_dir_grams AS g
+                         CROSS JOIN file_index_entries AS e ON e.dir_id = g.dir_id
+                         WHERE g.gram = ?1
+                           AND INSTR(e.path_folded, ?2) > 0
+                           AND INSTR(e.path_folded, ?3) > 0
+                         LIMIT ?4",
+                    )?;
+                    let mut rows = stmt.query(params![anchor, *w0, *w1, limit as i64])?;
+                    return collect_rows(
+                        &mut rows,
+                        extra_words,
+                        true,
+                        limit,
+                        seen_rowids,
+                        seen,
+                        out,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let mut sql = String::from(
+            "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+             FROM file_index_dir_grams AS g
+             CROSS JOIN file_index_entries AS e ON e.dir_id = g.dir_id
+             WHERE g.gram = ?1",
+        );
+        let mut bind_values: Vec<Value> = Vec::with_capacity(filter_words.len() + 2);
+        bind_values.push(Value::Text(anchor.to_string()));
 
         for word in filter_words {
             let idx = bind_values.len() + 1;
@@ -1225,6 +1653,8 @@ impl IndexStore {
         self.connection.execute_batch(
             "DELETE FROM file_index_entries;
              DELETE FROM file_index_dir_texts;
+             DELETE FROM file_index_name_grams;
+             DELETE FROM file_index_dir_grams;
              DELETE FROM file_index_dirs;
              DELETE FROM file_index_meta;",
         )?;
@@ -1279,34 +1709,7 @@ impl Backing for IndexStore {
             Ok(transaction) => transaction,
             Err(_) => return,
         };
-        if let Ok(mut del) =
-            transaction.prepare_cached("DELETE FROM file_index_entries WHERE parent = ?1")
-        {
-            let _ = del.execute(params![dir]);
-        }
-        let mut last_dir: Option<(String, i64)> = None;
-        if let Ok(mut ins) = transaction.prepare_cached(UPSERT_ENTRY_SQL) {
-            for entry in rows {
-                let name_folded = fold(&entry.name);
-                let path_folded = fold(&entry.path);
-                let dir_folded = compute_dir_folded(&name_folded, &path_folded);
-                let Ok(dir_id) = resolve_dir_id(&transaction, dir_folded, &mut last_dir) else {
-                    continue;
-                };
-                let _ = ins.execute(params![
-                    entry.path,
-                    entry.name,
-                    entry.parent,
-                    entry.size as i64,
-                    entry.modified_ns,
-                    i64::from(entry.is_dir),
-                    name_folded,
-                    path_folded,
-                    dir_folded,
-                    dir_id
-                ]);
-            }
-        }
+        let _ = rewrite_entries_in_conn(&transaction, dir, rows);
         let _ = transaction.commit();
     }
 
@@ -1318,15 +1721,7 @@ impl Backing for IndexStore {
             Ok(transaction) => transaction,
             Err(_) => return,
         };
-        if let (Ok(mut del_entries), Ok(mut del_dir)) = (
-            transaction.prepare_cached("DELETE FROM file_index_entries WHERE parent = ?1"),
-            transaction.prepare_cached("DELETE FROM file_index_dirs WHERE path = ?1"),
-        ) {
-            for dir in dirs {
-                let _ = del_entries.execute(params![dir]);
-                let _ = del_dir.execute(params![dir]);
-            }
-        }
+        let _ = forget_dirs_in_conn(&transaction, dirs);
         let _ = transaction.commit();
     }
 }
@@ -1423,10 +1818,144 @@ fn compute_dir_folded<'a>(name_folded: &str, path_folded: &'a str) -> &'a str {
     path_folded
 }
 
+/// Extract sorted, deduplicated byte ranges of all 1-character and 2-character
+/// Unicode substrings of `text` into `out` without allocating per gram.
+fn extract_short_gram_ranges(text: &str, out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut prev_start: Option<usize> = None;
+    for (start, ch) in text.char_indices() {
+        let end = start + ch.len_utf8();
+        out.push((start, end));
+        if let Some(prev) = prev_start {
+            out.push((prev, end));
+        }
+        prev_start = Some(start);
+    }
+    out.sort_unstable_by(|&(a0, a1), &(b0, b1)| text[a0..a1].cmp(&text[b0..b1]));
+    out.dedup_by(|&mut (a0, a1), &mut (b0, b1)| text[a0..a1] == text[b0..b1]);
+}
+
+fn delete_name_grams_for_entry(
+    conn: &Connection,
+    rowid: i64,
+    name_folded: &str,
+    ranges: &mut Vec<(usize, usize)>,
+) -> Result<(), rusqlite::Error> {
+    extract_short_gram_ranges(name_folded, ranges);
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let mut del = conn
+        .prepare_cached("DELETE FROM file_index_name_grams WHERE gram = ?1 AND entry_rowid = ?2")?;
+    for &(start, end) in ranges.iter() {
+        del.execute(params![&name_folded[start..end], rowid])?;
+    }
+    Ok(())
+}
+
+fn delete_name_grams_for_parent(
+    conn: &Connection,
+    parent: &str,
+    ranges: &mut Vec<(usize, usize)>,
+) -> Result<(), rusqlite::Error> {
+    let mut sel =
+        conn.prepare_cached("SELECT rowid, name_folded FROM file_index_entries WHERE parent = ?1")?;
+    let mut rows = sel.query(params![parent])?;
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        let name_folded: String = row.get(1)?;
+        delete_name_grams_for_entry(conn, rowid, &name_folded, ranges)?;
+    }
+    Ok(())
+}
+
+fn rewrite_entries_in_conn(
+    conn: &Connection,
+    dir: &str,
+    rows: &[Entry],
+) -> Result<(), rusqlite::Error> {
+    let mut gram_ranges: Vec<(usize, usize)> = Vec::with_capacity(64);
+    delete_name_grams_for_parent(conn, dir, &mut gram_ranges)?;
+    {
+        let mut del = conn.prepare_cached("DELETE FROM file_index_entries WHERE parent = ?1")?;
+        del.execute(params![dir])?;
+    }
+
+    let mut last_dir: Option<(String, i64)> = None;
+    let mut ins = conn.prepare_cached(UPSERT_ENTRY_RETURNING_SQL)?;
+    let mut ins_gram = conn.prepare_cached(
+        "INSERT OR IGNORE INTO file_index_name_grams (gram, entry_rowid) VALUES (?1, ?2)",
+    )?;
+    let mut sel_existing =
+        conn.prepare_cached("SELECT rowid, name_folded FROM file_index_entries WHERE path = ?1")?;
+
+    for entry in rows {
+        let name_folded = fold(&entry.name);
+        let path_folded = fold(&entry.path);
+        let dir_folded = compute_dir_folded(&name_folded, &path_folded);
+        if entry.parent != dir {
+            if let Some((old_rowid, old_name_folded)) = sel_existing
+                .query_row(params![entry.path], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?
+            {
+                if old_name_folded != name_folded {
+                    delete_name_grams_for_entry(
+                        conn,
+                        old_rowid,
+                        &old_name_folded,
+                        &mut gram_ranges,
+                    )?;
+                }
+            }
+        }
+        let Ok(dir_id) = resolve_dir_id(conn, dir_folded, &mut last_dir, true) else {
+            continue;
+        };
+        let Ok(entry_rowid) = ins.query_row(
+            params![
+                entry.path,
+                entry.name,
+                entry.parent,
+                entry.size as i64,
+                entry.modified_ns,
+                i64::from(entry.is_dir),
+                name_folded,
+                path_folded,
+                dir_folded,
+                dir_id
+            ],
+            |row| row.get::<_, i64>(0),
+        ) else {
+            continue;
+        };
+        extract_short_gram_ranges(&name_folded, &mut gram_ranges);
+        for &(start, end) in &gram_ranges {
+            let _ = ins_gram.execute(params![&name_folded[start..end], entry_rowid]);
+        }
+    }
+    Ok(())
+}
+
+fn forget_dirs_in_conn(conn: &Connection, dirs: &[String]) -> Result<(), rusqlite::Error> {
+    let mut gram_ranges: Vec<(usize, usize)> = Vec::with_capacity(64);
+    let mut del_entries =
+        conn.prepare_cached("DELETE FROM file_index_entries WHERE parent = ?1")?;
+    let mut del_dir = conn.prepare_cached("DELETE FROM file_index_dirs WHERE path = ?1")?;
+    for dir in dirs {
+        delete_name_grams_for_parent(conn, dir, &mut gram_ranges)?;
+        del_entries.execute(params![dir])?;
+        del_dir.execute(params![dir])?;
+    }
+    Ok(())
+}
+
 fn resolve_dir_id(
     conn: &Connection,
     dir_folded: &str,
     cache: &mut Option<(String, i64)>,
+    populate_grams: bool,
 ) -> Result<i64, rusqlite::Error> {
     if let Some((cached, id)) = cache.as_ref() {
         if cached == dir_folded {
@@ -1444,8 +1973,19 @@ fn resolve_dir_id(
             let mut ins = conn.prepare_cached(
                 "INSERT OR IGNORE INTO file_index_dir_texts (dir_folded) VALUES (?1)",
             )?;
-            ins.execute(params![dir_folded])?;
-            sel.query_row(params![dir_folded], |row| row.get::<_, i64>(0))?
+            let inserted = ins.execute(params![dir_folded])?;
+            let id = sel.query_row(params![dir_folded], |row| row.get::<_, i64>(0))?;
+            if populate_grams && inserted > 0 {
+                let mut gram_ranges: Vec<(usize, usize)> = Vec::with_capacity(64);
+                extract_short_gram_ranges(dir_folded, &mut gram_ranges);
+                let mut ins_gram = conn.prepare_cached(
+                    "INSERT OR IGNORE INTO file_index_dir_grams (gram, dir_id) VALUES (?1, ?2)",
+                )?;
+                for &(start, end) in &gram_ranges {
+                    ins_gram.execute(params![&dir_folded[start..end], id])?;
+                }
+            }
+            id
         }
     };
     *cache = Some((dir_folded.to_string(), id));
@@ -1586,35 +2126,7 @@ impl Backing for ChunkedBacking<'_> {
 
     fn rewrite_entries(&mut self, dir: &str, rows: &[Entry]) {
         self.ensure_txn();
-        if let Ok(mut del) = self
-            .conn
-            .prepare_cached("DELETE FROM file_index_entries WHERE parent = ?1")
-        {
-            let _ = del.execute(params![dir]);
-        }
-        let mut last_dir: Option<(String, i64)> = None;
-        if let Ok(mut ins) = self.conn.prepare_cached(UPSERT_ENTRY_SQL) {
-            for entry in rows {
-                let name_folded = fold(&entry.name);
-                let path_folded = fold(&entry.path);
-                let dir_folded = compute_dir_folded(&name_folded, &path_folded);
-                let Ok(dir_id) = resolve_dir_id(self.conn, dir_folded, &mut last_dir) else {
-                    continue;
-                };
-                let _ = ins.execute(params![
-                    entry.path,
-                    entry.name,
-                    entry.parent,
-                    entry.size as i64,
-                    entry.modified_ns,
-                    i64::from(entry.is_dir),
-                    name_folded,
-                    path_folded,
-                    dir_folded,
-                    dir_id
-                ]);
-            }
-        }
+        let _ = rewrite_entries_in_conn(self.conn, dir, rows);
         self.pending_dirs += 1;
     }
 
@@ -1623,20 +2135,7 @@ impl Backing for ChunkedBacking<'_> {
             return;
         }
         self.ensure_txn();
-        if let Ok(mut del_entries) = self
-            .conn
-            .prepare_cached("DELETE FROM file_index_entries WHERE parent = ?1")
-        {
-            if let Ok(mut del_dir) = self
-                .conn
-                .prepare_cached("DELETE FROM file_index_dirs WHERE path = ?1")
-            {
-                for dir in dirs {
-                    let _ = del_entries.execute(params![dir]);
-                    let _ = del_dir.execute(params![dir]);
-                }
-            }
-        }
+        let _ = forget_dirs_in_conn(self.conn, dirs);
     }
 }
 
@@ -2351,6 +2850,279 @@ mod tests {
             .expect("fts accent query");
         assert_eq!(fts_hits.len(), 1);
         assert_eq!(fts_hits[0].name, "café.txt");
+    }
+
+    fn explain_query_plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare EXPLAIN QUERY PLAN");
+        stmt.query_map([], |row| row.get::<_, String>(3))
+            .expect("query EXPLAIN QUERY PLAN")
+            .map(|r| r.expect("plan row"))
+            .collect()
+    }
+
+    #[test]
+    fn short_query_plans_use_gram_and_prefix_indexes_without_table_scans() {
+        let mut store = IndexStore::open_in_memory().expect("store");
+        store.rewrite_entries(
+            "C:\\Users\\bench\\Projects\\alpha",
+            &[
+                entry(
+                    "C:\\Users\\bench\\Projects\\alpha\\main.rs",
+                    "C:\\Users\\bench\\Projects\\alpha",
+                    "main.rs",
+                    false,
+                ),
+                entry(
+                    "C:\\Users\\bench\\Projects\\alpha\\budget.xlsx",
+                    "C:\\Users\\bench\\Projects\\alpha",
+                    "budget.xlsx",
+                    false,
+                ),
+            ],
+        );
+
+        let prefix_plan = explain_query_plan(
+            &store.connection,
+            "SELECT rowid, path, name, parent, size, modified_ns, is_dir
+             FROM file_index_entries
+             WHERE name_folded >= 'rs' AND name_folded < 'rt'
+             LIMIT 400",
+        );
+        assert!(
+            prefix_plan
+                .iter()
+                .any(|line| line.contains("idx_file_index_name_folded")),
+            "expected idx_file_index_name_folded in prefix plan: {prefix_plan:?}"
+        );
+        assert!(
+            !prefix_plan
+                .iter()
+                .any(|line| line.contains("SCAN file_index_entries")),
+            "unexpected full scan in prefix plan: {prefix_plan:?}"
+        );
+
+        let name_gram_single_plan = explain_query_plan(
+            &store.connection,
+            "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+             FROM file_index_name_grams AS g
+             CROSS JOIN file_index_entries AS e ON e.rowid = g.entry_rowid
+             WHERE g.gram = 'zx'
+             LIMIT 400",
+        );
+        assert!(
+            name_gram_single_plan
+                .iter()
+                .any(|line| line.contains("SEARCH g USING PRIMARY KEY (gram=?)")),
+            "expected file_index_name_grams seek: {name_gram_single_plan:?}"
+        );
+        assert!(
+            !name_gram_single_plan
+                .iter()
+                .any(|line| line.contains("SCAN file_index_entries") || line.contains("SCAN e")),
+            "unexpected full scan in single-gram name plan: {name_gram_single_plan:?}"
+        );
+
+        let name_gram_multi_plan = explain_query_plan(
+            &store.connection,
+            "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+             FROM file_index_name_grams AS g0
+             CROSS JOIN file_index_name_grams AS g1
+               ON g1.gram = 'b' AND g1.entry_rowid = g0.entry_rowid
+             CROSS JOIN file_index_entries AS e ON e.rowid = g0.entry_rowid
+             WHERE g0.gram = 'a'
+             LIMIT 400",
+        );
+        assert!(
+            name_gram_multi_plan
+                .iter()
+                .any(|line| line.contains("SEARCH g0 USING PRIMARY KEY (gram=?)")),
+            "expected file_index_name_grams g0 seek: {name_gram_multi_plan:?}"
+        );
+        assert!(
+            name_gram_multi_plan
+                .iter()
+                .any(|line| line.contains("SEARCH g1 USING PRIMARY KEY (gram=? AND entry_rowid=?)")),
+            "expected file_index_name_grams g1 seek: {name_gram_multi_plan:?}"
+        );
+        assert!(
+            !name_gram_multi_plan
+                .iter()
+                .any(|line| line.contains("SCAN file_index_entries") || line.contains("SCAN e")),
+            "unexpected full scan in multi-word name plan: {name_gram_multi_plan:?}"
+        );
+
+        let dir_gram_plan = explain_query_plan(
+            &store.connection,
+            "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+             FROM file_index_dir_grams AS g
+             CROSS JOIN file_index_entries AS e ON e.dir_id = g.dir_id
+             WHERE g.gram = 'a' AND INSTR(e.path_folded, 'b') > 0
+             LIMIT 400",
+        );
+        assert!(
+            dir_gram_plan
+                .iter()
+                .any(|line| line.contains("SEARCH g USING PRIMARY KEY (gram=?)")),
+            "expected file_index_dir_grams seek: {dir_gram_plan:?}"
+        );
+        assert!(
+            dir_gram_plan
+                .iter()
+                .any(|line| line.contains("idx_file_index_dir_id")),
+            "expected idx_file_index_dir_id seek: {dir_gram_plan:?}"
+        );
+        assert!(
+            !dir_gram_plan
+                .iter()
+                .any(|line| line.contains("SCAN file_index_entries") || line.contains("SCAN e")),
+            "unexpected full scan in dir-gram plan: {dir_gram_plan:?}"
+        );
+    }
+
+    #[test]
+    fn migrate_upgrades_fold_v3_fts_v5_database_and_backfills_grams() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("v3_v5.sqlite3");
+
+        // Build a database at fold_version = 3, fts_version = 5 without gram tables.
+        {
+            let mut store = IndexStore::open(&db_path).expect("open store");
+            store.rewrite_entries(
+                "C:\\Users\\dabin\\alpha_dir",
+                &[
+                    entry(
+                        "C:\\Users\\dabin\\alpha_dir\\main.rs",
+                        "C:\\Users\\dabin\\alpha_dir",
+                        "main.rs",
+                        false,
+                    ),
+                    entry(
+                        "C:\\Users\\dabin\\alpha_dir\\beta_café.txt",
+                        "C:\\Users\\dabin\\alpha_dir",
+                        "beta_café.txt",
+                        false,
+                    ),
+                ],
+            );
+            store.remember_dirs(&[("C:\\Users\\dabin\\alpha_dir".to_string(), 777)]);
+            store.set_built_at(1_700_000_999).expect("built_at");
+            // Simulate a pre-gram database (fold_version=3, fts_version=5, no gram_version).
+            store
+                .connection
+                .execute_batch(
+                    "DROP TABLE file_index_name_grams;
+                     DROP TABLE file_index_dir_grams;
+                     DELETE FROM file_index_meta WHERE key = 'gram_version';",
+                )
+                .expect("strip gram tables");
+            store.close().expect("close pre-migration store");
+        }
+
+        let store = IndexStore::open(&db_path).expect("reopen and migrate");
+        assert_eq!(store.built_at().expect("built_at"), Some(1_700_000_999));
+        assert_eq!(store.counts().expect("counts"), (1, 2));
+
+        let gram_version: String = store
+            .connection
+            .query_row(
+                "SELECT value FROM file_index_meta WHERE key = 'gram_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("gram_version meta");
+        assert_eq!(gram_version, "1");
+
+        let rs_hits = store.search_candidates("rs", 20).expect("2-char query");
+        assert_eq!(rs_hits.len(), 1);
+        assert_eq!(rs_hits[0].name, "main.rs");
+
+        let accent_hits = store.search_candidates("é", 20).expect("1-char accent");
+        assert_eq!(accent_hits.len(), 1);
+        assert_eq!(accent_hits[0].name, "beta_café.txt");
+
+        let multi_hits = store
+            .search_candidates("al ma", 20)
+            .expect("multi-word path query");
+        assert_eq!(multi_hits.len(), 1);
+        assert_eq!(multi_hits[0].name, "main.rs");
+
+        let miss_hits = store.search_candidates("zx", 20).expect("2-char miss");
+        assert!(miss_hits.is_empty());
+    }
+
+    #[test]
+    fn short_gram_tables_track_updates_deletes_clear_and_separator_queries() {
+        let mut store = IndexStore::open_in_memory().expect("store");
+        store.rewrite_entries(
+            "C:\\dir_a",
+            &[
+                entry("C:\\dir_a\\zx_old.txt", "C:\\dir_a", "zx_old.txt", false),
+                entry("C:\\dir_a\\keep.rs", "C:\\dir_a", "keep.rs", false),
+            ],
+        );
+        store.rewrite_entries("C:\\", &[entry("C:\\root.txt", "C:\\", "root.txt", false)]);
+
+        assert_eq!(store.search_candidates("zx", 10).unwrap().len(), 1);
+
+        // Rewriting the directory removes stale grams for deleted files.
+        store.rewrite_entries(
+            "C:\\dir_a",
+            &[entry("C:\\dir_a\\keep.rs", "C:\\dir_a", "keep.rs", false)],
+        );
+        assert!(store.search_candidates("zx", 10).unwrap().is_empty());
+        let stale_zx: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM file_index_name_grams WHERE gram = 'zx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_zx, 0, "stale grams must be deleted on rewrite");
+
+        // Separator-spanning 2-char queries and pure-separator queries.
+        let sep_prefix = store.search_candidates("\\k \\k", 10).unwrap();
+        assert_eq!(sep_prefix.len(), 1);
+        assert_eq!(sep_prefix[0].name, "keep.rs");
+
+        let sep_suffix = store.search_candidates("a\\ a\\", 10).unwrap();
+        assert_eq!(sep_suffix.len(), 1);
+        assert_eq!(sep_suffix[0].name, "keep.rs");
+
+        let sep_only = store.search_candidates("\\ \\", 10).unwrap();
+        assert_eq!(sep_only.len(), 2);
+
+        // Forgetting a directory removes its entry grams.
+        store.forget_dirs(&["C:\\dir_a".to_string()]);
+        assert!(store.search_candidates("rs", 10).unwrap().is_empty());
+        let stale_rs: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM file_index_name_grams WHERE gram = 'rs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_rs, 0, "stale grams must be deleted on forget_dirs");
+
+        // Clearing empties both gram tables.
+        store.clear().expect("clear");
+        let name_gram_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM file_index_name_grams", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let dir_gram_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM file_index_dir_grams", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(name_gram_count, 0);
+        assert_eq!(dir_gram_count, 0);
     }
 
     mod prop_tests {
