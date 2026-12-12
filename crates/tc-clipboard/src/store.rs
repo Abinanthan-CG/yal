@@ -11,9 +11,10 @@
 //! point it at `%APPDATA%\yal`. The rules are upstream's; the file layout is
 //! this port's own.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::filter::ClipboardFilter;
 use crate::item::{ClipboardItem, EntryId, ItemKind, LoweredText, QueryMatcher, Timestamp};
@@ -247,7 +248,7 @@ impl ClipboardStore {
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "temp_store", "MEMORY")?;
         connection.pragma_update(None, "cache_size", -4000)?;
-        let store = ClipboardStore {
+        let mut store = ClipboardStore {
             connection,
             db_path,
             images_dir,
@@ -473,8 +474,15 @@ impl ClipboardStore {
     /// Upstream `ClipboardStore.remove(_:)`: a pin is a deliberate keep, so
     /// `remove` is the way to drop one.
     pub fn remove(&mut self, item: &ClipboardItem) -> Result<(), StoreError> {
-        self.connection
-            .execute("DELETE FROM items WHERE id = ?1", params![item.id])?;
+        {
+            let tx = self.connection.transaction()?;
+            tx.execute(
+                "DELETE FROM items_fts WHERE rowid IN (SELECT rowid FROM items WHERE id = ?1)",
+                params![item.id],
+            )?;
+            tx.execute("DELETE FROM items WHERE id = ?1", params![item.id])?;
+            tx.commit()?;
+        }
         self.retain_resident(|resident| resident.id != item.id);
         self.delete_blob(item);
         Ok(())
@@ -498,8 +506,15 @@ impl ClipboardStore {
             }
             paths
         };
-        self.connection
-            .execute("DELETE FROM items WHERE pinned_at IS NULL", [])?;
+        {
+            let tx = self.connection.transaction()?;
+            tx.execute(
+                "DELETE FROM items_fts WHERE rowid IN (SELECT rowid FROM items WHERE pinned_at IS NULL)",
+                [],
+            )?;
+            tx.execute("DELETE FROM items WHERE pinned_at IS NULL", [])?;
+            tx.commit()?;
+        }
         for path in stale {
             self.delete_owned_blob(&path);
         }
@@ -592,13 +607,43 @@ impl ClipboardStore {
             return Err(UpdateError::TooLong);
         }
         let (bloom_lo, bloom_hi) = text_trigram_bloom(Some(text));
-        let changed = self
-            .connection
-            .execute(
-                "UPDATE items SET text = ?1, bloom_lo = ?2, bloom_hi = ?3 WHERE id = ?4",
-                params![text, bloom_lo, bloom_hi, item.id],
-            )
-            .map_err(|_| UpdateError::WriteFailed)?;
+        let changed = {
+            let tx = self
+                .connection
+                .transaction()
+                .map_err(|_| UpdateError::WriteFailed)?;
+            let rowid: Option<i64> = tx
+                .query_row(
+                    "SELECT rowid FROM items WHERE id = ?1",
+                    params![item.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| UpdateError::WriteFailed)?;
+            let Some(rowid) = rowid else {
+                return Ok(None);
+            };
+            let updated = tx
+                .execute(
+                    "UPDATE items SET text = ?1, bloom_lo = ?2, bloom_hi = ?3 WHERE rowid = ?4",
+                    params![text, bloom_lo, bloom_hi, rowid],
+                )
+                .map_err(|_| UpdateError::WriteFailed)?;
+            if updated > 0 {
+                tx.execute("DELETE FROM items_fts WHERE rowid = ?1", params![rowid])
+                    .map_err(|_| UpdateError::WriteFailed)?;
+                if !text.is_empty() {
+                    let lower = lower_text_for_fts(text);
+                    tx.execute(
+                        "INSERT INTO items_fts(rowid, text_lower) VALUES(?1, ?2)",
+                        params![rowid, lower.as_ref()],
+                    )
+                    .map_err(|_| UpdateError::WriteFailed)?;
+                }
+            }
+            tx.commit().map_err(|_| UpdateError::WriteFailed)?;
+            updated
+        };
         if changed == 0 {
             return Ok(None);
         }
@@ -779,6 +824,8 @@ impl ClipboardStore {
                     "INSERT INTO items(id, kind, text, image_path, created_at, source_app, pinned_at, bloom_lo, bloom_hi) \
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
+                let mut fts_stmt =
+                    tx.prepare_cached("INSERT INTO items_fts(rowid, text_lower) VALUES(?1, ?2)")?;
                 for entry in sorted {
                     if !known.insert(entry_key(entry)) {
                         continue;
@@ -795,6 +842,13 @@ impl ClipboardStore {
                         bloom_lo,
                         bloom_hi
                     ])?;
+                    if let Some(text) = entry.text.as_deref() {
+                        if !text.is_empty() {
+                            let rowid = tx.last_insert_rowid();
+                            let lower = lower_text_for_fts(text);
+                            fts_stmt.execute(params![rowid, lower.as_ref()])?;
+                        }
+                    }
                     inserted += 1;
                 }
             }
@@ -871,9 +925,73 @@ impl ClipboardStore {
     /// Query SQLite for unpinned matching rows in `rowid DESC` order without
     /// loading the entire table into Rust memory.
     ///
-    /// Uses the 128-bit trigram bloom filter columns (`bloom_lo`, `bloom_hi`) to
-    /// reject non-matching rows in SQLite before running the exact Rust matcher.
+    /// Uses the `items_fts` FTS5 trigram index to fetch candidate rows and
+    /// verifies every candidate against the exact Rust [`QueryMatcher`]. Falls
+    /// back to a bloom-filtered scan when the query contains NUL bytes with no
+    /// `>= 3`-character NUL-free fragment.
     fn append_sqlite_unpinned_matches(
+        &self,
+        matcher: &QueryMatcher,
+        before_rowid: Option<i64>,
+        limit: usize,
+        out: &mut Vec<ClipboardItem>,
+    ) -> Result<(), StoreError> {
+        let Some(fts_query) = build_fts_query_for_needle(matcher.lower_str()) else {
+            return self.append_sqlite_unpinned_matches_scan(matcher, before_rowid, limit, out);
+        };
+        let mut added = 0usize;
+        if let Some(cutoff_rowid) = before_rowid {
+            let mut stmt = self.connection.prepare_cached(
+                "SELECT i.id, i.kind, i.text, i.image_path, i.created_at, i.source_app, i.pinned_at \
+                 FROM items_fts \
+                 JOIN items AS i ON i.rowid = items_fts.rowid \
+                 WHERE items_fts MATCH ?1 \
+                   AND i.rowid < ?2 \
+                   AND i.pinned_at IS NULL \
+                   AND i.text IS NOT NULL \
+                 ORDER BY i.rowid DESC",
+            )?;
+            let mut rows = stmt.query(params![fts_query, cutoff_rowid])?;
+            while let Some(row) = rows.next()? {
+                let text = get_str_ref(row, 2)?;
+                if !matcher.matches_text(text) {
+                    continue;
+                }
+                out.push(row_to_clipboard_item(row)?);
+                added += 1;
+                if added >= limit {
+                    break;
+                }
+            }
+        } else {
+            let mut stmt = self.connection.prepare_cached(
+                "SELECT i.id, i.kind, i.text, i.image_path, i.created_at, i.source_app, i.pinned_at \
+                 FROM items_fts \
+                 JOIN items AS i ON i.rowid = items_fts.rowid \
+                 WHERE items_fts MATCH ?1 \
+                   AND i.pinned_at IS NULL \
+                   AND i.text IS NOT NULL \
+                 ORDER BY i.rowid DESC",
+            )?;
+            let mut rows = stmt.query(params![fts_query])?;
+            while let Some(row) = rows.next()? {
+                let text = get_str_ref(row, 2)?;
+                if !matcher.matches_text(text) {
+                    continue;
+                }
+                out.push(row_to_clipboard_item(row)?);
+                added += 1;
+                if added >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fallback scan for queries whose NUL-free fragments are all shorter than
+    /// 3 characters and therefore cannot be prefiltered with FTS5 trigrams.
+    fn append_sqlite_unpinned_matches_scan(
         &self,
         matcher: &QueryMatcher,
         before_rowid: Option<i64>,
@@ -940,9 +1058,10 @@ impl ClipboardStore {
     }
 
     /// Write an entry to the database.
-    fn insert_row(&self, item: &ClipboardItem) -> Result<(), StoreError> {
+    fn insert_row(&mut self, item: &ClipboardItem) -> Result<(), StoreError> {
         let (bloom_lo, bloom_hi) = text_trigram_bloom(item.text.as_deref());
-        self.connection.execute(
+        let tx = self.connection.transaction()?;
+        tx.execute(
             "INSERT INTO items(id, kind, text, image_path, created_at, source_app, pinned_at, bloom_lo, bloom_hi) \
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -957,6 +1076,17 @@ impl ClipboardStore {
                 bloom_hi
             ],
         )?;
+        if let Some(text) = item.text.as_deref() {
+            if !text.is_empty() {
+                let rowid = tx.last_insert_rowid();
+                let lower = lower_text_for_fts(text);
+                tx.execute(
+                    "INSERT INTO items_fts(rowid, text_lower) VALUES(?1, ?2)",
+                    params![rowid, lower.as_ref()],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -965,11 +1095,37 @@ impl ClipboardStore {
     /// Upstream `ClipboardStore.reinsert(_:)`: a delete would take the row's
     /// derived text with it, so the row is rewritten instead.
     fn reinsert(&mut self, updated: &ClipboardItem) -> Result<(), StoreError> {
-        self.connection.execute(
-            "UPDATE items SET rowid = (SELECT COALESCE(MAX(rowid), 0) + 1 FROM items), \
-             created_at = ?1, pinned_at = ?2 WHERE id = ?3",
-            params![updated.created_at, updated.pinned_at, updated.id],
-        )?;
+        {
+            let tx = self.connection.transaction()?;
+            let existing: Option<(i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT rowid, text FROM items WHERE id = ?1",
+                    params![updated.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((old_rowid, text)) = existing {
+                let new_rowid: i64 =
+                    tx.query_row("SELECT COALESCE(MAX(rowid), 0) + 1 FROM items", [], |row| {
+                        row.get(0)
+                    })?;
+                tx.execute("DELETE FROM items_fts WHERE rowid = ?1", params![old_rowid])?;
+                tx.execute(
+                    "UPDATE items SET rowid = ?1, created_at = ?2, pinned_at = ?3 WHERE rowid = ?4",
+                    params![new_rowid, updated.created_at, updated.pinned_at, old_rowid],
+                )?;
+                if let Some(text) = text.as_deref() {
+                    if !text.is_empty() {
+                        let lower = lower_text_for_fts(text);
+                        tx.execute(
+                            "INSERT INTO items_fts(rowid, text_lower) VALUES(?1, ?2)",
+                            params![new_rowid, lower.as_ref()],
+                        )?;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
         self.retain_resident(|resident| resident.id != updated.id);
         self.items_lower
             .insert(0, LoweredText::from_option(updated.text.as_deref()));
@@ -1015,10 +1171,18 @@ impl ClipboardStore {
             }
             paths
         };
-        self.connection.execute(
-            "DELETE FROM items WHERE created_at < ?1 AND pinned_at IS NULL",
-            params![cutoff],
-        )?;
+        {
+            let tx = self.connection.transaction()?;
+            tx.execute(
+                "DELETE FROM items_fts WHERE rowid IN (SELECT rowid FROM items WHERE created_at < ?1 AND pinned_at IS NULL)",
+                params![cutoff],
+            )?;
+            tx.execute(
+                "DELETE FROM items WHERE created_at < ?1 AND pinned_at IS NULL",
+                params![cutoff],
+            )?;
+            tx.commit()?;
+        }
         for path in stale {
             self.delete_owned_blob(&path);
         }
@@ -1088,8 +1252,9 @@ impl ClipboardStore {
     }
 
     /// Create the schema, including the 128-bit trigram bloom filter columns
-    /// used to filter spilled unpinned rows in SQLite without full-text scans.
-    fn create_schema(&self) -> Result<(), StoreError> {
+    /// and the FTS5 trigram virtual table (`items_fts`) used to index spilled
+    /// clipboard text without full-table scans.
+    fn create_schema(&mut self) -> Result<(), StoreError> {
         self.connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS items(
                id TEXT NOT NULL UNIQUE,
@@ -1151,6 +1316,41 @@ impl ClipboardStore {
                 }
             }
         }
+        let has_fts = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !has_fts {
+            let tx = self.connection.transaction()?;
+            tx.execute_batch(
+                "CREATE VIRTUAL TABLE items_fts USING fts5(
+                   text_lower,
+                   tokenize='trigram case_sensitive 1',
+                   columnsize=0
+                 );",
+            )?;
+            {
+                let mut select =
+                    tx.prepare("SELECT rowid, text FROM items WHERE text IS NOT NULL")?;
+                let mut insert =
+                    tx.prepare("INSERT INTO items_fts(rowid, text_lower) VALUES(?1, ?2)")?;
+                let mut rows = select.query([])?;
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(0)?;
+                    let text = get_str_ref(row, 1)?;
+                    if !text.is_empty() {
+                        let lower = lower_text_for_fts(text);
+                        insert.execute(params![rowid, lower.as_ref()])?;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -1193,6 +1393,74 @@ impl ClipboardStore {
         }
         Ok(keys)
     }
+}
+
+/// Lowercase text for FTS5 trigram indexing so it matches `QueryMatcher::lower_str`
+/// without stripping diacritics, borrowing without allocation when already ASCII lowercase.
+#[inline]
+fn lower_text_for_fts(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    }
+}
+
+/// Build an FTS5 literal phrase query from an already-lowercased search needle.
+///
+/// Double quotes are escaped as `""`. Because SQLite FTS5 parses `MATCH`
+/// expressions as NUL-terminated C strings, needles containing `\0` are split
+/// into NUL-free fragments of at least 3 characters and joined with `AND`.
+/// Returns `None` if no `>= 3`-character NUL-free fragment exists, signalling
+/// the caller to fall back to a verified table scan.
+fn build_fts_query_for_needle(needle_lower: &str) -> Option<String> {
+    if !needle_lower.contains('\0') {
+        if needle_lower.chars().count() < 3 {
+            return None;
+        }
+        return Some(escape_fts_phrase(needle_lower));
+    }
+    let mut fragments: Vec<&str> = Vec::new();
+    for part in needle_lower.split('\0') {
+        if part.chars().count() >= 3 && !fragments.contains(&part) {
+            fragments.push(part);
+        }
+    }
+    if fragments.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(needle_lower.len() + fragments.len() * 7);
+    for (idx, part) in fragments.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(" AND ");
+        }
+        push_escaped_fts_phrase(part, &mut out);
+    }
+    Some(out)
+}
+
+#[inline]
+fn escape_fts_phrase(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len() + 2);
+    push_escaped_fts_phrase(fragment, &mut out);
+    out
+}
+
+#[inline]
+fn push_escaped_fts_phrase(fragment: &str, out: &mut String) {
+    out.push('"');
+    if fragment.contains('"') {
+        for ch in fragment.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+    } else {
+        out.push_str(fragment);
+    }
+    out.push('"');
 }
 
 /// Compute a 128-bit trigram bloom filter over already-lowercased UTF-8 bytes.

@@ -1837,6 +1837,384 @@ fn trim_window_caps_unpinned_entries_without_evicting_new_items_over_pins() {
         .any(|entry| entry.text.as_deref() == Some("brand new")));
 }
 
+#[test]
+fn spilled_search_uses_fts5_query_plan() {
+    let (_dir, mut store) = store();
+    let now = crate::store::now_millis();
+    let mut seed = Vec::with_capacity(MEMORY_WINDOW + 20);
+    for i in 0..(MEMORY_WINDOW + 20) {
+        let mut item = ClipboardItem::text(format!("spilled plan entry {i} target_token"), None);
+        item.created_at = now - ((MEMORY_WINDOW + 20 - i) as i64) * 1000;
+        seed.push(item);
+    }
+    store.import_entries(&seed).expect("import entries");
+
+    let conn = rusqlite::Connection::open(store.db_path()).expect("open sqlite db");
+    let mut stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT i.id, i.kind, i.text, i.image_path, i.created_at, i.source_app, i.pinned_at \
+             FROM items_fts \
+             JOIN items AS i ON i.rowid = items_fts.rowid \
+             WHERE items_fts MATCH ?1 \
+               AND i.rowid < ?2 \
+               AND i.pinned_at IS NULL \
+               AND i.text IS NOT NULL \
+             ORDER BY i.rowid DESC",
+        )
+        .expect("prepare explain query plan");
+    let details: Vec<String> = stmt
+        .query_map(rusqlite::params!["\"target_token\"", 500i64], |row| {
+            row.get::<_, String>(3)
+        })
+        .expect("run explain")
+        .map(|row| row.expect("detail row"))
+        .collect();
+    let plan = details.join("\n");
+    assert!(
+        plan.contains("items_fts") && plan.contains("VIRTUAL TABLE"),
+        "expected FTS5 virtual table lookup in query plan, got:\n{plan}"
+    );
+    assert!(
+        !plan.contains("SCAN i\n") && !plan.ends_with("SCAN i") && !plan.contains("SCAN items "),
+        "spilled search fell back to a full scan of items:\n{plan}"
+    );
+}
+
+#[test]
+fn opening_existing_database_backfills_items_fts_without_data_loss() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("clipboard.sqlite3");
+    let now = crate::store::now_millis();
+    let total_rows = MEMORY_WINDOW + 15;
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create legacy db");
+        conn.execute_batch(
+            "CREATE TABLE items(
+               id TEXT NOT NULL UNIQUE,
+               kind TEXT NOT NULL,
+               text TEXT,
+               image_path TEXT,
+               created_at INTEGER NOT NULL,
+               source_app TEXT,
+               pinned_at INTEGER
+             );
+             CREATE INDEX items_created_at ON items(created_at);
+             CREATE INDEX items_pinned_at ON items(pinned_at) WHERE pinned_at IS NOT NULL;",
+        )
+        .expect("create legacy schema");
+
+        let mut insert = conn
+            .prepare(
+                "INSERT INTO items(id, kind, text, image_path, created_at, source_app, pinned_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, NULL, NULL)",
+            )
+            .expect("prepare legacy insert");
+        for i in 0..total_rows {
+            let id = crate::store::new_entry_id();
+            let created_at = now - ((total_rows - i) as i64) * 1000;
+            match i {
+                0 => insert
+                    .execute(rusqlite::params![
+                        id,
+                        "text",
+                        "Legacy ASCII SpilledMarker",
+                        Option::<String>::None,
+                        created_at
+                    ])
+                    .expect("insert legacy ascii"),
+                1 => insert
+                    .execute(rusqlite::params![
+                        id,
+                        "text",
+                        "Legacy Café 日本語テスト",
+                        Option::<String>::None,
+                        created_at
+                    ])
+                    .expect("insert legacy unicode"),
+                2 => insert
+                    .execute(rusqlite::params![
+                        id,
+                        "text",
+                        "Legacy \"quoted::phrase\" entry",
+                        Option::<String>::None,
+                        created_at
+                    ])
+                    .expect("insert legacy quoted"),
+                3 => insert
+                    .execute(rusqlite::params![
+                        id,
+                        "image",
+                        Option::<String>::None,
+                        "/tmp/fake-legacy-image.png",
+                        created_at
+                    ])
+                    .expect("insert legacy image"),
+                _ => insert
+                    .execute(rusqlite::params![
+                        id,
+                        "text",
+                        format!("filler row {i}"),
+                        Option::<String>::None,
+                        created_at
+                    ])
+                    .expect("insert legacy filler"),
+            };
+        }
+    }
+
+    let mut store = ClipboardStore::open(dir.path()).expect("open existing db");
+    store.load().expect("load existing db");
+
+    let mut stored_count = 0usize;
+    store
+        .for_each_stored_item(|_| stored_count += 1)
+        .expect("iterate stored items");
+    assert_eq!(stored_count, total_rows);
+
+    let ascii_hits = store.search("spilledmarker", ClipboardFilter::All);
+    assert_eq!(ascii_hits.len(), 1);
+    assert_eq!(
+        ascii_hits[0].text.as_deref(),
+        Some("Legacy ASCII SpilledMarker")
+    );
+
+    let unicode_hits = store.search("café 日本語", ClipboardFilter::All);
+    assert_eq!(unicode_hits.len(), 1);
+    assert_eq!(
+        unicode_hits[0].text.as_deref(),
+        Some("Legacy Café 日本語テスト")
+    );
+
+    let quoted_hits = store.search("\"quoted::phrase\"", ClipboardFilter::All);
+    assert_eq!(quoted_hits.len(), 1);
+    assert_eq!(
+        quoted_hits[0].text.as_deref(),
+        Some("Legacy \"quoted::phrase\" entry")
+    );
+}
+
+#[test]
+fn spilled_search_handles_unicode_quotes_nul_and_all_mutations() {
+    let (_dir, mut store) = store();
+    let now = crate::store::now_millis();
+
+    let mut seed = Vec::with_capacity(MEMORY_WINDOW + 16);
+    let special_texts = [
+        "SpilledAscii AlphaToken",
+        "Café Crème 日本語テスト",
+        "Turkish İSTANBUL and Kelvin",
+        "say \"quoted::call(42)\" now",
+        "prefix\0nul_fragment_match\0suffix",
+        "short_nul ab\0cd end",
+        "to_be_edited_spilled_original",
+        "to_be_promoted_spilled_entry",
+        "to_be_pinned_then_unpinned_entry",
+        "to_be_removed_spilled_entry",
+    ];
+    for (idx, text) in special_texts.iter().enumerate() {
+        let mut item = ClipboardItem::text(*text, None);
+        item.created_at = now - ((MEMORY_WINDOW + 100 - idx) as i64) * 1000;
+        seed.push(item);
+    }
+    // Add one file entry that will also spill.
+    let mut spilled_file = ClipboardItem::file("/projects/spilled_report_file.rs", None);
+    spilled_file.created_at = now - ((MEMORY_WINDOW + 80) as i64) * 1000;
+    seed.push(spilled_file);
+
+    // Push all special entries past MEMORY_WINDOW with newer filler rows.
+    for i in 0..(MEMORY_WINDOW + 5) {
+        let mut filler = ClipboardItem::text(format!("resident filler {i}"), None);
+        filler.created_at = now - ((MEMORY_WINDOW + 5 - i) as i64) * 1000;
+        seed.push(filler);
+    }
+    store.import_entries(&seed).expect("import seed");
+
+    // 1. ASCII, Unicode, diacritics, punctuation, quotes, file path, and NUL queries.
+    assert_eq!(
+        store.search("alphatoken", ClipboardFilter::All).len(),
+        1,
+        "ASCII case-insensitive spilled match"
+    );
+    assert_eq!(
+        store
+            .search("CAFÉ CRÈME 日本語", ClipboardFilter::All)
+            .len(),
+        1,
+        "Unicode & diacritics spilled match"
+    );
+    // Diacritics must not be stripped: searching "cafe" must not match "Café".
+    assert_eq!(
+        store.search("cafe crème", ClipboardFilter::All).len(),
+        0,
+        "diacritics must remain distinct"
+    );
+    assert_eq!(
+        store.search("kelvin", ClipboardFilter::All).len(),
+        1,
+        "Unicode Kelvin sign lowercasing match"
+    );
+    assert_eq!(
+        store
+            .search("\"quoted::call(42)\"", ClipboardFilter::All)
+            .len(),
+        1,
+        "double quotes and punctuation match"
+    );
+    assert_eq!(
+        store
+            .search("prefix\0nul_fragment_match", ClipboardFilter::All)
+            .len(),
+        1,
+        "NUL query with >=3-char fragment"
+    );
+    assert_eq!(
+        store.search("ab\0cd", ClipboardFilter::All).len(),
+        1,
+        "NUL query with only <3-char fragments (verified fallback scan)"
+    );
+    assert_eq!(
+        store
+            .search("spilled_report_file.rs", ClipboardFilter::File)
+            .len(),
+        1,
+        "spilled file entry match"
+    );
+
+    // 2. update_text on a spilled entry keeps items_fts synchronized.
+    let to_edit = store
+        .search("to_be_edited_spilled_original", ClipboardFilter::All)
+        .pop()
+        .expect("find spilled entry to edit");
+    store
+        .update_text("edited_spilled_replacement_text", &to_edit)
+        .expect("update_text");
+    assert!(
+        store
+            .search("to_be_edited_spilled_original", ClipboardFilter::All)
+            .is_empty(),
+        "old text must not match after update_text"
+    );
+    assert_eq!(
+        store
+            .search("edited_spilled_replacement_text", ClipboardFilter::All)
+            .len(),
+        1,
+        "new text must match after update_text"
+    );
+
+    // 3. promote rewrites rowid and keeps items_fts synchronized even after spilling again.
+    let to_promote = store
+        .search("to_be_promoted_spilled_entry", ClipboardFilter::All)
+        .pop()
+        .expect("find spilled entry to promote");
+    store.promote(&to_promote).expect("promote");
+    assert_eq!(
+        store.items().first().map(|item| item.id.as_str()),
+        Some(to_promote.id.as_str())
+    );
+
+    // 4. toggle_pinned (pin -> unpin rewrites rowid via reinsert) keeps items_fts synchronized.
+    let to_pin = store
+        .search("to_be_pinned_then_unpinned_entry", ClipboardFilter::All)
+        .pop()
+        .expect("find spilled entry to pin");
+    store.toggle_pinned(&to_pin).expect("pin");
+    let pinned_version = store
+        .items()
+        .iter()
+        .find(|item| item.id == to_pin.id)
+        .cloned()
+        .expect("pinned item is resident");
+    store.toggle_pinned(&pinned_version).expect("unpin");
+
+    // 5. remove on a spilled entry drops it from items_fts.
+    let to_remove = store
+        .search("to_be_removed_spilled_entry", ClipboardFilter::All)
+        .pop()
+        .expect("find spilled entry to remove");
+    store.remove(&to_remove).expect("remove");
+    assert!(
+        store
+            .search("to_be_removed_spilled_entry", ClipboardFilter::All)
+            .is_empty(),
+        "removed spilled entry must not match"
+    );
+
+    // 6. Push promoted and unpinned entries back past MEMORY_WINDOW using add_text/add_files,
+    //    then confirm both are still found in SQLite FTS5 at their rewritten rowids.
+    let mut extra = Vec::with_capacity(MEMORY_WINDOW + 2);
+    for i in 0..(MEMORY_WINDOW + 2) {
+        let mut item = ClipboardItem::text(format!("post-mutation filler {i}"), None);
+        item.created_at = crate::store::now_millis();
+        extra.push(item);
+    }
+    store.import_entries(&extra).expect("push past window");
+    store
+        .add_text("fresh_added_text_entry", None)
+        .expect("add_text");
+    store
+        .add_files(&["/tmp/fresh_added_file.txt".to_string()], None)
+        .expect("add_files");
+
+    assert_eq!(
+        store
+            .search("to_be_promoted_spilled_entry", ClipboardFilter::All)
+            .len(),
+        1,
+        "promoted entry must remain searchable after spilling again"
+    );
+    assert_eq!(
+        store
+            .search("to_be_pinned_then_unpinned_entry", ClipboardFilter::All)
+            .len(),
+        1,
+        "unpinned entry must remain searchable after spilling again"
+    );
+
+    // 7. Pin one entry, then clear_all removes unpinned entries from items_fts while keeping pin.
+    let pin_keep = store
+        .search("fresh_added_text_entry", ClipboardFilter::All)
+        .pop()
+        .expect("find fresh_added_text_entry");
+    store.toggle_pinned(&pin_keep).expect("pin keeper");
+    store.clear_all().expect("clear_all");
+    assert!(
+        store
+            .search("to_be_promoted_spilled_entry", ClipboardFilter::All)
+            .is_empty(),
+        "clear_all must clear unpinned entries from FTS"
+    );
+    assert_eq!(
+        store
+            .search("fresh_added_text_entry", ClipboardFilter::All)
+            .len(),
+        1,
+        "pinned entry must survive clear_all"
+    );
+
+    // 8. Prune deletes expired unpinned entries from items_fts.
+    let mut old_item = ClipboardItem::text("ancient_pruned_spilled_entry", None);
+    old_item.created_at = 1_000;
+    store.set_max_age(i64::MAX);
+    store.import_entries(&[old_item]).expect("import old entry");
+    assert_eq!(
+        store
+            .search("ancient_pruned_spilled_entry", ClipboardFilter::All)
+            .len(),
+        1
+    );
+    store.set_max_age(60_000);
+    store.enforce_limits().expect("prune expired");
+    assert!(
+        store
+            .search("ancient_pruned_spilled_entry", ClipboardFilter::All)
+            .is_empty(),
+        "pruned entry must be removed from FTS"
+    );
+}
+
 // MARK: - Property tests
 
 mod prop_tests {
