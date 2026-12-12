@@ -37,7 +37,7 @@ pub const MEMORY_WINDOW: usize = 1000;
 pub const SEARCH_LIMIT: usize = 200;
 
 /// The largest PNG blob accepted by [`ClipboardStore::add_image_png`].
-const MAX_IMAGE_PNG_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_IMAGE_PNG_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long the history keeps an entry, in days.
 ///
@@ -208,6 +208,17 @@ impl ClipboardChord {
         ClipboardChord::Command,
         ClipboardChord::ControlCommand,
     ];
+}
+
+/// Snapshot of the store's image directory and newest image entry, captured
+/// briefly under the clipboard mutex before off-lock encoding and disk I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageCaptureSnapshot {
+    /// Directory where this store persists its own PNG blobs.
+    pub images_dir: PathBuf,
+    /// `(entry_id, image_path)` of the newest clipboard entry when it is an
+    /// image with a path on disk.
+    pub newest_image: Option<(EntryId, String)>,
 }
 
 /// The clipboard history.
@@ -447,6 +458,53 @@ impl ClipboardStore {
             let _ = std::fs::remove_file(&blob_path);
             return Err(err);
         }
+        Ok(item)
+    }
+
+    /// Snapshot `images_dir` and the newest image entry `(id, image_path)` if
+    /// the current newest clipboard entry is an image.
+    pub fn image_capture_snapshot(&self) -> ImageCaptureSnapshot {
+        let newest_image = self.items.first().and_then(|newest| {
+            if newest.kind == ItemKind::Image {
+                newest
+                    .image_path
+                    .as_ref()
+                    .map(|path| (newest.id.clone(), path.clone()))
+            } else {
+                None
+            }
+        });
+        ImageCaptureSnapshot {
+            images_dir: self.images_dir.clone(),
+            newest_image,
+        }
+    }
+
+    /// Commit a pre-written `{id}.png` blob inside `images_dir` into SQLite and
+    /// the resident window, then prune expired entries.
+    ///
+    /// Callers must write `{images_dir}/{id}.png` before calling this method
+    /// and remove that file outside the mutex if this call fails.
+    pub fn commit_prepared_image(
+        &mut self,
+        id: &str,
+        source_bundle_id: Option<&str>,
+    ) -> Result<ClipboardItem, StoreError> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid clipboard image entry id",
+            )));
+        }
+        let blob_path = self.images_dir.join(format!("{id}.png"));
+        let image_path = blob_path.to_string_lossy().into_owned();
+        let mut item = ClipboardItem::image(image_path, source_bundle_id.map(str::to_string));
+        item.id = id.to_string();
+        self.insert(&item)?;
         Ok(item)
     }
 
@@ -1383,6 +1441,130 @@ mod image_tests {
         store.remove(&first).expect("remove image");
         assert!(store.items().is_empty());
         assert!(!first_path.exists());
+    }
+
+    #[test]
+    fn image_capture_snapshot_and_commit_prepared_image_validate_and_persist() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut store = ClipboardStore::open(dir.path()).expect("open store");
+
+        let empty_snap = store.image_capture_snapshot();
+        assert_eq!(empty_snap.images_dir, store.images_dir());
+        assert_eq!(empty_snap.newest_image, None);
+
+        // Invalid IDs (empty, path traversal, separators, NUL) are rejected.
+        for bad_id in ["", "../escape", "a/b", "a\\b", "foo.png", "bad\0id"] {
+            assert!(
+                store.commit_prepared_image(bad_id, None).is_err(),
+                "expected invalid id {bad_id:?} to fail"
+            );
+        }
+        assert!(store.items().is_empty());
+
+        // Stage a valid PNG blob and commit it.
+        let rgba = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        let png = crate::image_blob::encode_png_rgba(2, 1, &rgba).expect("encode png");
+        let id = new_entry_id();
+        let blob_path = empty_snap.images_dir.join(format!("{id}.png"));
+        std::fs::write(&blob_path, &png).expect("write staged png");
+
+        let committed = store
+            .commit_prepared_image(&id, Some("com.example.staged"))
+            .expect("commit prepared image");
+        assert_eq!(committed.id, id);
+        assert_eq!(committed.kind, ItemKind::Image);
+        assert_eq!(
+            committed.source_bundle_id.as_deref(),
+            Some("com.example.staged")
+        );
+        assert_eq!(
+            store.load_image_rgba(&committed).expect("load"),
+            Some((2, 1, rgba))
+        );
+
+        let img_snap = store.image_capture_snapshot();
+        assert_eq!(
+            img_snap.newest_image,
+            Some((committed.id, blob_path.to_string_lossy().into_owned()))
+        );
+
+        // Committing the same ID again fails with a SQLite UNIQUE constraint error.
+        assert!(store.commit_prepared_image(&id, None).is_err());
+
+        // Once a text entry becomes newest, newest_image is None.
+        store.add_text("newer text", None).expect("add text");
+        assert_eq!(store.image_capture_snapshot().newest_image, None);
+    }
+
+    #[test]
+    fn staged_off_lock_capture_allows_concurrent_search_and_cleans_up_duplicates() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(Mutex::new(
+            ClipboardStore::open(dir.path()).expect("open store"),
+        ));
+        store
+            .lock()
+            .unwrap()
+            .add_text("searchable entry", None)
+            .expect("seed text");
+
+        let width = 320u32;
+        let height = 240u32;
+        let rgba = vec![123u8; (width * height * 4) as usize];
+
+        let snapshot = store.lock().unwrap().image_capture_snapshot();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let store_reader = Arc::clone(&store);
+        let barrier_reader = Arc::clone(&barrier);
+        let reader = std::thread::spawn(move || {
+            barrier_reader.wait();
+            let hits = store_reader
+                .lock()
+                .unwrap()
+                .search("searchable", ClipboardFilter::All);
+            hits.len()
+        });
+
+        // Encode and stage outside the mutex while the reader thread searches.
+        barrier.wait();
+        let png = crate::image_blob::encode_png_rgba(width, height, &rgba).expect("encode");
+        let id = new_entry_id();
+        let tmp_path = snapshot.images_dir.join(format!(".{id}.png.tmp"));
+        let final_path = snapshot.images_dir.join(format!("{id}.png"));
+        std::fs::write(&tmp_path, &png).expect("write tmp");
+        std::fs::rename(&tmp_path, &final_path).expect("rename tmp");
+
+        assert_eq!(reader.join().expect("reader join"), 1);
+
+        let first = store
+            .lock()
+            .unwrap()
+            .commit_prepared_image(&id, Some("bench"))
+            .expect("commit");
+        assert!(final_path.exists());
+
+        // Simulate a concurrent duplicate staged while another identical image won.
+        let dup_id = new_entry_id();
+        let dup_path = snapshot.images_dir.join(format!("{dup_id}.png"));
+        std::fs::write(&dup_path, &png).expect("write dup staged");
+        let current_newest = store.lock().unwrap().image_capture_snapshot().newest_image;
+        assert_eq!(
+            current_newest
+                .as_ref()
+                .map(|(entry_id, _)| entry_id.as_str()),
+            Some(first.id.as_str())
+        );
+        let (_, newest_path) = current_newest.expect("newest image");
+        assert_eq!(
+            std::fs::read(&newest_path).ok().as_deref(),
+            Some(png.as_slice())
+        );
+        let _ = std::fs::remove_file(&dup_path);
+        assert!(!dup_path.exists());
+        assert_eq!(store.lock().unwrap().items().len(), 2);
     }
 
     mod prop_tests {
