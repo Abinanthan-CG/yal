@@ -2090,7 +2090,7 @@ mod tests {
         stores.record_clipboard_image(width, height, &rgba, Some("SnippingTool"));
         stores.record_clipboard_image(width, height, &rgba, Some("SnippingTool"));
 
-        let items = stores.search_clipboard("", ClipboardFilter::Images);
+        let items = stores.search_clipboard("", ClipboardFilter::Image);
         assert_eq!(items.len(), 1);
         assert_eq!(
             stores.load_clipboard_image_rgba(&items[0]),
@@ -2168,10 +2168,7 @@ mod tests {
             max_search_ms < 100.0,
             "search_clipboard stalled for {max_search_ms:.2} ms during image capture"
         );
-        assert_eq!(
-            stores.search_clipboard("", ClipboardFilter::Images).len(),
-            1
-        );
+        assert_eq!(stores.search_clipboard("", ClipboardFilter::Image).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
