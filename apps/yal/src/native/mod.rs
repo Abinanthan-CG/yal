@@ -63,9 +63,9 @@ use settings_window_bridge::{
     SettingsCaptureBridge, COMMAND_SETTINGS_CAPTURE_DONE,
 };
 use state::{
-    lock_or_recover, lock_shown, pop_to_root_policy, spawn_icon_worker, toast, update_with_toast,
-    CapturedHotkeyEvent, IconCache, Mode, RecordingTarget, Shown, COMMAND_SHOW_STATUS,
-    KEY_POSITION_X, KEY_POSITION_Y,
+    lock_or_recover, lock_shown, pop_to_root_policy, spawn_clipboard_thumb_worker,
+    spawn_icon_worker, toast, update_with_toast, CapturedHotkeyEvent, ClipboardThumbCache,
+    IconCache, Mode, RecordingTarget, Shown, COMMAND_SHOW_STATUS, KEY_POSITION_X, KEY_POSITION_Y,
 };
 
 pub struct NativePalette {
@@ -228,9 +228,18 @@ fn build(
     theme: Theme,
 ) -> Result<Palette, String> {
     let icons: Arc<Mutex<IconCache>> = Arc::new(Mutex::new(IconCache::default()));
+    let clipboard_thumbs: Arc<Mutex<ClipboardThumbCache>> =
+        Arc::new(Mutex::new(ClipboardThumbCache::default()));
     let handle_slot: Arc<Mutex<Option<PaletteHandle>>> = Arc::new(Mutex::new(None));
     let icon_tx = spawn_icon_worker(Arc::clone(&icons), Arc::clone(&handle_slot));
-    let shown: Arc<Mutex<Shown>> = Arc::new(Mutex::new(Shown::new(icons, icon_tx)));
+    let clipboard_thumb_tx =
+        spawn_clipboard_thumb_worker(Arc::clone(&clipboard_thumbs), Arc::clone(&handle_slot));
+    let shown: Arc<Mutex<Shown>> = Arc::new(Mutex::new(Shown::new(
+        icons,
+        icon_tx,
+        clipboard_thumbs,
+        clipboard_thumb_tx,
+    )));
     let context = context.map(Arc::new);
     let onboarding_window: Rc<RefCell<Option<OnboardingWindow>>> = Rc::new(RefCell::new(None));
     let onboarding_hotkey_label: Rc<RefCell<String>> =
