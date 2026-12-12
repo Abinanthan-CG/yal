@@ -17,6 +17,8 @@
 //! `**/…/**` pattern works as it is written. A path rule that starts with `~`
 //! is matched against the home folder, the same way a scope is stored.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The name the home folder is written as in a stored scope and in a rule.
@@ -204,17 +206,41 @@ impl IgnorePattern {
     }
 }
 
+/// Normalize a path string by replacing `\` with `/` and converting to lower
+/// case, appending the result to `out`.
+fn push_normalized_path(out: &mut String, input: &str) {
+    if input.is_ascii() {
+        out.reserve(input.len());
+        for b in input.bytes() {
+            let mapped = if b == b'\\' {
+                b'/'
+            } else {
+                b.to_ascii_lowercase()
+            };
+            out.push(mapped as char);
+        }
+    } else {
+        out.push_str(&input.replace('\\', "/").to_lowercase());
+    }
+}
+
 /// A path written with `/` separators and in lower case.
 fn path_text(path: &Path, home: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/").to_lowercase();
     if let Ok(rest) = path.strip_prefix(home) {
-        let rest = rest.to_string_lossy().replace('\\', "/").to_lowercase();
-        if rest.is_empty() {
+        let rest_cow = rest.to_string_lossy();
+        if rest_cow.is_empty() {
             return format!("{HOME_PREFIX}/");
         }
-        return format!("{HOME_PREFIX}/{rest}");
+        let mut out = String::with_capacity(HOME_PREFIX.len() + 1 + rest_cow.len());
+        out.push_str(HOME_PREFIX);
+        out.push('/');
+        push_normalized_path(&mut out, &rest_cow);
+        return out;
     }
-    text
+    let text_cow = path.to_string_lossy();
+    let mut out = String::with_capacity(text_cow.len());
+    push_normalized_path(&mut out, &text_cow);
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,26 +317,18 @@ fn token_matches(token: &GlobToken, ch: char) -> bool {
     }
 }
 
-/// Whether a name matches a shape.
-///
-/// `*` stands for any run of characters, `/` included; `?` for exactly one
-/// character; `[abc]` and `[a-z]` for a character class.
-pub fn glob_matches(shape: &str, name: &str) -> bool {
-    let shape: Vec<char> = shape.chars().collect();
-    let name: Vec<char> = name.chars().collect();
-    let tokens = compile_glob(&shape);
-
+fn glob_tokens_match(tokens: &[GlobToken], text: &[char]) -> bool {
     let mut ti = 0usize;
     let mut ni = 0usize;
     let mut star_ti: Option<usize> = None;
     let mut star_ni = 0usize;
 
-    while ni < name.len() {
+    while ni < text.len() {
         if ti < tokens.len() && matches!(tokens[ti], GlobToken::Star) {
             star_ti = Some(ti);
             star_ni = ni;
             ti += 1;
-        } else if ti < tokens.len() && token_matches(&tokens[ti], name[ni]) {
+        } else if ti < tokens.len() && token_matches(&tokens[ti], text[ni]) {
             ti += 1;
             ni += 1;
         } else if let Some(saved_ti) = star_ti {
@@ -329,18 +347,93 @@ pub fn glob_matches(shape: &str, name: &str) -> bool {
     ti == tokens.len()
 }
 
-/// The rules that keep things out of the index.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IgnoreRules {
-    patterns: Vec<IgnorePattern>,
+/// Whether a name matches a shape.
+///
+/// `*` stands for any run of characters, `/` included; `?` for exactly one
+/// character; `[abc]` and `[a-z]` for a character class.
+pub fn glob_matches(shape: &str, name: &str) -> bool {
+    let shape: Vec<char> = shape.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let tokens = compile_glob(&shape);
+    glob_tokens_match(&tokens, &name)
 }
 
+/// Pre-compiled representation of an `IgnoreRules` list for fast matching.
+#[derive(Debug, Clone, Default)]
+struct CompiledIgnoreRules {
+    exact: HashSet<String>,
+    words: Vec<String>,
+    paths: Vec<String>,
+    name_globs: Vec<Vec<GlobToken>>,
+    path_globs: Vec<Vec<GlobToken>>,
+}
+
+impl CompiledIgnoreRules {
+    fn from_patterns(patterns: &[IgnorePattern]) -> Self {
+        let mut compiled = Self::default();
+        for pattern in patterns {
+            if pattern.text.is_empty() {
+                continue;
+            }
+            match pattern.kind {
+                IgnorePatternKind::Exact => {
+                    compiled.exact.insert(pattern.text.to_lowercase());
+                }
+                IgnorePatternKind::Word => {
+                    compiled.words.push(pattern.text.to_lowercase());
+                }
+                IgnorePatternKind::Glob => {
+                    let shape: Vec<char> = pattern.text.to_lowercase().chars().collect();
+                    let tokens = compile_glob(&shape);
+                    if pattern.text.contains('/') {
+                        compiled.path_globs.push(tokens);
+                    } else {
+                        compiled.name_globs.push(tokens);
+                    }
+                }
+                IgnorePatternKind::Path => {
+                    let mut normalized = String::with_capacity(pattern.text.len());
+                    push_normalized_path(&mut normalized, &pattern.text);
+                    compiled.paths.push(normalized);
+                }
+            }
+        }
+        compiled
+    }
+
+    fn has_name_rules(&self) -> bool {
+        !self.exact.is_empty() || !self.words.is_empty() || !self.name_globs.is_empty()
+    }
+
+    fn has_path_rules(&self) -> bool {
+        !self.paths.is_empty() || !self.path_globs.is_empty()
+    }
+}
+
+/// The rules that keep things out of the index.
+#[derive(Debug, Clone, Default)]
+pub struct IgnoreRules {
+    patterns: Vec<IgnorePattern>,
+    compiled: CompiledIgnoreRules,
+}
+
+impl PartialEq for IgnoreRules {
+    fn eq(&self, other: &Self) -> bool {
+        self.patterns == other.patterns
+    }
+}
+
+impl Eq for IgnoreRules {}
+
 impl IgnoreRules {
+    fn from_patterns(patterns: Vec<IgnorePattern>) -> IgnoreRules {
+        let compiled = CompiledIgnoreRules::from_patterns(&patterns);
+        IgnoreRules { patterns, compiled }
+    }
+
     /// The rules the user wrote, with no built-in rules at all.
     pub fn empty() -> IgnoreRules {
-        IgnoreRules {
-            patterns: Vec::new(),
-        }
+        IgnoreRules::default()
     }
 
     /// The built-in rules plus the user's own.
@@ -351,7 +444,7 @@ impl IgnoreRules {
     pub fn with_user_patterns(user: Vec<IgnorePattern>) -> IgnoreRules {
         let mut patterns = IgnoreRules::defaults().patterns;
         patterns.extend(user);
-        IgnoreRules { patterns }
+        IgnoreRules::from_patterns(patterns)
     }
 
     /// The built-in rules.
@@ -405,7 +498,7 @@ impl IgnoreRules {
             .map(|text| IgnorePattern::exact(text))
             .collect();
         patterns.extend(path_rules.iter().map(|text| IgnorePattern::parse(text)));
-        IgnoreRules { patterns }
+        IgnoreRules::from_patterns(patterns)
     }
 
     /// The rules themselves.
@@ -423,11 +516,13 @@ impl IgnoreRules {
             .collect();
         self.patterns = IgnoreRules::defaults().patterns;
         self.patterns.extend(user);
+        self.compiled = CompiledIgnoreRules::from_patterns(&self.patterns);
     }
 
     /// Remove one rule by its text.
     pub fn remove(&mut self, text: &str) {
         self.patterns.retain(|pattern| pattern.text != text);
+        self.compiled = CompiledIgnoreRules::from_patterns(&self.patterns);
     }
 
     /// Whether a folder or a name is kept out of the index.
@@ -435,9 +530,64 @@ impl IgnoreRules {
     /// A folder that matches is never entered and never recorded; a file that
     /// matches is never recorded, but the folder around it still is.
     pub fn is_ignored(&self, name: &str, path: &Path, home: &Path) -> bool {
-        self.patterns
-            .iter()
-            .any(|pattern| pattern.matches(name, path, home))
+        if self.compiled.has_name_rules() {
+            let lower_name: Cow<'_, str> = if name
+                .bytes()
+                .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+            {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(name.to_lowercase())
+            };
+
+            if self.compiled.exact.contains(lower_name.as_ref()) {
+                return true;
+            }
+            if self
+                .compiled
+                .words
+                .iter()
+                .any(|word| lower_name.contains(word.as_str()))
+            {
+                return true;
+            }
+            if !self.compiled.name_globs.is_empty() {
+                let name_chars: Vec<char> = lower_name.chars().collect();
+                if self
+                    .compiled
+                    .name_globs
+                    .iter()
+                    .any(|tokens| glob_tokens_match(tokens, &name_chars))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if self.compiled.has_path_rules() {
+            let lower_path = path_text(path, home);
+            if self
+                .compiled
+                .paths
+                .iter()
+                .any(|rule| lower_path.contains(rule.as_str()))
+            {
+                return true;
+            }
+            if !self.compiled.path_globs.is_empty() {
+                let path_chars: Vec<char> = lower_path.chars().collect();
+                if self
+                    .compiled
+                    .path_globs
+                    .iter()
+                    .any(|tokens| glob_tokens_match(tokens, &path_chars))
+                {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 }
 
@@ -743,6 +893,50 @@ mod tests {
         assert!(!glob_matches("a[b", "ab"));
     }
 
+    #[test]
+    fn compiled_ignore_rules_preserve_edge_cases_and_equality() {
+        let home = home();
+        let rules = IgnoreRules::with_user_patterns(vec![
+            IgnorePattern::parse("   "),
+            IgnorePattern::exact(""),
+            IgnorePattern::exact("Café"),
+            IgnorePattern::parse("~/Movies"),
+            IgnorePattern::parse("a[b"),
+            IgnorePattern::parse("a[]b"),
+        ]);
+
+        // Empty/whitespace rules never match arbitrary files.
+        assert!(!rules.is_ignored(
+            "notes.txt",
+            &home.join("Documents").join("notes.txt"),
+            &home
+        ));
+
+        // Non-ASCII Unicode case folding matches str::to_lowercase().
+        assert!(rules.is_ignored("café", &home.join("café"), &home));
+        assert!(rules.is_ignored("CAFÉ", &home.join("CAFÉ"), &home));
+
+        // Tilde path rule matches inside home and does not match outside home.
+        assert!(rules.is_ignored("clip.mp4", &home.join("Movies").join("clip.mp4"), &home));
+        assert!(!rules.is_ignored("clip.mp4", Path::new("D:\\Backup\\Movies\\clip.mp4"), &home));
+
+        // Malformed glob brackets stay literal characters.
+        assert!(rules.is_ignored("a[b", &home.join("a[b"), &home));
+        assert!(!rules.is_ignored("ab", &home.join("ab"), &home));
+        assert!(rules.is_ignored("a[]b", &home.join("a[]b"), &home));
+        assert!(!rules.is_ignored("axb", &home.join("axb"), &home));
+
+        // PartialEq / Eq compares patterns as before.
+        let mut copy = rules.clone();
+        assert_eq!(rules, copy);
+        copy.remove("node_modules");
+        assert_ne!(rules, copy);
+        assert!(!copy.is_ignored("node_modules", &home.join("node_modules"), &home));
+        copy.restore_defaults();
+        assert!(copy.is_ignored("node_modules", &home.join("node_modules"), &home));
+        assert!(copy.is_ignored("café", &home.join("café"), &home));
+    }
+
     mod prop_tests {
         use super::*;
         use proptest::prelude::*;
@@ -855,6 +1049,55 @@ mod tests {
                 prop_assert!(pattern.matches(&name, &path, &home));
                 prop_assert!(pattern.matches(&name.to_lowercase(), &path, &home));
                 prop_assert!(!pattern.matches(&with_suffix, &path, &home));
+            }
+
+            #[test]
+            fn prop_ignore_rules_matches_per_pattern_equivalence(
+                raw_rules in prop::collection::vec(
+                    (any::<bool>(), arb_glob_text()),
+                    0..=16
+                ),
+                include_defaults in any::<bool>(),
+                in_home in any::<bool>(),
+                name in arb_candidate_name(),
+                subdir in arb_candidate_name(),
+            ) {
+                let home = PathBuf::from("C:\\Users\\dabin");
+                let path = if in_home {
+                    home.join(&subdir).join(&name)
+                } else {
+                    PathBuf::from("D:\\External").join(&subdir).join(&name)
+                };
+
+                let user_patterns: Vec<IgnorePattern> = raw_rules
+                    .into_iter()
+                    .map(|(is_exact, text)| {
+                        if is_exact {
+                            IgnorePattern::exact(&text)
+                        } else {
+                            IgnorePattern::parse(&text)
+                        }
+                    })
+                    .collect();
+
+                let rules = if include_defaults {
+                    IgnoreRules::with_user_patterns(user_patterns)
+                } else {
+                    IgnoreRules::from_patterns(user_patterns)
+                };
+
+                let expected = rules
+                    .patterns()
+                    .iter()
+                    .any(|pattern| pattern.matches(&name, &path, &home));
+                let actual = rules.is_ignored(&name, &path, &home);
+                prop_assert_eq!(
+                    actual,
+                    expected,
+                    "compiled IgnoreRules diverged from per-pattern matching for name={:?}, path={:?}",
+                    name,
+                    path
+                );
             }
         }
     }
