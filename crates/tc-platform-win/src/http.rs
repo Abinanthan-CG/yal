@@ -6,6 +6,7 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
@@ -35,12 +36,50 @@ impl Drop for WinHttpHandle {
     }
 }
 
+/// Process-wide WinHTTP session handle shared across concurrent requests for
+/// TCP/TLS connection pooling. Intentionally never closed until process exit.
+struct SharedWinHttpSession(*mut c_void);
+
+// SAFETY: WinHTTP session handles returned by `WinHttpOpen` are thread-safe for
+// concurrent `WinHttpConnect` calls across threads.
+unsafe impl Send for SharedWinHttpSession {}
+unsafe impl Sync for SharedWinHttpSession {}
+
+static SHARED_SESSION: OnceLock<SharedWinHttpSession> = OnceLock::new();
+static SESSION_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+fn shared_session() -> Result<*mut c_void, String> {
+    if let Some(session) = SHARED_SESSION.get() {
+        return Ok(session.0);
+    }
+    let _guard = crate::win_helpers::lock_or_recover(&SESSION_INIT_LOCK);
+    if let Some(session) = SHARED_SESSION.get() {
+        return Ok(session.0);
+    }
+    let agent = to_wide("YAL-Launcher/1.2");
+    let session = unsafe {
+        WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err("WinHttpOpen failed".to_string());
+    }
+    let _ = SHARED_SESSION.set(SharedWinHttpSession(session));
+    Ok(session)
+}
+
 // Field order is load-bearing: Rust drops fields in declaration order, and WinHTTP
-// requires child handles (`request`) to close before parent handles (`connect`, `session`).
+// requires child handles (`request`) to close before parent handles (`_connect`).
+// The shared session handle stays open for the lifetime of the process so WinHTTP
+// can pool TCP/TLS connections across requests.
 struct OpenHttpRequest {
     request: WinHttpHandle,
     _connect: WinHttpHandle,
-    _session: WinHttpHandle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,27 +192,9 @@ fn open_http_request(
         }
     }
 
-    let agent = to_wide("YAL-Launcher/1.2");
-    let session = unsafe {
-        WinHttpOpen(
-            PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    };
-    if session.is_null() {
-        return Err("WinHttpOpen failed".to_string());
-    }
-    let session = WinHttpHandle(session);
+    let session = shared_session()?;
 
-    let timeout = timeout_ms.max(1000);
-    unsafe {
-        let _ = WinHttpSetTimeouts(session.0, timeout, timeout, timeout, timeout);
-    }
-
-    let connect = unsafe { WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0) };
+    let connect = unsafe { WinHttpConnect(session, PCWSTR(host.as_ptr()), port, 0) };
     if connect.is_null() {
         return Err("WinHttpConnect failed".to_string());
     }
@@ -200,6 +221,11 @@ fn open_http_request(
         return Err("WinHttpOpenRequest failed".to_string());
     }
     let request = WinHttpHandle(request);
+
+    let timeout = timeout_ms.max(1000);
+    unsafe {
+        let _ = WinHttpSetTimeouts(request.0, timeout, timeout, timeout, timeout);
+    }
 
     for (name, value) in headers {
         let header_line = format!("{name}: {value}\r\n");
@@ -250,7 +276,6 @@ fn open_http_request(
     Ok(OpenHttpRequest {
         request,
         _connect: connect,
-        _session: session,
     })
 }
 
@@ -423,5 +448,214 @@ mod tests {
             2000
         )
         .is_err());
+    }
+
+    fn read_http_request_path(
+        stream: &mut std::net::TcpStream,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Option<String> {
+        use std::io::{ErrorKind, Read};
+        use std::sync::atomic::Ordering;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(_) => return None,
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]);
+        let path = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_string();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut remaining = content_length.saturating_sub(buf.len().saturating_sub(header_end));
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            match stream.read(&mut chunk[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => remaining -= n,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if stop.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        Some(path)
+    }
+
+    #[test]
+    fn shared_session_reuses_single_handle_and_pools_loopback_connections() {
+        use std::io::Write as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let first = shared_session().expect("initialize shared WinHTTP session") as usize;
+        assert_ne!(first, 0);
+        let handles: Vec<usize> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| scope.spawn(|| shared_session().expect("shared WinHTTP session") as usize))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().expect("session handle thread"))
+                .collect()
+        });
+        for handle in handles {
+            assert_eq!(handle, first);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::clone(&stop);
+        let conn_srv = Arc::clone(&connections);
+
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                conn_srv.fetch_add(1, Ordering::Relaxed);
+                let stop_worker = Arc::clone(&stop_srv);
+                workers.push(std::thread::spawn(move || {
+                    while read_http_request_path(&mut stream, &stop_worker).is_some() {
+                        let body = "pong";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if stream.write_all(resp.as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let url = format!("http://{addr}/ping");
+        for _ in 0..6 {
+            let body = https_get(&url, 5_000).expect("loopback GET should succeed");
+            assert_eq!(body, "pong");
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
+
+        let accepted = connections.load(Ordering::Relaxed);
+        assert!(
+            accepted < 6,
+            "expected shared WinHTTP session to pool connections across 6 requests, got {accepted}"
+        );
+    }
+
+    #[test]
+    fn per_request_timeouts_are_independent_across_concurrent_threads() {
+        use std::io::Write as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback timeout server");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let stop_worker = Arc::clone(&stop_srv);
+                workers.push(std::thread::spawn(move || {
+                    if let Some(path) = read_http_request_path(&mut stream, &stop_worker) {
+                        let delay_ms = if path == "/slow" { 1_800 } else { 1_300 };
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        let body = "ok";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let barrier = Barrier::new(2);
+        let slow_url = format!("http://{addr}/slow");
+        let medium_url = format!("http://{addr}/medium");
+
+        let (short_res, long_res) = std::thread::scope(|scope| {
+            let short_handle = scope.spawn(|| {
+                barrier.wait();
+                https_get(&slow_url, 1_000)
+            });
+            let long_handle = scope.spawn(|| {
+                barrier.wait();
+                https_get(&medium_url, 5_000)
+            });
+            (
+                short_handle.join().expect("short timeout thread"),
+                long_handle.join().expect("long timeout thread"),
+            )
+        });
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
+
+        assert!(
+            short_res.is_err(),
+            "1000ms request against 1800ms response should time out"
+        );
+        assert_eq!(
+            long_res.expect("5000ms request against 1300ms response should succeed"),
+            "ok"
+        );
     }
 }
