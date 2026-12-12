@@ -109,6 +109,7 @@ pub use windows::{
 };
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tc_platform::{Clock, FileSystem, Paths, Settings};
 
@@ -176,6 +177,7 @@ impl FileSystem for WindowsFileSystem {
 pub struct WindowsSettings {
     values: Mutex<BTreeMap<String, String>>,
     file: std::path::PathBuf,
+    revision: AtomicU64,
 }
 
 fn backup_file_path(file: &std::path::Path) -> std::path::PathBuf {
@@ -211,7 +213,20 @@ impl WindowsSettings {
         WindowsSettings {
             values: Mutex::new(values),
             file,
+            revision: AtomicU64::new(1),
         }
+    }
+
+    /// Monotonic revision counter that increments on every `set`, `set_batch`, and `reload`.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Return the current revision together with a consistent clone of all settings.
+    pub fn all_with_revision(&self) -> (u64, BTreeMap<String, String>) {
+        let guard = self.lock_values();
+        let rev = self.revision.load(Ordering::Acquire);
+        (rev, guard.clone())
     }
 
     /// Re-read the settings file from disk (falling back to `<file>.bak` if needed).
@@ -219,7 +234,9 @@ impl WindowsSettings {
         if let Some(fresh) = read_settings_map(&self.file)
             .or_else(|| read_settings_map(&backup_file_path(&self.file)))
         {
-            *self.lock_values() = fresh;
+            let mut guard = self.lock_values();
+            *guard = fresh;
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -257,6 +274,7 @@ impl WindowsSettings {
         }
 
         *guard = next;
+        self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }
@@ -290,6 +308,44 @@ mod tests {
         assert!(paths
             .settings_file
             .ends_with(std::path::Path::new(".config/tinycast/settings.json")));
+    }
+
+    #[test]
+    fn windows_settings_revision_increments_on_set_set_batch_and_reload() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "yal-win-settings-rev-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("settings.json");
+
+        let settings = WindowsSettings::load(file.clone());
+        let r0 = settings.revision();
+        assert!(r0 >= 1);
+
+        settings.set("a", "1").expect("set should succeed");
+        let r1 = settings.revision();
+        assert!(r1 > r0);
+
+        settings
+            .set_batch(&[("b", "2"), ("c", "3")])
+            .expect("set_batch should succeed");
+        let r2 = settings.revision();
+        assert!(r2 > r1);
+
+        std::fs::write(&file, r#"{"a":"9"}"#).expect("write updated settings");
+        settings.reload();
+        let r3 = settings.revision();
+        assert!(r3 > r2);
+        let (snap_rev, snap_all) = settings.all_with_revision();
+        assert_eq!(snap_rev, r3);
+        assert_eq!(snap_all.get("a").map(String::as_str), Some("9"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -407,6 +463,7 @@ mod tests {
         let live = WindowsSettings {
             values: Mutex::new(BTreeMap::new()),
             file,
+            revision: AtomicU64::new(1),
         };
         live.reload();
         assert_eq!(live.get("alpha").as_deref(), Some("1"));
@@ -576,6 +633,7 @@ mod tests {
                 let live = WindowsSettings {
                     values: Mutex::new(BTreeMap::new()),
                     file,
+                    revision: AtomicU64::new(1),
                 };
                 live.reload();
                 prop_assert_eq!(&live.all(), &bak_map);

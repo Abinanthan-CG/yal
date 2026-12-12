@@ -1,6 +1,7 @@
 //! Pure-native Win32 application shell: Direct2D palette, global hotkey
 //! engine, system tray icon, single-instance lock, and cross-process signals.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use tc_commands::catalog::{settings_key, CommandSettings};
@@ -20,7 +21,7 @@ use crate::launcher::{FileSearch, LauncherState, RANKING_FILE};
 use crate::lock_or_recover;
 use crate::native::{
     NativeContext, NativePalette, COMMAND_DISPATCH_HOTKEY, COMMAND_OPEN_SETTINGS,
-    INLINE_SNIPPET_PREFIX,
+    INLINE_SNIPPET_PREFIX, REFRESH_CLIPBOARD,
 };
 use crate::open::Runner;
 use crate::palette::PaletteState;
@@ -174,7 +175,12 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             }
         }
         if let Some(handle) = *lock_or_recover(&clip_handle_slot) {
-            tc_ui::post_refresh(handle);
+            if tc_ui::is_visible(handle) {
+                clip_features
+                    .refresh_reasons
+                    .fetch_or(REFRESH_CLIPBOARD, Ordering::Release);
+                tc_ui::post_refresh(handle);
+            }
         }
         true
     });

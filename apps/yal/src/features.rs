@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jiff::Zoned;
@@ -28,6 +28,7 @@ use tc_ui::PaletteHandle;
 
 use crate::launcher::{FileSearch, LauncherState};
 use crate::lock_or_recover;
+use crate::native::REFRESH_FILES;
 use crate::shell::INDEX_FILE;
 
 const EMOJI_PINS_FILE: &str = "emoji-pins.json";
@@ -746,6 +747,7 @@ pub struct FeatureStores {
     pub calc_history: Mutex<CalcHistoryStore>,
     pub color_history: Mutex<ColorHistoryStore>,
     pub file_indexing: Arc<AtomicBool>,
+    pub refresh_reasons: Arc<AtomicU32>,
 }
 
 impl FeatureStores {
@@ -788,6 +790,7 @@ impl FeatureStores {
                 paths.data_dir.join(COLOR_HISTORY_FILE),
             )),
             file_indexing: Arc::new(AtomicBool::new(false)),
+            refresh_reasons: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -1381,6 +1384,7 @@ impl FeatureStores {
             return;
         }
         let flag = Arc::clone(&self.file_indexing);
+        let refresh_reasons = Arc::clone(&self.refresh_reasons);
         let db_path = self.data_dir.join(INDEX_FILE);
         let home_dir = self.home_dir.clone();
 
@@ -1407,6 +1411,7 @@ impl FeatureStores {
                     launcher.set_file_search(FileSearch::new(store, home_dir, Vec::new()));
                 }
                 flag.store(false, Ordering::Release);
+                refresh_reasons.fetch_or(REFRESH_FILES, Ordering::Release);
                 if let Some(slot) = handle_slot {
                     if let Some(handle) = *lock_or_recover(&slot) {
                         tc_ui::post_refresh(handle);

@@ -6,7 +6,6 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use tc_clipboard::{ClipboardItem, ItemKind};
 use tc_core::CommandId;
-use tc_platform::Settings;
 use tc_platform_win::HotkeyTrigger;
 use tc_snippets::StoredSnippet;
 use tc_ui::{Color, Icon, IconBitmap, Model, PaletteReply, Row, ToastModel};
@@ -32,10 +31,25 @@ use crate::win_settings::{self, WIN_SETTING_SECTION};
 
 use super::settings::settings_model_for;
 use super::state::{
-    lookup_clipboard_thumb_in, lookup_or_queue_icon_in, ClipboardThumbMap, IconCache, Mode,
-    NativeContext, Shown, APPLICATIONS, INLINE_SNIPPET_PREFIX, QUICKLINK_SECTION,
+    lock_or_recover, lookup_clipboard_thumb_in, lookup_or_queue_icon_in, ClipboardThumbMap,
+    IconCache, Mode, NativeContext, Shown, APPLICATIONS, INLINE_SNIPPET_PREFIX, QUICKLINK_SECTION,
     RECORDING_HOTKEY_BADGE, ROOT_QUICKLINK_PREFIX, SNIPPET_SECTION,
 };
+
+#[cfg(test)]
+thread_local! {
+    static BUILD_ROOT_SEARCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_build_root_search_calls() {
+    BUILD_ROOT_SEARCH_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn build_root_search_calls() -> usize {
+    BUILD_ROOT_SEARCH_CALLS.with(std::cell::Cell::get)
+}
 
 pub(super) fn apply_recording_overlay(model: &mut Model, shown: &Shown) {
     if shown.recording_hotkey.is_some() {
@@ -129,7 +143,8 @@ pub(super) fn build_clipboard_screen_model(
 pub(super) fn supports_selection_detail_fast_path(mode: &Mode) -> bool {
     matches!(
         mode,
-        Mode::Files
+        Mode::Launcher
+            | Mode::Files
             | Mode::Clipboard
             | Mode::Snippets
             | Mode::Notes
@@ -137,6 +152,26 @@ pub(super) fn supports_selection_detail_fast_path(mode: &Mode) -> bool {
             | Mode::CalcHistory
             | Mode::ColorHistory
     )
+}
+
+pub(super) fn patch_launcher_row_icons(
+    model: &mut Model,
+    rows: &[ResultRow],
+    icons: &Mutex<IconCache>,
+) -> bool {
+    let cache = lock_or_recover(icons);
+    let mut patched = false;
+    for (row_ui, result) in model.rows.iter_mut().zip(rows.iter()).take(30) {
+        if row_ui.bitmap.is_some() || !matches!(result.kind.as_str(), APPLICATIONS | FILE_SECTION) {
+            continue;
+        }
+        if let Some(Some(bitmap)) = cache.entries.get(&result.target) {
+            row_ui.icon_key = Some(result.target.clone());
+            row_ui.bitmap = Some(Arc::clone(bitmap));
+            patched = true;
+        }
+    }
+    patched
 }
 
 pub(super) fn update_model_for_selection(
@@ -149,6 +184,7 @@ pub(super) fn update_model_for_selection(
     }
     let show_detail = shown.show_detail;
     let expected_rows = match &shown.mode {
+        Mode::Launcher => shown.rows.len(),
         Mode::Clipboard => shown.clipboard_items.len(),
         Mode::Files => shown.file_rows.len(),
         Mode::Snippets => {
@@ -186,6 +222,11 @@ pub(super) fn update_model_for_selection(
     };
 
     match &shown.mode {
+        Mode::Launcher => {
+            let primary = primary_action_for_row(shown.rows.get(clamped));
+            set_primary(model, primary);
+            true
+        }
         Mode::Clipboard => {
             let Some(ctx) = ctx else {
                 return false;
@@ -439,6 +480,9 @@ pub(super) fn build_root_search_rows(
     ctx: Option<&NativeContext>,
     query: &str,
 ) -> Vec<ResultRow> {
+    #[cfg(test)]
+    BUILD_ROOT_SEARCH_CALLS.with(|c| c.set(c.get() + 1));
+
     let base = launcher.search(query);
     let mut calc_rows = Vec::new();
     let mut app_rows = Vec::new();
@@ -464,7 +508,7 @@ pub(super) fn build_root_search_rows(
     let mut quicklink_rows = Vec::new();
 
     if let Some(ctx) = ctx {
-        let (exact_ids, prefix_ids) = hotkeys::find_alias_matches(&*ctx.settings, query);
+        let (exact_ids, prefix_ids) = ctx.hotkeys.find_alias_matches(&ctx.settings, query);
         exact_alias_rows.extend(
             exact_ids
                 .into_iter()
@@ -616,9 +660,9 @@ pub(super) fn primary_action_for_row(row: Option<&ResultRow>) -> &'static str {
 
 pub(super) fn is_compact_window_mode(ctx: Option<&NativeContext>) -> bool {
     ctx.is_some_and(|c| {
-        !c.settings
-            .get(tc_palette::KEY_WINDOW_MODE)
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("expanded"))
+        !c.hotkeys
+            .settings_snapshot(&c.settings)
+            .window_mode_expanded
     })
 }
 
@@ -644,40 +688,15 @@ pub(super) fn model_for_with_icons(
 ) -> Model {
     let clamped_sel = selected.min(rows.len().saturating_sub(1));
     let mut favorites: HashSet<String> = HashSet::new();
-    let mut aliases: HashMap<String, String> = HashMap::new();
-    let mut explicit_hotkeys: HashMap<String, Option<String>> = HashMap::new();
-    let mut window_mode_expanded = false;
-    if let Some(ctx) = ctx {
+    let settings_snapshot = ctx.map(|c| {
         if rows.iter().any(|r| r.kind == APPLICATIONS) {
-            favorites = ctx.features.favorite_ids().into_iter().collect();
+            favorites = c.features.favorite_ids().into_iter().collect();
         }
-        for (key, value) in ctx.settings.all() {
-            if key == tc_palette::KEY_WINDOW_MODE {
-                window_mode_expanded = value.trim().eq_ignore_ascii_case("expanded");
-            } else if let Some(entry_id) = key
-                .strip_prefix(hotkeys::ALIAS_PREFIX)
-                .filter(|s| !s.is_empty())
-            {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    aliases.insert(entry_id.to_string(), trimmed.to_string());
-                }
-            } else if let Some(entry_id) = key
-                .strip_prefix(hotkeys::HOTKEY_COMMAND_PREFIX)
-                .filter(|s| !s.is_empty())
-            {
-                let trimmed = value.trim();
-                if trimmed.eq_ignore_ascii_case(hotkeys::DISABLED_HOTKEY_VALUE) {
-                    explicit_hotkeys.insert(entry_id.to_string(), None);
-                } else if !trimmed.is_empty() {
-                    explicit_hotkeys.insert(
-                        entry_id.to_string(),
-                        HotkeyTrigger::parse(trimmed).map(|hk| hk.format()),
-                    );
-                }
-            }
-        }
-    }
+        c.hotkeys.settings_snapshot(&c.settings)
+    });
+    let window_mode_expanded = settings_snapshot
+        .as_deref()
+        .is_some_and(|s| s.window_mode_expanded);
     let default_hotkeys = ctx.map(|_| default_command_hotkey_labels());
 
     let ui_rows: Vec<Row> = rows
@@ -691,15 +710,15 @@ pub(super) fn model_for_with_icons(
                 }
                 row.shortcut = "★".to_string();
             }
-            if let Some(defaults) = default_hotkeys {
-                if let Some(alias) = aliases.get(&result.id) {
+            if let (Some(defaults), Some(snap)) = (default_hotkeys, settings_snapshot.as_deref()) {
+                if let Some(alias) = snap.aliases.get(&result.id) {
                     row.detail = if row.detail.is_empty() {
                         format!("alias: {alias}")
                     } else {
                         format!("{} · alias: {alias}", row.detail)
                     };
                 }
-                let hk_label = match explicit_hotkeys.get(&result.id) {
+                let hk_label = match snap.explicit_hotkeys.get(&result.id) {
                     Some(opt) => opt.as_deref(),
                     None => defaults.get(result.id.as_str()).map(String::as_str),
                 };

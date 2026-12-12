@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,11 @@ pub const COMMAND_OPEN_SETTINGS: u32 = 1;
 pub(super) const COMMAND_SHOW_STATUS: u32 = 2;
 pub const COMMAND_HOTKEY_CAPTURED: u32 = 3;
 pub const COMMAND_DISPATCH_HOTKEY: u32 = 4;
+
+pub const REFRESH_ICONS: u32 = 1 << 0;
+pub const REFRESH_CLIPBOARD: u32 = 1 << 1;
+pub const REFRESH_FILES: u32 = 1 << 2;
+pub const REFRESH_SHELL: u32 = 1 << 3;
 
 pub(super) const KEY_LAUNCHER_HOTKEY: &str = hotkeys::KEY_LEGACY_LAUNCHER_HOTKEY;
 pub(super) const KEY_RECORD_LAUNCHER_HOTKEY: &str = "hotkey.launcher.record";
@@ -247,10 +253,15 @@ pub(super) struct Shown {
     pub(super) settings_rows: Vec<SettingRow>,
     pub(super) icons: Arc<Mutex<IconCache>>,
     pub(super) icon_tx: Option<mpsc::Sender<String>>,
+    pub(super) refresh_reasons: Arc<AtomicU32>,
 }
 
 impl Shown {
-    pub(super) fn new(icons: Arc<Mutex<IconCache>>, icon_tx: mpsc::Sender<String>) -> Self {
+    pub(super) fn new(
+        icons: Arc<Mutex<IconCache>>,
+        icon_tx: mpsc::Sender<String>,
+        refresh_reasons: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             mode: Mode::Launcher,
             visible: false,
@@ -285,6 +296,7 @@ impl Shown {
             settings_rows: Vec::new(),
             icons,
             icon_tx: Some(icon_tx),
+            refresh_reasons,
         }
     }
 
@@ -426,6 +438,7 @@ pub(super) fn lock_shown(lock: &Arc<Mutex<Shown>>) -> std::sync::MutexGuard<'_, 
 pub(super) fn spawn_icon_worker(
     icons: Arc<Mutex<IconCache>>,
     handle_slot: Arc<Mutex<Option<PaletteHandle>>>,
+    refresh_reasons: Arc<AtomicU32>,
 ) -> mpsc::Sender<String> {
     let (tx, rx) = mpsc::channel::<String>();
     let _ = std::thread::Builder::new()
@@ -457,6 +470,7 @@ pub(super) fn spawn_icon_worker(
                     cache.entries.insert(target, extracted);
                 }
                 if decoded_any {
+                    refresh_reasons.fetch_or(REFRESH_ICONS, Ordering::Release);
                     if let Some(handle) = *lock_or_recover(&handle_slot) {
                         tc_ui::post_refresh(handle);
                     }
