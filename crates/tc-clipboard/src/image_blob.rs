@@ -43,7 +43,7 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> 
         raw.extend_from_slice(rgba.get(start..start + row_bytes)?);
     }
 
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(&raw).ok()?;
     let compressed = encoder.finish().ok()?;
 
@@ -224,15 +224,29 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// Precomputed 256-entry IEEE 802.3 CRC-32 lookup table (polynomial `0xedb88320`).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// Standard IEEE 802.3 CRC-32 over a PNG chunk type and payload.
 fn crc32(chunk_type: [u8; 4], data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     for &byte in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -349,5 +363,52 @@ mod tests {
         let last = png.len() - 1;
         png[last] ^= 0xff; // corrupt IEND CRC
         assert!(decode_png_rgba(&png).is_none());
+    }
+
+    #[test]
+    fn crc32_matches_ieee_802_3_test_vectors_and_bitwise_reference() {
+        fn bitwise_crc32(chunk_type: [u8; 4], data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &byte in chunk_type.iter().chain(data.iter()) {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        // Standard IEEE 802.3 check value for ASCII "123456789" is 0xcbf43926.
+        assert_eq!(crc32(*b"1234", b"56789"), 0xcbf4_3926);
+        // Standard PNG IEND chunk CRC over "IEND" with empty payload is 0xae426082.
+        assert_eq!(crc32(*b"IEND", &[]), 0xae42_6082);
+
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        assert_eq!(
+            crc32(*b"IDAT", &all_bytes),
+            bitwise_crc32(*b"IDAT", &all_bytes)
+        );
+        assert_eq!(crc32(*b"IHDR", &[0; 13]), bitwise_crc32(*b"IHDR", &[0; 13]));
+    }
+
+    #[test]
+    fn encode_fast_zlib_round_trips_larger_rgba_image() {
+        let width = 64u32;
+        let height = 48u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.push(((x * 5 + y) % 256) as u8);
+                rgba.push(((x + y * 7) % 256) as u8);
+                rgba.push(((x ^ y) % 256) as u8);
+                rgba.push(255);
+            }
+        }
+        let png = encode_png_rgba(width, height, &rgba).expect("encode fast PNG");
+        assert!(png.starts_with(PNG_SIGNATURE));
+        let (dw, dh, decoded) = decode_png_rgba(&png).expect("decode fast PNG");
+        assert_eq!((dw, dh), (width, height));
+        assert_eq!(decoded, rgba);
     }
 }

@@ -47,6 +47,6 @@ pub use policy::CapturePolicy;
 pub use qr::{decode_qr_codes_rgba, format_qr_hud_preview};
 pub use raycast::RaycastImport;
 pub use store::{
-    ClipboardChord, ClipboardDefaultAction, ClipboardRetention, ClipboardStore, StoreError,
-    UpdateError,
+    ClipboardChord, ClipboardDefaultAction, ClipboardRetention, ClipboardStore,
+    ImageCaptureSnapshot, StoreError, UpdateError,
 };

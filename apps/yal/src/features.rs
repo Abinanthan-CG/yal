@@ -873,9 +873,97 @@ impl FeatureStores {
         if width == 0 || height == 0 || rgba.is_empty() {
             return;
         }
-        self.with_clip_mut(|s| {
-            let _ = s.add_image_rgba(width, height, rgba, source);
-        });
+        let Some(snapshot) = lock_or_recover(&self.clipboard)
+            .as_ref()
+            .map(ClipboardStore::image_capture_snapshot)
+        else {
+            lock_or_recover(&self.paste_queue).note_external_change();
+            return;
+        };
+
+        let Some(png) = tc_clipboard::encode_png_rgba(width, height, rgba) else {
+            lock_or_recover(&self.paste_queue).note_external_change();
+            return;
+        };
+        if png.is_empty()
+            || png.len() > tc_clipboard::store::MAX_IMAGE_PNG_BYTES
+            || !png.starts_with(tc_clipboard::image_blob::PNG_SIGNATURE)
+        {
+            lock_or_recover(&self.paste_queue).note_external_change();
+            return;
+        }
+
+        if let Some((_, existing_path)) = snapshot.newest_image.as_ref() {
+            if std::fs::read(existing_path).ok().as_deref() == Some(png.as_slice()) {
+                lock_or_recover(&self.paste_queue).note_external_change();
+                return;
+            }
+        }
+
+        if std::fs::create_dir_all(&snapshot.images_dir).is_err() {
+            lock_or_recover(&self.paste_queue).note_external_change();
+            return;
+        }
+
+        let id = tc_clipboard::store::new_entry_id();
+        let tmp_path = snapshot.images_dir.join(format!(".{id}.png.tmp"));
+        let final_path = snapshot.images_dir.join(format!("{id}.png"));
+        if std::fs::write(&tmp_path, &png).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            lock_or_recover(&self.paste_queue).note_external_change();
+            return;
+        }
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            lock_or_recover(&self.paste_queue).note_external_change();
+            return;
+        }
+
+        enum CommitStep {
+            Committed,
+            Failed,
+            Recheck(String),
+        }
+
+        let step = {
+            let mut guard = lock_or_recover(&self.clipboard);
+            match guard.as_mut() {
+                None => CommitStep::Failed,
+                Some(store) => {
+                    let current_newest = store.image_capture_snapshot().newest_image;
+                    let changed_path = if current_newest != snapshot.newest_image {
+                        current_newest.map(|(_, path)| path)
+                    } else {
+                        None
+                    };
+                    if let Some(path) = changed_path {
+                        CommitStep::Recheck(path)
+                    } else if store.commit_prepared_image(&id, source).is_ok() {
+                        CommitStep::Committed
+                    } else {
+                        CommitStep::Failed
+                    }
+                }
+            }
+        };
+
+        let committed = match step {
+            CommitStep::Committed => true,
+            CommitStep::Failed => false,
+            CommitStep::Recheck(changed_path) => {
+                if std::fs::read(&changed_path).ok().as_deref() == Some(png.as_slice()) {
+                    false
+                } else {
+                    lock_or_recover(&self.clipboard)
+                        .as_mut()
+                        .is_some_and(|store| store.commit_prepared_image(&id, source).is_ok())
+                }
+            }
+        };
+
+        if !committed {
+            let _ = std::fs::remove_file(&final_path);
+        }
         lock_or_recover(&self.paste_queue).note_external_change();
     }
 
@@ -1972,6 +2060,115 @@ mod tests {
             .add_clipboard_text(&too_long)
             .expect_err("over-limit text must fail");
         assert_eq!(err, "Text exceeds the 32,000-character limit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_clipboard_image_deduplicates_and_cleans_up_orphans() {
+        let dir = std::env::temp_dir().join(format!(
+            "yal-features-clip-img-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = Paths {
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            home_dir: dir.join("home"),
+            settings_file: dir.join("settings.json"),
+        };
+        let stores = FeatureStores::open(&paths);
+
+        let width = 4u32;
+        let height = 4u32;
+        let rgba: Vec<u8> = (0..(width * height * 4) as usize)
+            .map(|i| (i % 256) as u8)
+            .collect();
+
+        stores.record_clipboard_image(width, height, &rgba, Some("SnippingTool"));
+        stores.record_clipboard_image(width, height, &rgba, Some("SnippingTool"));
+
+        let items = stores.search_clipboard("", ClipboardFilter::Image);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            stores.load_clipboard_image_rgba(&items[0]),
+            Some((width, height, rgba))
+        );
+
+        let images_dir = paths.data_dir.join("images");
+        let files: Vec<_> = std::fs::read_dir(&images_dir)
+            .expect("read images dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "deduplicated capture must not leave orphan blobs"
+        );
+
+        // When the store is unavailable, no orphan files are written.
+        *lock_or_recover(&stores.clipboard) = None;
+        let other_rgba = vec![200u8; (width * height * 4) as usize];
+        stores.record_clipboard_image(width, height, &other_rgba, Some("SnippingTool"));
+        let files_after: Vec<_> = std::fs::read_dir(&images_dir)
+            .expect("read images dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(files_after.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_clipboard_is_not_blocked_by_concurrent_image_capture() {
+        let dir = std::env::temp_dir().join(format!(
+            "yal-features-clip-concurrent-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = Paths {
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+            home_dir: dir.join("home"),
+            settings_file: dir.join("settings.json"),
+        };
+        let stores = Arc::new(FeatureStores::open(&paths));
+        stores.record_clipboard_text("alpha searchable text", Some("Notepad"));
+
+        let width = 1280u32;
+        let height = 720u32;
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for (i, byte) in rgba.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(31)) & 0xff) as u8;
+        }
+
+        let writer_stores = Arc::clone(&stores);
+        let writer = std::thread::spawn(move || {
+            writer_stores.record_clipboard_image(width, height, &rgba, Some("SnippingTool"));
+        });
+
+        let mut max_search_ms = 0.0f64;
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let hits = stores.search_clipboard("searchable", ClipboardFilter::All);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if elapsed_ms > max_search_ms {
+                max_search_ms = elapsed_ms;
+            }
+            assert_eq!(hits.len(), 1);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        writer.join().expect("image writer finished");
+        assert!(
+            max_search_ms < 100.0,
+            "search_clipboard stalled for {max_search_ms:.2} ms during image capture"
+        );
+        assert_eq!(stores.search_clipboard("", ClipboardFilter::Image).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
