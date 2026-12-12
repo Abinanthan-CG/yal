@@ -14,11 +14,13 @@ mod tests;
 
 pub use state::{
     NativeContext, PopToRootPolicy, COMMAND_DISPATCH_HOTKEY, COMMAND_HOTKEY_CAPTURED,
-    COMMAND_OPEN_SETTINGS, INLINE_SNIPPET_PREFIX, ROOT_QUICKLINK_PREFIX,
+    COMMAND_OPEN_SETTINGS, INLINE_SNIPPET_PREFIX, REFRESH_CLIPBOARD, REFRESH_FILES, REFRESH_ICONS,
+    REFRESH_SHELL, ROOT_QUICKLINK_PREFIX,
 };
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,7 +50,7 @@ use activate::{
 };
 use render_model::{
     apply_recording_overlay, build_clipboard_screen_model, build_root_search_rows,
-    model_for_with_icons, rebuild_current_model, rebuild_reply,
+    model_for_with_icons, patch_launcher_row_icons, rebuild_current_model, rebuild_reply,
     supports_selection_detail_fast_path, update_model_for_selection,
 };
 use screens_nav::{
@@ -213,11 +215,137 @@ fn open_or_focus_onboarding(
     }
 }
 
-struct CachedDetailModel {
-    mode: Mode,
-    query: String,
-    show_detail: bool,
-    model: Model,
+pub(super) struct CachedDetailModel {
+    pub(super) mode: Mode,
+    pub(super) query: String,
+    pub(super) show_detail: bool,
+    pub(super) compact_expanded: bool,
+    pub(super) settings_revision: u64,
+    pub(super) model: Model,
+}
+
+pub(super) fn handle_refresh_event(
+    shown: &mut Shown,
+    launcher: &LauncherState,
+    ctx: Option<&NativeContext>,
+    last_detail_model: &RefCell<Option<CachedDetailModel>>,
+) -> (PaletteReply, bool) {
+    let reasons = shown.refresh_reasons.swap(0, Ordering::AcqRel);
+    if !shown.visible || reasons == 0 {
+        return (PaletteReply::Keep, false);
+    }
+    let settings_revision = ctx.map_or(0, |c| c.settings.revision());
+    match shown.mode {
+        Mode::Launcher => {
+            let query = shown.query.clone();
+            let is_suggestions = query.trim().is_empty();
+            if (reasons & REFRESH_FILES) != 0 && !is_suggestions {
+                shown.rows = build_root_search_rows(launcher, ctx, &query);
+                let sel = shown.selected.min(shown.rows.len().saturating_sub(1));
+                shown.selected = sel;
+                let mut model = model_for_with_icons(&query, &shown.rows, false, sel, ctx, shown);
+                apply_recording_overlay(&mut model, shown);
+                return (PaletteReply::Update(model), false);
+            }
+            if (reasons & REFRESH_ICONS) != 0 {
+                if shown.recording_hotkey.is_none() && !shown.action_menu_open {
+                    let mut cache_slot = last_detail_model.borrow_mut();
+                    if let Some(cached) = cache_slot.as_mut() {
+                        if cached.mode == Mode::Launcher
+                            && cached.query == shown.query
+                            && cached.show_detail == shown.show_detail
+                            && cached.compact_expanded == shown.compact_expanded
+                            && cached.settings_revision == settings_revision
+                            && cached.model.rows.len() == shown.rows.len()
+                        {
+                            if patch_launcher_row_icons(
+                                &mut cached.model,
+                                &shown.rows,
+                                &shown.icons,
+                            ) {
+                                return (PaletteReply::Update(cached.model.clone()), true);
+                            }
+                            return (PaletteReply::Keep, false);
+                        }
+                    }
+                }
+                let sel = shown.selected.min(shown.rows.len().saturating_sub(1));
+                shown.selected = sel;
+                let mut model =
+                    model_for_with_icons(&query, &shown.rows, is_suggestions, sel, ctx, shown);
+                apply_recording_overlay(&mut model, shown);
+                return (PaletteReply::Update(model), false);
+            }
+            (PaletteReply::Keep, false)
+        }
+        Mode::Files => {
+            if (reasons & (REFRESH_FILES | REFRESH_ICONS)) == 0 {
+                return (PaletteReply::Keep, false);
+            }
+            if (reasons & REFRESH_FILES) != 0 {
+                shown.invalidate_file_dir_cache_if_stale(Duration::from_millis(1500));
+            }
+            let sel = shown.selected;
+            (
+                PaletteReply::Update(build_files_model(shown, launcher, ctx, sel)),
+                false,
+            )
+        }
+        Mode::Clipboard => {
+            if (reasons & (REFRESH_CLIPBOARD | REFRESH_ICONS)) == 0 {
+                return (PaletteReply::Keep, false);
+            }
+            let Some(ctx) = ctx else {
+                return (PaletteReply::Keep, false);
+            };
+            let query = shown.query.clone();
+            let items = ctx
+                .features
+                .search_clipboard_view(&query, shown.clipboard_filter);
+            let sel = shown.selected.min(items.len().saturating_sub(1));
+            shown.clipboard_items = items.clone();
+            shown.selected = sel;
+            let mut model = build_clipboard_screen_model(ctx, shown, &query, &items, sel);
+            apply_recording_overlay(&mut model, shown);
+            (PaletteReply::Update(model), false)
+        }
+        Mode::RunShell => {
+            if (reasons & REFRESH_SHELL) == 0 {
+                return (PaletteReply::Keep, false);
+            }
+            (
+                PaletteReply::Update(run_shell_model(
+                    &shown.query,
+                    shown.last_shell_output.as_deref(),
+                )),
+                false,
+            )
+        }
+        Mode::ColorHistory => {
+            if (reasons & REFRESH_CLIPBOARD) == 0 {
+                return (PaletteReply::Keep, false);
+            }
+            let Some(ctx) = ctx else {
+                return (PaletteReply::Keep, false);
+            };
+            let entries = ctx.features.color_history_items(&shown.query);
+            let sel = shown.selected.min(entries.len().saturating_sub(1));
+            shown.color_entries = entries.clone();
+            shown.selected = sel;
+            let fmt = tools::configured_color_format(&*ctx.settings);
+            (
+                PaletteReply::Update(color_history_model(
+                    &shown.query,
+                    &entries,
+                    sel,
+                    shown.show_detail,
+                    fmt,
+                )),
+                false,
+            )
+        }
+        _ => (PaletteReply::Keep, false),
+    }
 }
 
 fn build(
@@ -229,8 +357,17 @@ fn build(
 ) -> Result<Palette, String> {
     let icons: Arc<Mutex<IconCache>> = Arc::new(Mutex::new(IconCache::default()));
     let handle_slot: Arc<Mutex<Option<PaletteHandle>>> = Arc::new(Mutex::new(None));
-    let icon_tx = spawn_icon_worker(Arc::clone(&icons), Arc::clone(&handle_slot));
-    let shown: Arc<Mutex<Shown>> = Arc::new(Mutex::new(Shown::new(icons, icon_tx)));
+    let refresh_reasons = context.as_ref().map_or_else(
+        || Arc::new(AtomicU32::new(0)),
+        |ctx| Arc::clone(&ctx.features.refresh_reasons),
+    );
+    let icon_tx = spawn_icon_worker(
+        Arc::clone(&icons),
+        Arc::clone(&handle_slot),
+        Arc::clone(&refresh_reasons),
+    );
+    let shown: Arc<Mutex<Shown>> =
+        Arc::new(Mutex::new(Shown::new(icons, icon_tx, refresh_reasons)));
     let context = context.map(Arc::new);
     let onboarding_window: Rc<RefCell<Option<OnboardingWindow>>> = Rc::new(RefCell::new(None));
     let onboarding_hotkey_label: Rc<RefCell<String>> =
@@ -367,77 +504,14 @@ fn build(
                 }
                 PaletteEvent::Refresh => {
                     let mut shown = lock_shown(&handler_shown);
-                    match shown.mode {
-                        Mode::Launcher => {
-                            let query = shown.query.clone();
-                            let is_suggestions = query.trim().is_empty();
-                            if !is_suggestions {
-                                shown.rows = build_root_search_rows(
-                                    &handler_launcher,
-                                    handler_context.as_deref(),
-                                    &query,
-                                );
-                            }
-                            let sel = shown.selected.min(shown.rows.len().saturating_sub(1));
-                            shown.selected = sel;
-                            PaletteReply::Update(model_for_with_icons(
-                                &query,
-                                &shown.rows,
-                                is_suggestions,
-                                sel,
-                                handler_context.as_deref(),
-                                &shown,
-                            ))
-                        }
-                        Mode::Files => {
-                            shown.invalidate_file_dir_cache_if_stale(Duration::from_millis(1500));
-                            let sel = shown.selected;
-                            PaletteReply::Update(build_files_model(
-                                &mut shown,
-                                &handler_launcher,
-                                handler_context.as_deref(),
-                                sel,
-                            ))
-                        }
-                        Mode::Clipboard => {
-                            let Some(ctx) = handler_context.as_ref() else {
-                                return PaletteReply::Keep;
-                            };
-                            let query = shown.query.clone();
-                            let items = ctx
-                                .features
-                                .search_clipboard_view(&query, shown.clipboard_filter);
-                            let sel = shown.selected.min(items.len().saturating_sub(1));
-                            shown.clipboard_items = items.clone();
-                            shown.selected = sel;
-                            let mut model =
-                                build_clipboard_screen_model(ctx, &mut shown, &query, &items, sel);
-                            apply_recording_overlay(&mut model, &shown);
-                            PaletteReply::Update(model)
-                        }
-                        Mode::RunShell => PaletteReply::Update(run_shell_model(
-                            &shown.query,
-                            shown.last_shell_output.as_deref(),
-                        )),
-                        Mode::ColorHistory => {
-                            let Some(ctx) = handler_context.as_ref() else {
-                                return PaletteReply::Keep;
-                            };
-                            let entries = ctx.features.color_history_items(&shown.query);
-                            let sel = shown.selected.min(entries.len().saturating_sub(1));
-                            shown.color_entries = entries.clone();
-                            shown.selected = sel;
-                            let fmt = tools::configured_color_format(&*ctx.settings);
-                            PaletteReply::Update(color_history_model(
-                                &shown.query,
-                                &entries,
-                                sel,
-                                shown.show_detail,
-                                fmt,
-                            ))
-                        }
-                        _ => PaletteReply::Keep,
-                    }
+                    let (refresh_reply, reused_cache) = handle_refresh_event(
+                        &mut shown,
+                        &handler_launcher,
+                        handler_context.as_deref(),
+                        &handler_last_detail_model,
+                    );
+                    used_selection_fast_path = reused_cache;
+                    refresh_reply
                 }
                 PaletteEvent::SelectionChanged(idx) => {
                     let mut shown = lock_shown(&handler_shown);
@@ -451,11 +525,16 @@ fn build(
                     if shown.recording_hotkey.is_none()
                         && supports_selection_detail_fast_path(&shown.mode)
                     {
+                        let settings_revision = handler_context
+                            .as_deref()
+                            .map_or(0, |ctx| ctx.settings.revision());
                         let mut cache_slot = handler_last_detail_model.borrow_mut();
                         if let Some(cached) = cache_slot.as_mut() {
                             if cached.mode == shown.mode
                                 && cached.query == shown.query
                                 && cached.show_detail == shown.show_detail
+                                && cached.compact_expanded == shown.compact_expanded
+                                && cached.settings_revision == settings_revision
                                 && update_model_for_selection(
                                     &mut cached.model,
                                     handler_context.as_deref(),
@@ -1014,7 +1093,9 @@ fn build(
             }
         })();
         if !used_selection_fast_path {
-            if let Some(model) = reply.model() {
+            if matches!(reply, PaletteReply::UpdateTheme(_, _)) {
+                *handler_last_detail_model.borrow_mut() = None;
+            } else if let Some(model) = reply.model() {
                 let shown = lock_shown(&handler_shown);
                 if shown.recording_hotkey.is_none()
                     && !shown.action_menu_open
@@ -1023,10 +1104,15 @@ fn build(
                 {
                     let mut cached = model.clone();
                     cached.toast = None;
+                    let settings_revision = handler_context
+                        .as_deref()
+                        .map_or(0, |ctx| ctx.settings.revision());
                     *handler_last_detail_model.borrow_mut() = Some(CachedDetailModel {
                         mode: shown.mode.clone(),
                         query: shown.query.clone(),
                         show_detail: shown.show_detail,
+                        compact_expanded: shown.compact_expanded,
+                        settings_revision,
                         model: cached,
                     });
                 } else {
@@ -1034,6 +1120,11 @@ fn build(
                 }
             } else if reply.closes() {
                 *handler_last_detail_model.borrow_mut() = None;
+            } else {
+                let shown = lock_shown(&handler_shown);
+                if shown.recording_hotkey.is_some() || shown.action_menu_open {
+                    *handler_last_detail_model.borrow_mut() = None;
+                }
             }
         }
         if matches!(reply, PaletteReply::Quit) {

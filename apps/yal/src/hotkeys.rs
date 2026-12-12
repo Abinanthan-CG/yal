@@ -1,7 +1,7 @@
 //! Global hotkey settings, alias persistence, conflict checks, and live
 //! `GlobalHotkeyService` coordination for YAL.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -282,15 +282,134 @@ pub fn find_alias_matches(settings: &impl Settings, query: &str) -> (Vec<String>
     (exact, prefix)
 }
 
+#[derive(Debug, Default)]
+pub struct SettingsDerivedSnapshot {
+    pub revision: u64,
+    pub aliases: HashMap<String, String>,
+    pub aliases_lower: Vec<(String, String)>,
+    pub explicit_hotkeys: HashMap<String, Option<String>>,
+    pub window_mode_expanded: bool,
+}
+
+impl SettingsDerivedSnapshot {
+    fn from_map(revision: u64, values: BTreeMap<String, String>) -> Self {
+        let mut aliases = HashMap::new();
+        let mut aliases_lower = Vec::new();
+        let mut explicit_hotkeys = HashMap::new();
+        let mut window_mode_expanded = false;
+
+        for (key, value) in values {
+            if key == tc_palette::KEY_WINDOW_MODE {
+                window_mode_expanded = value.trim().eq_ignore_ascii_case("expanded");
+            } else if let Some(entry_id) = key.strip_prefix(ALIAS_PREFIX).filter(|s| !s.is_empty())
+            {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    let id = entry_id.to_string();
+                    aliases_lower.push((id.clone(), trimmed.to_ascii_lowercase()));
+                    aliases.insert(id, trimmed.to_string());
+                }
+            } else if let Some(entry_id) = key
+                .strip_prefix(HOTKEY_COMMAND_PREFIX)
+                .filter(|s| !s.is_empty())
+            {
+                let trimmed = value.trim();
+                if trimmed.eq_ignore_ascii_case(DISABLED_HOTKEY_VALUE) {
+                    explicit_hotkeys.insert(entry_id.to_string(), None);
+                } else if !trimmed.is_empty() {
+                    explicit_hotkeys.insert(
+                        entry_id.to_string(),
+                        HotkeyTrigger::parse(trimmed).map(|hk| hk.format()),
+                    );
+                }
+            }
+        }
+
+        Self {
+            revision,
+            aliases,
+            aliases_lower,
+            explicit_hotkeys,
+            window_mode_expanded,
+        }
+    }
+
+    pub fn find_alias_matches(&self, query: &str) -> (Vec<String>, Vec<String>) {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut exact = Vec::new();
+        let mut prefix = Vec::new();
+        for (entry_id, lower) in &self.aliases_lower {
+            if *lower == q {
+                exact.push(entry_id.clone());
+            } else if lower.starts_with(&q) {
+                prefix.push(entry_id.clone());
+            }
+        }
+        (exact, prefix)
+    }
+}
+
+#[derive(Default)]
+pub struct SettingsIndexCache {
+    cached: Mutex<Option<Arc<SettingsDerivedSnapshot>>>,
+}
+
+impl SettingsIndexCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self, settings: &WindowsSettings) -> Arc<SettingsDerivedSnapshot> {
+        let rev = settings.revision();
+        {
+            let guard = lock_or_recover(&self.cached);
+            if let Some(existing) = guard.as_ref() {
+                if existing.revision == rev {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        let (snap_rev, values) = settings.all_with_revision();
+        let fresh = Arc::new(SettingsDerivedSnapshot::from_map(snap_rev, values));
+        let mut guard = lock_or_recover(&self.cached);
+        *guard = Some(Arc::clone(&fresh));
+        fresh
+    }
+
+    pub fn find_alias_matches(
+        &self,
+        settings: &WindowsSettings,
+        query: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        self.snapshot(settings).find_alias_matches(query)
+    }
+}
+
 #[derive(Default)]
 pub struct HotkeyController {
     service: Mutex<Option<Arc<GlobalHotkeyService>>>,
     suppress_clipboard_until_ms: Arc<AtomicU64>,
+    settings_cache: SettingsIndexCache,
 }
 
 impl HotkeyController {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn settings_snapshot(&self, settings: &WindowsSettings) -> Arc<SettingsDerivedSnapshot> {
+        self.settings_cache.snapshot(settings)
+    }
+
+    pub fn find_alias_matches(
+        &self,
+        settings: &WindowsSettings,
+        query: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        self.settings_cache.find_alias_matches(settings, query)
     }
 
     pub fn attach(&self, service: Arc<GlobalHotkeyService>) {
@@ -551,5 +670,75 @@ mod tests {
             configured_command_hotkey_label(&settings, "command:clipboard-history"),
             "Disabled"
         );
+    }
+
+    #[test]
+    fn settings_index_cache_updates_immediately_on_set_set_batch_and_reload() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "yal-settings-cache-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("settings.json");
+
+        let settings = WindowsSettings::load(file.clone());
+        let cache = SettingsIndexCache::new();
+
+        let s0 = cache.snapshot(&settings);
+        assert!(s0.aliases.is_empty());
+        assert!(!s0.window_mode_expanded);
+        let s0_again = cache.snapshot(&settings);
+        assert!(Arc::ptr_eq(&s0, &s0_again));
+
+        set_alias(&settings, "app:vscode", Some("code")).expect("set alias");
+        let (exact, prefix) = cache.find_alias_matches(&settings, "CODE");
+        assert_eq!(exact, vec!["app:vscode".to_string()]);
+        assert!(prefix.is_empty());
+
+        let s1 = cache.snapshot(&settings);
+        assert!(!Arc::ptr_eq(&s0, &s1));
+        assert_eq!(
+            s1.aliases.get("app:vscode").map(String::as_str),
+            Some("code")
+        );
+
+        settings
+            .set_batch(&[
+                (tc_palette::KEY_WINDOW_MODE, "expanded"),
+                (&command_hotkey_key("command:search-files"), "Ctrl+Shift+F"),
+                (&alias_key("app:codex"), "codepad"),
+            ])
+            .expect("set_batch");
+        let s2 = cache.snapshot(&settings);
+        assert!(s2.window_mode_expanded);
+        assert_eq!(
+            s2.explicit_hotkeys
+                .get("command:search-files")
+                .and_then(|v| v.as_deref()),
+            Some("Ctrl+Shift+F")
+        );
+        let (exact2, prefix2) = cache.find_alias_matches(&settings, "code");
+        assert_eq!(exact2, vec!["app:vscode".to_string()]);
+        assert_eq!(prefix2, vec!["app:codex".to_string()]);
+
+        std::fs::write(
+            &file,
+            r#"{"window.mode":"compact","alias.app:term":"sh","hotkey.command.command:search-files":"none"}"#,
+        )
+        .expect("write settings file");
+        settings.reload();
+        let s3 = cache.snapshot(&settings);
+        assert!(!s3.window_mode_expanded);
+        assert_eq!(s3.aliases.get("app:term").map(String::as_str), Some("sh"));
+        assert!(!s3.aliases.contains_key("app:vscode"));
+        assert_eq!(s3.explicit_hotkeys.get("command:search-files"), Some(&None));
+        let (exact3, _) = cache.find_alias_matches(&settings, "sh");
+        assert_eq!(exact3, vec!["app:term".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

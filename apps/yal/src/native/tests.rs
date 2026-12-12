@@ -1,10 +1,11 @@
 use tc_platform_win::WindowsSettings;
-use tc_ui::Color;
+use tc_ui::{Color, IconBitmap};
 
 use crate::features::FeatureStores;
 use crate::hotkeys::HotkeyController;
 use crate::launcher::{
-    ResultRow, CALCULATOR_SECTION, CMD_COLOR_PICKER, CMD_SCREEN_OCR, COMMAND_SECTION, FILE_SECTION,
+    ResultRow, CALCULATOR_SECTION, CMD_COLOR_PICKER, CMD_SCREEN_OCR, COMMAND_SECTION,
+    CUSTOM_COMMAND_SECTION, FILE_SECTION, SYSTEM_ACTION_SECTION, WINDOW_COMMAND_SECTION,
 };
 use crate::onboarding::OnboardingBridge;
 use crate::palette::{PaletteState, SettingRow};
@@ -260,6 +261,291 @@ fn settings_rows_and_model_include_ocr_color_picker_and_action_hotkeys() {
             assert_eq!(ui_row.section, "Action Hotkeys");
         }
     }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn test_shown(rows: Vec<ResultRow>, query: &str) -> Shown {
+    let icons = Arc::new(Mutex::new(IconCache::default()));
+    let (icon_tx, _icon_rx) = std::sync::mpsc::channel();
+    let refresh_reasons = Arc::new(AtomicU32::new(0));
+    let mut shown = Shown::new(icons, icon_tx, refresh_reasons);
+    shown.mode = Mode::Launcher;
+    shown.visible = true;
+    shown.query = query.to_string();
+    shown.rows = rows;
+    shown
+}
+
+#[test]
+fn launcher_selection_fast_path_matches_full_model_for_every_row_kind() {
+    assert!(supports_selection_detail_fast_path(&Mode::Launcher));
+
+    let rows = vec![
+        result("Notepad", "C:\\Windows\\notepad.exe", APPLICATIONS),
+        result("Notes.txt", "C:\\Users\\demo\\Notes.txt", FILE_SECTION),
+        result("42", "21 + 21", CALCULATOR_SECTION),
+        result("Greeting", "Hello world", SNIPPET_SECTION),
+        result("Left Half", "Window layout", WINDOW_COMMAND_SECTION),
+        result("Lock Screen", "System action", SYSTEM_ACTION_SECTION),
+        result("Deploy", "Custom script", CUSTOM_COMMAND_SECTION),
+        result(
+            "Display Settings",
+            "ms-settings:display",
+            WIN_SETTING_SECTION,
+        ),
+        result("Clipboard History", "Command", COMMAND_SECTION),
+        result("GitHub", "https://github.com", QUICKLINK_SECTION),
+    ];
+
+    let mut shown = test_shown(rows.clone(), "test");
+    let mut fast_model = model_for_with_icons(&shown.query, &shown.rows, false, 0, None, &shown);
+
+    for (idx, row) in rows.iter().enumerate() {
+        shown.selected = idx;
+        assert!(
+            update_model_for_selection(&mut fast_model, None, &mut shown),
+            "fast path must succeed for row kind `{}`",
+            row.kind
+        );
+        let full_model = model_for_with_icons(&shown.query, &shown.rows, false, idx, None, &shown);
+        assert_eq!(fast_model.query, full_model.query);
+        assert_eq!(fast_model.rows, full_model.rows);
+        assert_eq!(fast_model.selected, full_model.selected);
+        assert_eq!(fast_model.hovered, full_model.hovered);
+        assert_eq!(fast_model.scroll_offset, full_model.scroll_offset);
+        assert_eq!(fast_model.footer, full_model.footer);
+        assert_eq!(fast_model.placeholder, full_model.placeholder);
+        assert_eq!(fast_model.result_count, full_model.result_count);
+        assert_eq!(fast_model.footer_hints, full_model.footer_hints);
+        assert_eq!(fast_model.primary_action, full_model.primary_action);
+        assert_eq!(fast_model.compact, full_model.compact);
+        assert_eq!(fast_model.header_badge, full_model.header_badge);
+        assert_eq!(fast_model.toast, full_model.toast);
+        assert_eq!(fast_model.action_menu, full_model.action_menu);
+        assert!(fast_model.detail.is_none() && full_model.detail.is_none());
+        assert!(fast_model.grid.is_none() && full_model.grid.is_none());
+        assert!(fast_model.editor.is_none() && full_model.editor.is_none());
+    }
+}
+
+#[test]
+fn refresh_icons_patches_cached_launcher_rows_without_running_root_search() {
+    let rows: Vec<ResultRow> = (0..32)
+        .map(|i| result(&format!("App{i}"), "Start Menu", APPLICATIONS))
+        .collect();
+    let launcher =
+        LauncherState::from_programs(Vec::new(), std::path::PathBuf::from("unused-ranking.json"));
+    let mut shown = test_shown(rows, "app");
+    let initial = model_for_with_icons(&shown.query, &shown.rows, false, 0, None, &shown);
+    assert!(initial.rows[0].bitmap.is_none());
+
+    let cache = RefCell::new(Some(CachedDetailModel {
+        mode: Mode::Launcher,
+        query: shown.query.clone(),
+        show_detail: shown.show_detail,
+        compact_expanded: shown.compact_expanded,
+        settings_revision: 0,
+        model: initial,
+    }));
+
+    let bmp0 = Arc::new(IconBitmap {
+        width: 2,
+        height: 2,
+        premultiplied_rgba: vec![255; 16],
+    });
+    let bmp31 = Arc::new(IconBitmap {
+        width: 2,
+        height: 2,
+        premultiplied_rgba: vec![128; 16],
+    });
+    {
+        let mut icons = lock_or_recover(&shown.icons);
+        icons
+            .entries
+            .insert("App0".to_string(), Some(Arc::clone(&bmp0)));
+        icons
+            .entries
+            .insert("App31".to_string(), Some(Arc::clone(&bmp31)));
+    }
+
+    reset_build_root_search_calls();
+    shown
+        .refresh_reasons
+        .fetch_or(REFRESH_ICONS, Ordering::Release);
+    let (reply, reused_cache) = handle_refresh_event(&mut shown, &launcher, None, &cache);
+    assert_eq!(build_root_search_calls(), 0);
+    assert!(reused_cache);
+    let PaletteReply::Update(updated) = reply else {
+        panic!("expected PaletteReply::Update when icon bitmap was patched");
+    };
+    assert_eq!(updated.rows[0].bitmap.as_ref(), Some(&bmp0));
+    assert_eq!(updated.rows[0].icon_key.as_deref(), Some("App0"));
+    assert!(updated.rows[31].bitmap.is_none());
+
+    // When the detail model cache is empty, REFRESH_ICONS falls back to
+    // `model_for_with_icons` using existing `shown.rows` without running root search.
+    let empty_cache = RefCell::new(None);
+    reset_build_root_search_calls();
+    shown
+        .refresh_reasons
+        .fetch_or(REFRESH_ICONS, Ordering::Release);
+    let (fallback_reply, fallback_reused) =
+        handle_refresh_event(&mut shown, &launcher, None, &empty_cache);
+    assert_eq!(build_root_search_calls(), 0);
+    assert!(!fallback_reused);
+    let PaletteReply::Update(rebuilt) = fallback_reply else {
+        panic!("expected PaletteReply::Update on empty-cache REFRESH_ICONS fallback");
+    };
+    assert_eq!(rebuilt.rows[0].bitmap.as_ref(), Some(&bmp0));
+}
+
+#[test]
+fn refresh_clipboard_is_ignored_in_launcher_mode_and_when_hidden() {
+    let launcher =
+        LauncherState::from_programs(Vec::new(), std::path::PathBuf::from("unused-ranking.json"));
+    let mut shown = test_shown(vec![result("Notepad", "Start Menu", APPLICATIONS)], "note");
+    let cache = RefCell::new(None);
+
+    // In Mode::Launcher while visible, REFRESH_CLIPBOARD returns Keep.
+    reset_build_root_search_calls();
+    shown
+        .refresh_reasons
+        .fetch_or(REFRESH_CLIPBOARD, Ordering::Release);
+    let (reply, _) = handle_refresh_event(&mut shown, &launcher, None, &cache);
+    assert!(matches!(reply, PaletteReply::Keep));
+    assert_eq!(build_root_search_calls(), 0);
+
+    // When hidden, even REFRESH_CLIPBOARD in Mode::Clipboard returns Keep.
+    shown.mode = Mode::Clipboard;
+    shown.visible = false;
+    shown
+        .refresh_reasons
+        .fetch_or(REFRESH_CLIPBOARD, Ordering::Release);
+    let (hidden_reply, _) = handle_refresh_event(&mut shown, &launcher, None, &cache);
+    assert!(matches!(hidden_reply, PaletteReply::Keep));
+
+    // In Mode::Launcher with empty query, REFRESH_FILES does not run root search.
+    shown.mode = Mode::Launcher;
+    shown.visible = true;
+    shown.query.clear();
+    reset_build_root_search_calls();
+    shown
+        .refresh_reasons
+        .fetch_or(REFRESH_FILES, Ordering::Release);
+    let (files_empty_reply, _) = handle_refresh_event(&mut shown, &launcher, None, &cache);
+    assert!(matches!(files_empty_reply, PaletteReply::Keep));
+    assert_eq!(build_root_search_calls(), 0);
+
+    // In Mode::Launcher with non-empty query, REFRESH_FILES runs root search.
+    shown.query = "display".to_string();
+    reset_build_root_search_calls();
+    shown
+        .refresh_reasons
+        .fetch_or(REFRESH_FILES, Ordering::Release);
+    let (files_query_reply, _) = handle_refresh_event(&mut shown, &launcher, None, &cache);
+    assert!(matches!(files_query_reply, PaletteReply::Update(_)));
+    assert_eq!(build_root_search_calls(), 1);
+}
+
+#[test]
+#[ignore = "microbenchmark harness; run with --ignored --nocapture"]
+fn bench_launcher_refresh_selection_and_root_search_1000_iters() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir().join(format!("yal-bench-{}-{unique}", std::process::id()));
+    let paths = tc_platform::Paths {
+        data_dir: base.join("data"),
+        cache_dir: base.join("cache"),
+        home_dir: base.join("home"),
+        settings_file: base.join("settings.json"),
+    };
+    let settings = Arc::new(WindowsSettings::load(paths.settings_file.clone()));
+    let mut entries: Vec<(String, String)> = Vec::with_capacity(100);
+    for i in 0..40 {
+        entries.push((format!("alias.app:prog{i}"), format!("p{i}")));
+    }
+    for i in 0u8..20 {
+        entries.push((
+            format!("hotkey.command.cmd{i}"),
+            format!("Ctrl+Alt+{}", char::from(b'A' + (i % 26))),
+        ));
+    }
+    for i in 0..40 {
+        entries.push((format!("pref.key{i}"), format!("value{i}")));
+    }
+    let refs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    settings.set_batch(&refs).expect("seed 100 settings keys");
+
+    let programs: Vec<Program> = (0..30)
+        .map(|i| {
+            Program::new(
+                format!("Program {i}"),
+                format!("C:\\Apps\\Program{i}.exe"),
+                Source::StartMenu,
+            )
+        })
+        .collect();
+    let launcher = LauncherState::from_programs(programs, base.join("ranking.json"));
+    let ctx = NativeContext {
+        palette: Arc::new(PaletteState::new()),
+        settings: Arc::clone(&settings),
+        features: Arc::new(FeatureStores::open(&paths)),
+        hotkeys: Arc::new(HotkeyController::new()),
+        pending_hotkey_command: Arc::new(Mutex::new(None)),
+        tools: Arc::new(ToolsBridge::new()),
+        onboarding: Arc::new(OnboardingBridge::new()),
+    };
+
+    let rows = build_root_search_rows(&launcher, Some(&ctx), "program");
+    let mut shown = test_shown(rows, "program");
+    let initial = model_for_with_icons(&shown.query, &shown.rows, false, 0, Some(&ctx), &shown);
+    let cache = RefCell::new(Some(CachedDetailModel {
+        mode: Mode::Launcher,
+        query: shown.query.clone(),
+        show_detail: shown.show_detail,
+        compact_expanded: shown.compact_expanded,
+        settings_revision: ctx.settings.revision(),
+        model: initial,
+    }));
+
+    let mut measure = |label: &str, mut f: impl FnMut(usize)| {
+        let mut samples = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let start = Instant::now();
+            f(i);
+            samples.push(start.elapsed().as_nanos());
+        }
+        samples.sort_unstable();
+        eprintln!("{label}: p50={}ns p95={}ns", samples[500], samples[950]);
+    };
+
+    measure("refresh_clipboard_in_launcher", |_| {
+        shown
+            .refresh_reasons
+            .fetch_or(REFRESH_CLIPBOARD, Ordering::Release);
+        let _ = handle_refresh_event(&mut shown, &launcher, Some(&ctx), &cache);
+    });
+    measure("refresh_icons_in_launcher", |_| {
+        shown
+            .refresh_reasons
+            .fetch_or(REFRESH_ICONS, Ordering::Release);
+        let _ = handle_refresh_event(&mut shown, &launcher, Some(&ctx), &cache);
+    });
+    measure("selection_changed_launcher_fast_path", |i| {
+        shown.selected = i % shown.rows.len().max(1);
+        if let Some(cached) = cache.borrow_mut().as_mut() {
+            let _ = update_model_for_selection(&mut cached.model, Some(&ctx), &mut shown);
+        }
+    });
+    measure("build_root_search_rows_cached_settings", |_| {
+        let _ = build_root_search_rows(&launcher, Some(&ctx), "program");
+    });
 
     let _ = std::fs::remove_dir_all(&base);
 }

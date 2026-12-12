@@ -2,6 +2,7 @@
 //! tertiary/quaternary shortcuts, inline editor submission, and clipboard paste queue).
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -51,7 +52,7 @@ use super::state::{
     lock_or_recover, lock_shown, toast, update_with_toast, Mode, NativeContext, RecordingTarget,
     Shown, APPLICATIONS, INLINE_SNIPPET_PREFIX, KEY_RECORD_CMD_HOTKEY_PREFIX,
     KEY_RECORD_LAUNCHER_HOTKEY, KEY_RESET_WINDOW_POSITION, KEY_TRANSLATE_API_KEY_EDIT,
-    QUICKLINK_SECTION, ROOT_QUICKLINK_PREFIX, SNIPPET_SECTION,
+    QUICKLINK_SECTION, REFRESH_SHELL, ROOT_QUICKLINK_PREFIX, SNIPPET_SECTION,
 };
 
 fn copy_and_close(
@@ -981,7 +982,13 @@ pub(super) fn handle_activate(
                         }
                         Err(err) => format!("Error: {err}"),
                     };
-                    lock_or_recover(&shown_bg).last_shell_output = Some(output);
+                    {
+                        let mut shown = lock_or_recover(&shown_bg);
+                        shown.last_shell_output = Some(output);
+                        shown
+                            .refresh_reasons
+                            .fetch_or(REFRESH_SHELL, Ordering::Release);
+                    }
                     if let Some(handle) = *lock_or_recover(&handle_bg) {
                         tc_ui::post_refresh(handle);
                     }
