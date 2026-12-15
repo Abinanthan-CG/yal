@@ -41,6 +41,12 @@ fn cached_ocr_languages() -> &'static [OcrLanguage] {
     LANGS.get_or_init(tc_platform_win::available_ocr_languages)
 }
 
+/// Pre-warms the Windows WinRT OCR language pack list off the UI thread so the
+/// first `Ctrl+,` Settings open never stalls on WinRT activation.
+pub fn prewarm_ocr_languages() {
+    let _ = cached_ocr_languages();
+}
+
 #[derive(Default)]
 struct CaptureInner {
     generation: u64,

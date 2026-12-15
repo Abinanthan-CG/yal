@@ -218,7 +218,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     {
         let preload_features = Arc::clone(&features);
         let _ = std::thread::Builder::new()
-            .name("yal-emoji-preload".to_string())
+            .name("yal-startup-preload".to_string())
             .spawn(move || {
                 let glyphs: Vec<String> = preload_features
                     .emoji_cells("")
@@ -227,6 +227,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
                     .map(|cell| cell.glyph)
                     .collect();
                 tc_ui::post_prewarm_emojis(handle, glyphs);
+                crate::native::prewarm_ocr_languages();
             });
     }
 

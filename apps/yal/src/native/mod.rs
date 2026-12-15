@@ -12,6 +12,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub use settings_window_bridge::prewarm_ocr_languages;
 pub use state::{
     NativeContext, PopToRootPolicy, COMMAND_DISPATCH_HOTKEY, COMMAND_HOTKEY_CAPTURED,
     COMMAND_OPEN_SETTINGS, INLINE_SNIPPET_PREFIX, ROOT_QUICKLINK_PREFIX,

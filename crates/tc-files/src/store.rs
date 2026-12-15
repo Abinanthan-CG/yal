@@ -657,19 +657,125 @@ impl IndexStore {
 
         if results.len() < limit && allow_path_match {
             ensure_seen(&seen_rowids, &mut seen);
-            self.append_scan_matches(
-                true,
-                false,
-                &sql_words,
-                &extra_words,
-                limit,
-                &mut seen_rowids,
-                &mut seen,
-                &mut results,
-            )?;
+            let has_sep = sql_words.iter().any(|w| w.contains(['\\', '/']));
+            if !has_sep && !sql_words.is_empty() {
+                self.append_short_path_matches(
+                    &sql_words,
+                    &extra_words,
+                    limit,
+                    &mut seen_rowids,
+                    &mut seen,
+                    &mut results,
+                )?;
+            } else {
+                self.append_scan_matches(
+                    true,
+                    false,
+                    &sql_words,
+                    &extra_words,
+                    limit,
+                    &mut seen_rowids,
+                    &mut seen,
+                    &mut results,
+                )?;
+            }
         }
 
         Ok(results)
+    }
+
+    /// Short-query (`< 3`-char words, no path separator) path matching without a
+    /// full scan of `file_index_entries`.
+    ///
+    /// Any separator-free `anchor` word inside `path_folded` must appear in either
+    /// `file_index_dir_texts.dir_folded` (10x–20x fewer rows than entries) or
+    /// `idx_file_index_name_folded` (compact covering index).
+    #[allow(clippy::too_many_arguments)]
+    fn append_short_path_matches(
+        &self,
+        sql_words: &[String],
+        extra_words: &[String],
+        limit: usize,
+        seen_rowids: &mut Vec<i64>,
+        seen: &mut Option<HashSet<i64>>,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), StoreError> {
+        let anchor_idx = sql_words
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| w.len())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let anchor = sql_words[anchor_idx].as_str();
+        let other_words: Vec<&str> = sql_words
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != anchor_idx)
+            .map(|(_, w)| w.as_str())
+            .collect();
+
+        // Subpass A: scan compact `file_index_dir_texts` table and probe `idx_file_index_dir_id`.
+        {
+            let mut sql = String::from(
+                "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                 FROM file_index_dir_texts AS d
+                 JOIN file_index_entries AS e INDEXED BY idx_file_index_dir_id ON e.dir_id = d.id
+                 WHERE INSTR(d.dir_folded, ?1) > 0",
+            );
+            let mut bind_values: Vec<Value> = Vec::with_capacity(other_words.len() + 2);
+            bind_values.push(Value::Text(anchor.to_string()));
+            for &word in &other_words {
+                let idx = bind_values.len() + 1;
+                sql.push_str(&format!(" AND INSTR(e.path_folded, ?{idx}) > 0"));
+                bind_values.push(Value::Text(word.to_string()));
+            }
+            if extra_words.is_empty() {
+                let idx = bind_values.len() + 1;
+                sql.push_str(&format!(" LIMIT ?{idx}"));
+                bind_values.push(Value::Integer(limit as i64));
+            }
+            let mut stmt = self.connection.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(bind_values))?;
+            collect_rows(&mut rows, extra_words, true, limit, seen_rowids, seen, out)?;
+        }
+
+        // Subpass B: when multiple words (or NUL-containing extra words) exist, `anchor`
+        // may live in `name_folded` while the other words live in `dir_folded`.
+        if out.len() < limit && (!other_words.is_empty() || !extra_words.is_empty()) {
+            ensure_seen(seen_rowids, seen);
+            let mut sql = String::from(
+                "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                 FROM (
+                     SELECT rowid
+                     FROM file_index_entries INDEXED BY idx_file_index_name_folded
+                     WHERE INSTR(name_folded, ?1) > 0
+                 ) AS m
+                 JOIN file_index_entries AS e ON e.rowid = m.rowid",
+            );
+            let mut bind_values: Vec<Value> = Vec::with_capacity(other_words.len() + 2);
+            bind_values.push(Value::Text(anchor.to_string()));
+            if !other_words.is_empty() {
+                sql.push_str(" WHERE ");
+                for (i, &word) in other_words.iter().enumerate() {
+                    if i > 0 {
+                        sql.push_str(" AND ");
+                    }
+                    let idx = bind_values.len() + 1;
+                    sql.push_str(&format!("INSTR(e.path_folded, ?{idx}) > 0"));
+                    bind_values.push(Value::Text(word.to_string()));
+                }
+            }
+            if extra_words.is_empty() {
+                let idx = bind_values.len() + 1;
+                sql.push_str(&format!(" LIMIT ?{idx}"));
+                bind_values.push(Value::Integer(limit as i64));
+            }
+            let mut stmt = self.connection.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(bind_values))?;
+            collect_rows(&mut rows, extra_words, true, limit, seen_rowids, seen, out)?;
+        }
+
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1023,10 +1129,14 @@ impl IndexStore {
                 match (check_path, sql_words) {
                     (false, [w0]) => {
                         let mut stmt = self.connection.prepare_cached(
-                            "SELECT rowid, path, name, parent, size, modified_ns, is_dir
-                             FROM file_index_entries
-                             WHERE INSTR(name_folded, ?1) > 0
-                             LIMIT ?2",
+                            "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                             FROM (
+                                 SELECT rowid
+                                 FROM file_index_entries INDEXED BY idx_file_index_name_folded
+                                 WHERE INSTR(name_folded, ?1) > 0
+                                 LIMIT ?2
+                             ) AS m
+                             JOIN file_index_entries AS e ON e.rowid = m.rowid",
                         )?;
                         let mut rows = stmt.query(params![w0.as_str(), limit as i64])?;
                         return collect_rows(
@@ -1041,11 +1151,15 @@ impl IndexStore {
                     }
                     (false, [w0, w1]) => {
                         let mut stmt = self.connection.prepare_cached(
-                            "SELECT rowid, path, name, parent, size, modified_ns, is_dir
-                             FROM file_index_entries
-                             WHERE INSTR(name_folded, ?1) > 0
-                               AND INSTR(name_folded, ?2) > 0
-                             LIMIT ?3",
+                            "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                             FROM (
+                                 SELECT rowid
+                                 FROM file_index_entries INDEXED BY idx_file_index_name_folded
+                                 WHERE INSTR(name_folded, ?1) > 0
+                                   AND INSTR(name_folded, ?2) > 0
+                                 LIMIT ?3
+                             ) AS m
+                             JOIN file_index_entries AS e ON e.rowid = m.rowid",
                         )?;
                         let mut rows =
                             stmt.query(params![w0.as_str(), w1.as_str(), limit as i64])?;
@@ -1061,12 +1175,16 @@ impl IndexStore {
                     }
                     (false, [w0, w1, w2]) => {
                         let mut stmt = self.connection.prepare_cached(
-                            "SELECT rowid, path, name, parent, size, modified_ns, is_dir
-                             FROM file_index_entries
-                             WHERE INSTR(name_folded, ?1) > 0
-                               AND INSTR(name_folded, ?2) > 0
-                               AND INSTR(name_folded, ?3) > 0
-                             LIMIT ?4",
+                            "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                             FROM (
+                                 SELECT rowid
+                                 FROM file_index_entries INDEXED BY idx_file_index_name_folded
+                                 WHERE INSTR(name_folded, ?1) > 0
+                                   AND INSTR(name_folded, ?2) > 0
+                                   AND INSTR(name_folded, ?3) > 0
+                                 LIMIT ?4
+                             ) AS m
+                             JOIN file_index_entries AS e ON e.rowid = m.rowid",
                         )?;
                         let mut rows = stmt.query(params![
                             w0.as_str(),
@@ -1150,6 +1268,35 @@ impl IndexStore {
                     _ => {}
                 }
             }
+        }
+
+        if !check_path && !first_is_prefix && !sql_words.is_empty() {
+            let mut sql = String::from(
+                "SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                 FROM (
+                     SELECT rowid
+                     FROM file_index_entries INDEXED BY idx_file_index_name_folded
+                     WHERE ",
+            );
+            let mut bind_values: Vec<Value> = Vec::with_capacity(sql_words.len() + 1);
+            for (i, word) in sql_words.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" AND ");
+                }
+                let idx = bind_values.len() + 1;
+                sql.push_str(&format!("INSTR(name_folded, ?{idx}) > 0"));
+                bind_values.push(Value::Text(word.clone()));
+            }
+            if extra_words.is_empty() {
+                let idx = bind_values.len() + 1;
+                sql.push_str(&format!(" LIMIT ?{idx}"));
+                bind_values.push(Value::Integer(limit as i64));
+            }
+            sql.push_str(") AS m JOIN file_index_entries AS e ON e.rowid = m.rowid");
+
+            let mut stmt = self.connection.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(bind_values))?;
+            return collect_rows(&mut rows, extra_words, false, limit, seen_rowids, seen, out);
         }
 
         let column = if check_path {
@@ -2617,6 +2764,70 @@ mod tests {
                     query
                 );
             }
+        }
+
+        #[test]
+        fn short_queries_use_covering_index_and_dir_table_without_full_table_scan() {
+            let mut store = IndexStore::open_in_memory().expect("in-memory store");
+            store.rewrite_entries(
+                "C:\\Users\\dabin\\zx_dir",
+                &[
+                    Entry {
+                        path: "C:\\Users\\dabin\\zx_dir\\alpha_qx.rs".to_string(),
+                        name: "alpha_qx.rs".to_string(),
+                        parent: "C:\\Users\\dabin\\zx_dir".to_string(),
+                        size: 120,
+                        modified_ns: 100,
+                        is_dir: false,
+                    },
+                    Entry {
+                        path: "C:\\Users\\dabin\\zx_dir\\readme.md".to_string(),
+                        name: "readme.md".to_string(),
+                        parent: "C:\\Users\\dabin\\zx_dir".to_string(),
+                        size: 200,
+                        modified_ns: 200,
+                        is_dir: false,
+                    },
+                ],
+            );
+
+            // Verify covering-index query plan for short contains pass (no full `SCAN file_index_entries`).
+            let plan_rows: Vec<String> = {
+                let mut stmt = store
+                    .connection
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT e.rowid, e.path, e.name, e.parent, e.size, e.modified_ns, e.is_dir
+                         FROM (
+                             SELECT rowid
+                             FROM file_index_entries INDEXED BY idx_file_index_name_folded
+                             WHERE INSTR(name_folded, 'qx') > 0
+                             LIMIT 20
+                         ) AS m
+                         JOIN file_index_entries AS e ON e.rowid = m.rowid",
+                    )
+                    .expect("explain covering index");
+                stmt.query_map([], |row| row.get::<_, String>(3))
+                    .expect("plan query")
+                    .filter_map(Result::ok)
+                    .collect()
+            };
+            let plan = plan_rows.join("\n");
+            assert!(
+                plan.contains("COVERING INDEX idx_file_index_name_folded"),
+                "expected covering index scan, got:\n{plan}"
+            );
+
+            // Verify cross-boundary short multi-word path match (`zx` in dir + `qx` in name).
+            let hits = store
+                .search_candidates("zx qx", 20)
+                .expect("short path match");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].name, "alpha_qx.rs");
+
+            // Verify single 2-char miss returns empty cleanly.
+            let miss = store.search_candidates("zz", 20).expect("short miss");
+            assert!(miss.is_empty());
         }
     }
 }

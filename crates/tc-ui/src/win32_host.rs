@@ -11,8 +11,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Direct2D::{
     Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_SIZE_U},
     ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_PROPERTIES,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Dwm::{
@@ -897,7 +898,7 @@ pub(crate) fn create_overlay_target_and_bitmap(
     let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
         hwnd,
         pixelSize: size,
-        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     };
     // SAFETY: `hwnd` is a valid live window handle and descriptor structs are initialized.
     let target = unsafe {
