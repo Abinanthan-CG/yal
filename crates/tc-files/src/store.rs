@@ -560,6 +560,7 @@ impl IndexStore {
                             &mut results,
                         )?;
                         if results.len() < limit {
+                            ensure_seen(&seen_rowids, &mut seen);
                             let all_sql_refs: Vec<&str> =
                                 sql_words.iter().map(String::as_str).collect();
                             self.append_name_fts_matches(
@@ -599,6 +600,7 @@ impl IndexStore {
                             &mut results,
                         )?;
                         if results.len() < limit {
+                            ensure_seen(&seen_rowids, &mut seen);
                             self.append_name_fts_matches(
                                 &anchor_query,
                                 true,
@@ -2215,6 +2217,30 @@ mod tests {
             .expect("mixed length query with .txt distractors");
         let q_names: Vec<&str> = q_hits.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(q_names, vec!["foo_bar_q.txt"]);
+    }
+
+    #[test]
+    fn search_candidates_deduplicates_across_dir_and_name_anchor_passes() {
+        let mut store = IndexStore::open_in_memory().expect("store");
+        store.rewrite_entries(
+            "C:\\Users\\dabin\\日本語_proj-2026",
+            &[entry(
+                "C:\\Users\\dabin\\日本語_proj-2026\\café_日本語_0",
+                "C:\\Users\\dabin\\日本語_proj-2026",
+                "café_日本語_0",
+                false,
+            )],
+        );
+        let hits = store
+            .search_candidates("a 日本語 proj", 4)
+            .expect("multi-word anchor query");
+        assert_eq!(hits.len(), 1, "entry must not be duplicated across passes");
+        assert_eq!(hits[0].name, "café_日本語_0");
+
+        let sep_hits = store
+            .search_candidates("日本語_proj-2026\\café_日本語", 4)
+            .expect("separator anchor query");
+        assert_eq!(sep_hits.len(), 1);
     }
 
     #[test]

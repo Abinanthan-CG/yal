@@ -451,3 +451,16 @@ fn grapheme_merging_across_nested_snippet_boundary_never_underflows_cursor_offse
     assert_eq!(res_crlf.text, "\r\n");
     assert_eq!(res_crlf.cursor_offset_from_end, Some(0));
 }
+
+#[test]
+fn vertical_tab_in_bare_parameter_does_not_infinite_loop() {
+    let args = BTreeMap::new();
+    for tpl in [
+        "{date format=\u{000B}}",
+        "{argument name=a\u{000B}b}",
+        "{date\u{000B}offset=\u{000B}+1d}",
+    ] {
+        let _ = SnippetTemplateEngine::declared_arguments(tpl);
+        let _ = SnippetTemplateEngine::expand_text(tpl, &context(), &args, ValueEncoding::None);
+    }
+}

@@ -1128,13 +1128,28 @@ fn shifted(frame: Rect, canvas: Rect, command: WindowCommandId) -> Rect {
     rounded(clamped(moved, canvas))
 }
 
+#[inline]
+fn round_half_up(v: f64) -> f64 {
+    // Exact translation-invariant round-half-toward-+inf so adjacent tile edges
+    // straddling x = 0 or y = 0 on multi-monitor desktops never lose/gain 1px
+    // from asymmetric half-away-from-zero rounding (and without IEEE-754
+    // `(0.5_f64.next_down() + 0.5) == 1.0` overshoot).
+    let f = v.floor();
+    let r = if v - f >= 0.5 { f + 1.0 } else { f };
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
 /// Rounds the four edges, so two tiles sharing a boundary round it
 /// identically.
 pub fn rounded(rect: Rect) -> Rect {
-    let min_x = rect.min_x().round();
-    let min_y = rect.min_y().round();
-    let max_x = rect.max_x().round();
-    let max_y = rect.max_y().round();
+    let min_x = round_half_up(rect.min_x());
+    let min_y = round_half_up(rect.min_y());
+    let max_x = round_half_up(rect.max_x());
+    let max_y = round_half_up(rect.max_y());
     Rect::new(
         min_x,
         min_y,
@@ -1715,6 +1730,42 @@ mod tests {
         let host =
             screen_containing(Rect::new(900.0, 100.0, 400.0, 300.0), &screens).expect("a display");
         assert_eq!(host.id, 2, "300 points on the second, 100 on the first");
+    }
+
+    #[test]
+    fn adjacent_halves_preserve_exact_gap_when_straddling_zero_origin() {
+        let vis = Rect::new(-1711.0, 0.0, 3365.0, 640.0);
+        let scr = Screen {
+            id: 1,
+            frame: vis,
+            visible_frame: vis,
+        };
+        let win = Rect::new(-1701.0, 10.0, 100.0, 100.0);
+        let gap = 64.0;
+        let left = placement(&PlacementInput::new(
+            WindowCommandId::LeftHalf,
+            win,
+            vec![scr],
+            gap,
+        ))
+        .expect("left half")
+        .frame;
+        let right = placement(&PlacementInput::new(
+            WindowCommandId::RightHalf,
+            win,
+            vec![scr],
+            gap,
+        ))
+        .expect("right half")
+        .frame;
+        assert_eq!(left.min_x(), vis.min_x() + gap);
+        assert_eq!(right.max_x(), vis.max_x() - gap);
+        assert_eq!(right.min_x() - left.max_x(), gap);
+        assert_eq!(round_half_up(0.5_f64.next_down()), 0.0);
+        assert_eq!(round_half_up(0.5), 1.0);
+        assert_eq!(round_half_up(-0.5), 0.0);
+        assert_eq!(round_half_up(-(0.5_f64.next_down())), 0.0);
+        assert_eq!(round_half_up((-0.5_f64).next_down()), -1.0);
     }
 
     #[test]

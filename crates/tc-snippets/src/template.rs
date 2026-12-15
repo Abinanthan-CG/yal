@@ -1213,7 +1213,7 @@ fn skip_ws(s: &str, mut index: usize) -> usize {
     while index < s.len() {
         let b = s.as_bytes()[index];
         if b < 0x80 {
-            if b.is_ascii_whitespace() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r') {
                 index += 1;
                 continue;
             }
