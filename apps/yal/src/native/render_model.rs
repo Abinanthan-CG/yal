@@ -32,7 +32,7 @@ use crate::win_settings::{self, WIN_SETTING_SECTION};
 
 use super::settings::settings_model_for;
 use super::state::{
-    lookup_clipboard_thumb_in, lookup_or_queue_icon_in, ClipboardThumbMap, IconCache, Mode,
+    lookup_clipboard_thumb_in, lookup_or_queue_icon_in, ClipboardThumbCache, IconCache, Mode,
     NativeContext, Shown, APPLICATIONS, INLINE_SNIPPET_PREFIX, QUICKLINK_SECTION,
     RECORDING_HOTKEY_BADGE, ROOT_QUICKLINK_PREFIX, SNIPPET_SECTION,
 };
@@ -53,15 +53,15 @@ pub(super) fn build_clipboard_screen_model_fields(
     ctx: &NativeContext,
     filter: ClipboardViewFilter,
     show_detail: bool,
-    thumbs: &mut ClipboardThumbMap,
+    thumbs: &ClipboardThumbCache,
     icons: &Mutex<IconCache>,
     icon_tx: Option<&mpsc::Sender<String>>,
     query: &str,
     items: &[ClipboardItem],
     selected: usize,
 ) -> Model {
+    thumbs.set_clipboard_active(true);
     let queue_len = ctx.features.paste_queue_len();
-    let features = &ctx.features;
     let mut preloaded_icons: HashMap<String, Arc<IconBitmap>> = HashMap::new();
     for item in items.iter().take(32) {
         match item.kind {
@@ -91,7 +91,7 @@ pub(super) fn build_clipboard_screen_model_fields(
         queue_len,
         selected,
         show_detail,
-        |item, load| lookup_clipboard_thumb_in(thumbs, features, item, load),
+        |item, load, need_detail| lookup_clipboard_thumb_in(thumbs, item, load, need_detail),
         |target| preloaded_icons.get(target).cloned(),
     );
     let primary = if tc_platform_win::has_paste_target() {
@@ -117,7 +117,7 @@ pub(super) fn build_clipboard_screen_model(
         ctx,
         shown.clipboard_filter,
         shown.show_detail,
-        &mut shown.clipboard_thumbs,
+        &shown.clipboard_thumbs,
         &shown.icons,
         shown.icon_tx.as_ref(),
         query,
@@ -187,19 +187,18 @@ pub(super) fn update_model_for_selection(
 
     match &shown.mode {
         Mode::Clipboard => {
-            let Some(ctx) = ctx else {
+            if ctx.is_none() {
                 return false;
-            };
+            }
             let mut selected_image_info = None;
             if let Some(item) = shown.clipboard_items.get(clamped) {
                 if item.kind == ItemKind::Image {
-                    if let Some((w, h, detail_bmp, row_thumb)) = lookup_clipboard_thumb_in(
-                        &mut shown.clipboard_thumbs,
-                        &ctx.features,
-                        item,
-                        true,
-                    ) {
-                        selected_image_info = Some((w, h, detail_bmp));
+                    if let Some((w, h, detail_bmp, row_thumb)) =
+                        lookup_clipboard_thumb_in(&shown.clipboard_thumbs, item, true, true)
+                    {
+                        if let Some(detail_bmp) = detail_bmp {
+                            selected_image_info = Some((w, h, detail_bmp));
+                        }
                         if let Some(row) = model.rows.get_mut(clamped) {
                             if row.bitmap.is_none() {
                                 row.name = format!("Image · {w}×{h}");
@@ -333,7 +332,7 @@ pub(super) fn rebuild_current_model(
             ctx?,
             shown.clipboard_filter,
             show_detail,
-            &mut shown.clipboard_thumbs,
+            &shown.clipboard_thumbs,
             &shown.icons,
             shown.icon_tx.as_ref(),
             &shown.query,

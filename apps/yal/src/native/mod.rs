@@ -64,8 +64,8 @@ use settings_window_bridge::{
 };
 use state::{
     lock_or_recover, lock_shown, pop_to_root_policy, spawn_icon_worker, toast, update_with_toast,
-    CapturedHotkeyEvent, IconCache, Mode, RecordingTarget, Shown, COMMAND_SHOW_STATUS,
-    KEY_POSITION_X, KEY_POSITION_Y,
+    CapturedHotkeyEvent, ClipboardThumbCache, IconCache, Mode, RecordingTarget, Shown,
+    COMMAND_SHOW_STATUS, KEY_POSITION_X, KEY_POSITION_Y,
 };
 
 pub struct NativePalette {
@@ -230,7 +230,15 @@ fn build(
     let icons: Arc<Mutex<IconCache>> = Arc::new(Mutex::new(IconCache::default()));
     let handle_slot: Arc<Mutex<Option<PaletteHandle>>> = Arc::new(Mutex::new(None));
     let icon_tx = spawn_icon_worker(Arc::clone(&icons), Arc::clone(&handle_slot));
-    let shown: Arc<Mutex<Shown>> = Arc::new(Mutex::new(Shown::new(icons, icon_tx)));
+    let clipboard_thumbs = ClipboardThumbCache::new_with_worker(Arc::clone(&handle_slot));
+    if let Some(ctx) = context.as_ref() {
+        let recent = ctx
+            .features
+            .search_clipboard("", tc_clipboard::ClipboardFilter::Image);
+        clipboard_thumbs.prewarm_recent(&recent, 8);
+    }
+    let shown: Arc<Mutex<Shown>> =
+        Arc::new(Mutex::new(Shown::new(icons, icon_tx, clipboard_thumbs)));
     let context = context.map(Arc::new);
     let onboarding_window: Rc<RefCell<Option<OnboardingWindow>>> = Rc::new(RefCell::new(None));
     let onboarding_hotkey_label: Rc<RefCell<String>> =
@@ -293,6 +301,9 @@ fn build(
                     let mut shown = lock_shown(&handler_shown);
                     shown.visible = true;
                     shown.action_menu_open = false;
+                    shown
+                        .clipboard_thumbs
+                        .set_clipboard_active(matches!(shown.mode, Mode::Clipboard));
                     let policy = handler_context
                         .as_deref()
                         .map_or(PopToRootPolicy::DEFAULT, |ctx| {
@@ -367,6 +378,9 @@ fn build(
                 }
                 PaletteEvent::Refresh => {
                     let mut shown = lock_shown(&handler_shown);
+                    if shown.action_menu_open {
+                        return PaletteReply::Keep;
+                    }
                     match shown.mode {
                         Mode::Launcher => {
                             let query = shown.query.clone();
@@ -998,6 +1012,7 @@ fn build(
                     PaletteReply::Keep
                 }
                 PaletteEvent::Dismissed => {
+                    *handler_last_detail_model.borrow_mut() = None;
                     let mut shown = lock_shown(&handler_shown);
                     shown.dismiss();
                     if shown.recording_hotkey.take().is_some() {
@@ -1037,6 +1052,8 @@ fn build(
             }
         }
         if matches!(reply, PaletteReply::Quit) {
+            *lock_or_recover(&handler_handle) = None;
+            lock_shown(&handler_shown).clipboard_thumbs.shutdown();
             if let Some(ctx) = handler_context.as_ref() {
                 ctx.onboarding.force_clear();
             }

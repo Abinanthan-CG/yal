@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
@@ -29,11 +29,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-use windows::Win32::System::Memory::{
-    GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx, HEAP_FLAGS,
-    SETPROCESSWORKINGSETSIZEEX_FLAGS,
-};
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_numerics::Vector2;
 
@@ -189,19 +185,18 @@ pub(crate) fn release_thread_d2d_factories() {
     });
 }
 
-/// Compacts the process heap and advises Windows to trim unused pages from the working set.
+/// Compacts the process heap so freed blocks return to the OS without calling
+/// `SetProcessWorkingSetSizeEx(-1, -1)` / `EmptyWorkingSet`.
+///
+/// Forcibly emptying the working set on hide strips hot code, Direct2D/DirectWrite,
+/// and hotkey-hook pages down to `< 1 MiB` without reducing private commit, causing
+/// thousands of hard page faults when reopening the launcher after an idle period.
 pub(crate) fn trim_idle_working_set() {
-    // SAFETY: Standard Win32 process heap compaction and working-set trim on current process.
+    // SAFETY: Standard Win32 process heap compaction on the current process's default heap.
     unsafe {
         if let Ok(heap) = GetProcessHeap() {
             let _ = HeapCompact(heap, HEAP_FLAGS(0));
         }
-        let _ = SetProcessWorkingSetSizeEx(
-            GetCurrentProcess(),
-            usize::MAX,
-            usize::MAX,
-            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-        );
     }
 }
 
@@ -285,7 +280,10 @@ pub(crate) fn create_hwnd_render_target(
             width: px_w,
             height: px_h,
         },
-        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        // DWM composes every top-level window tear-free on Windows 10/11;
+        // skipping VSync inside `EndDraw` removes up to 16.6 ms of reveal and
+        // keystroke latency.
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     };
     // SAFETY: `hwnd` and properties are valid for Direct2D render target creation.
     let target = unsafe {
@@ -347,13 +345,28 @@ pub(crate) fn resolve_font_family<'a>(dwrite: &IDWriteFactory, candidates: &[&'a
     candidates.last().copied().unwrap_or("Segoe UI")
 }
 
-pub(crate) fn system_has_segoe_ui_variable() -> bool {
-    static HAS_VAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS_VAR.get_or_init(|| {
-        shared_dwrite_factory().ok().is_some_and(|dwrite| {
-            resolve_font_family(&dwrite, &[FONT_FAMILY, "Segoe UI"]) == FONT_FAMILY
-        })
+pub(crate) fn resolved_ui_font_family(dwrite: &IDWriteFactory) -> &'static str {
+    static UI_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    UI_FAMILY.get_or_init(|| resolve_font_family(dwrite, &[FONT_FAMILY, "Segoe UI"]))
+}
+
+pub(crate) fn resolved_display_font_family(dwrite: &IDWriteFactory) -> &'static str {
+    static DISPLAY_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    DISPLAY_FAMILY.get_or_init(|| {
+        resolve_font_family(dwrite, &[DISPLAY_FONT_FAMILY, FONT_FAMILY, "Segoe UI"])
     })
+}
+
+pub(crate) fn resolved_mono_font_family(dwrite: &IDWriteFactory) -> &'static str {
+    static MONO_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    MONO_FAMILY
+        .get_or_init(|| resolve_font_family(dwrite, &[MONO_FONT_FAMILY, "Consolas", "Courier New"]))
+}
+
+pub(crate) fn system_has_segoe_ui_variable() -> bool {
+    shared_dwrite_factory()
+        .ok()
+        .is_some_and(|dwrite| resolved_ui_font_family(&dwrite) == FONT_FAMILY)
 }
 
 pub(crate) fn create_text_format(
@@ -365,9 +378,11 @@ pub(crate) fn create_text_format(
     wrap: bool,
 ) -> Result<IDWriteTextFormat, String> {
     let resolved = if family == FONT_FAMILY {
-        resolve_font_family(dwrite, &[FONT_FAMILY, "Segoe UI"])
+        resolved_ui_font_family(dwrite)
     } else if family == DISPLAY_FONT_FAMILY {
-        resolve_font_family(dwrite, &[DISPLAY_FONT_FAMILY, FONT_FAMILY, "Segoe UI"])
+        resolved_display_font_family(dwrite)
+    } else if family == MONO_FONT_FAMILY {
+        resolved_mono_font_family(dwrite)
     } else {
         family
     };

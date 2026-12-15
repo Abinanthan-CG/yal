@@ -263,3 +263,179 @@ fn settings_rows_and_model_include_ocr_color_picker_and_action_hotkeys() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn shown_dismiss_trims_clipboard_detail_previews_and_clears_file_dir_cache() {
+    let icons = Arc::new(Mutex::new(IconCache::default()));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let thumbs = ClipboardThumbCache::new_for_test();
+    let mut shown = Shown::new(icons, tx, thumbs);
+    shown.visible = true;
+    shown.action_menu_open = true;
+    shown.compact_expanded = true;
+
+    let bmp = Arc::new(tc_ui::IconBitmap {
+        width: 2,
+        height: 2,
+        premultiplied_rgba: vec![255; 16],
+    });
+    for i in 0..8 {
+        shown.clipboard_thumbs.insert_for_test(
+            &format!("img-{i}"),
+            2,
+            2,
+            Arc::clone(&bmp),
+            Some(Arc::clone(&bmp)),
+        );
+    }
+    shown.file_dir_cache = Some((
+        std::path::PathBuf::from("C:\\Temp"),
+        false,
+        Instant::now(),
+        Vec::new(),
+    ));
+
+    shown.dismiss();
+
+    assert!(!shown.visible);
+    assert!(!shown.action_menu_open);
+    assert!(!shown.compact_expanded);
+    assert!(shown.last_dismissed_at.is_some());
+    assert!(shown.file_dir_cache.is_none());
+    // Row thumbnails stay warm (~370 KiB cap) while detail previews trim to idle cap (4).
+    let (row_count, detail_count, pending_count) = shown.clipboard_thumbs.counts_for_test();
+    assert_eq!(row_count, 8);
+    assert_eq!(detail_count, CLIPBOARD_IDLE_DETAIL_CAPACITY);
+    assert_eq!(pending_count, 0);
+}
+
+#[test]
+fn clipboard_thumb_cache_peek_never_evicts_active_window_at_55_images() {
+    let cache = ClipboardThumbCache::new_for_test();
+    let bmp = Arc::new(tc_ui::IconBitmap {
+        width: 2,
+        height: 2,
+        premultiplied_rgba: vec![255; 16],
+    });
+    let items: Vec<tc_clipboard::ClipboardItem> = (0..55)
+        .map(|i| {
+            let mut item =
+                tc_clipboard::ClipboardItem::image(format!("C:\\fake\\img_{i}.png"), None);
+            item.id = format!("img-{i}");
+            item
+        })
+        .collect();
+
+    // Fill all 48 row-thumb slots with 0..48.
+    for item in items.iter().take(CLIPBOARD_ROW_THUMB_CAPACITY) {
+        cache.insert_for_test(&item.id, 100, 100, Arc::clone(&bmp), None);
+    }
+
+    // Simulate clipboard_model walking 0..55 with selected = 50:
+    // 0..32 use load_if_missing = true (promotes LRU), 32..48 use load_if_missing = false (peek only!).
+    for (idx, item) in items.iter().enumerate() {
+        let is_selected = idx == 50;
+        let load = is_selected || idx < 32;
+        let _ = cache.lookup_or_queue(item, load, is_selected);
+    }
+
+    // Now simulate the selected item (50) finishing decode and inserting into the full cache.
+    cache.insert_for_test(
+        &items[50].id,
+        100,
+        100,
+        Arc::clone(&bmp),
+        Some(Arc::clone(&bmp)),
+    );
+
+    // Every item in the active 0..32 window MUST remain cached (no eviction storm!).
+    for item in items.iter().take(32) {
+        assert!(
+            cache.lookup_or_queue(item, false, false).is_some(),
+            "active window item {} should never be evicted by peeked tail rows",
+            item.id
+        );
+    }
+}
+
+#[test]
+fn clipboard_thumb_cache_remove_and_clear_drop_inflight_decodes() {
+    let cache = ClipboardThumbCache::new_for_test();
+    let bmp = Arc::new(tc_ui::IconBitmap {
+        width: 2,
+        height: 2,
+        premultiplied_rgba: vec![255; 16],
+    });
+    let mut item_a = tc_clipboard::ClipboardItem::image("C:\\fake\\a.png".to_string(), None);
+    item_a.id = "img-a".to_string();
+    let mut item_b = tc_clipboard::ClipboardItem::image("C:\\fake\\b.png".to_string(), None);
+    item_b.id = "img-b".to_string();
+
+    assert!(cache.lookup_or_queue(&item_a, true, false).is_none());
+    assert!(cache.lookup_or_queue(&item_b, true, true).is_none());
+
+    // Priority queue must pop selected `item_b` before non-selected `item_a`!
+    let (id_b, need_detail_b, gen_b) = cache.pop_next_job_for_test().expect("job b");
+    assert_eq!(id_b, "img-b");
+    assert!(need_detail_b);
+    let (id_a, need_detail_a, gen_a) = cache.pop_next_job_for_test().expect("job a");
+    assert_eq!(id_a, "img-a");
+    assert!(!need_detail_a);
+
+    // Deleting `img-b` while in-flight must discard its completed decode.
+    cache.remove("img-b");
+    assert!(!cache.simulate_inflight_insert_for_test("img-b", gen_b, Arc::clone(&bmp)));
+    assert!(cache.lookup_or_queue(&item_b, false, false).is_none());
+
+    // Clearing while `img-a` is in-flight must bump generation and discard its decode.
+    cache.clear();
+    assert!(!cache.simulate_inflight_insert_for_test("img-a", gen_a, bmp));
+    assert!(cache.lookup_or_queue(&item_a, false, false).is_none());
+}
+
+#[test]
+fn clipboard_thumb_worker_decodes_real_png_asynchronously_and_shuts_down() {
+    let unique = format!(
+        "yal-clip-thumb-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir().join(unique);
+    let _ = std::fs::create_dir_all(&dir);
+    let png_path = dir.join("sample.png");
+    let rgba = vec![180u8; 64 * 48 * 4];
+    let png = tc_clipboard::encode_png_rgba(64, 48, &rgba).expect("encode valid png");
+    std::fs::write(&png_path, &png).expect("write png");
+
+    let handle_slot = Arc::new(Mutex::new(None));
+    let cache = ClipboardThumbCache::new_with_worker(handle_slot);
+    let mut item =
+        tc_clipboard::ClipboardItem::image(png_path.to_string_lossy().into_owned(), None);
+    item.id = "real-img-1".to_string();
+
+    // Non-blocking first call queues decode and returns None immediately.
+    assert!(cache.lookup_or_queue(&item, true, true).is_none());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut result = None;
+    while Instant::now() < deadline {
+        if let Some(hit) = cache.lookup_or_queue(&item, false, true) {
+            if hit.2.is_some() {
+                result = Some(hit);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cache.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (w, h, detail_bmp, row_thumb) = result.expect("async worker should decode png");
+    assert_eq!((w, h), (64, 48));
+    assert_eq!((row_thumb.width, row_thumb.height), (44, 44));
+    let detail = detail_bmp.expect("detail bitmap");
+    assert_eq!((detail.width, detail.height), (64, 48));
+}

@@ -15,9 +15,9 @@ use tc_platform_win::{
     OcrRecognition, ScreenSnapshot, WindowsClipboard, WindowsSettings,
 };
 use tc_ui::{
-    run_lens_overlay, sample_block_colors, CaptureMode, CaptureResult, LensOverlayConfig,
-    LensOverlayResult, LensRequest, LensTargetLang, LensTranslatedBlock, LensTranslationOutcome,
-    OverlayColorFormat, OverlayOcrMode, OverlaySnapshot, PaletteHandle,
+    analyze_block_style, run_lens_overlay, CaptureMode, CaptureResult, LensLineRect,
+    LensOverlayConfig, LensOverlayResult, LensRequest, LensTargetLang, LensTranslatedBlock,
+    LensTranslationOutcome, OverlayColorFormat, OverlayOcrMode, OverlaySnapshot, PaletteHandle,
 };
 
 use crate::features::FeatureStores;
@@ -361,6 +361,7 @@ fn run_ocr_pipeline(
                         lines,
                         line_boxes: Vec::new(),
                         language_tag: "PP-OCRv6".to_string(),
+                        text_angle_deg: None,
                     });
                 }
                 Err(err) => eprintln!("yal: neural OCR worker fell back to Windows OCR: {err}"),
@@ -383,13 +384,13 @@ fn run_ocr_boxes_pipeline(
     height: u32,
     settings: &WindowsSettings,
     dark: bool,
-) -> Result<Vec<tc_ocr::OcrLineBox>, OcrError> {
+) -> Result<(Vec<tc_ocr::OcrLineBox>, Option<f32>), OcrError> {
     if configured_ocr_engine(settings) == OcrEnginePreference::Neural {
         if let Ok(dir) = ensure_neural_dir(dark) {
             if let Ok(raw_boxes) =
                 ocr_worker::recognize_rgba_neural_boxes(&dir, rgba, width, height)
             {
-                return Ok(raw_boxes
+                let lines = raw_boxes
                     .into_iter()
                     .map(|b| tc_ocr::OcrLineBox {
                         x0: b.x0,
@@ -399,41 +400,55 @@ fn run_ocr_boxes_pipeline(
                         text: b.text,
                         score: b.score,
                     })
-                    .collect());
+                    .collect();
+                return Ok((lines, None));
             }
         }
     }
-    const WINRT_SAFE_MAX_DIM: u32 = 2400;
-    let (ocr_rgba, ow, oh, inv_scale) = if width > WINRT_SAFE_MAX_DIM || height > WINRT_SAFE_MAX_DIM
-    {
-        let ratio = (WINRT_SAFE_MAX_DIM as f32 / width as f32)
-            .min(WINRT_SAFE_MAX_DIM as f32 / height as f32);
-        let tw = ((width as f32 * ratio).floor() as u32).clamp(1, WINRT_SAFE_MAX_DIM);
-        let th = ((height as f32 * ratio).floor() as u32).clamp(1, WINRT_SAFE_MAX_DIM);
-        (
-            downscale_rgba_nn(rgba, width, height, tw, th),
-            tw,
-            th,
-            width as f32 / tw as f32,
-        )
+    let (ow, oh, inv_scale_x, inv_scale_y) = winrt_downscale_dims_and_inv_scale(width, height);
+    let ocr_rgba = if ow != width || oh != height {
+        downscale_rgba_nn(rgba, width, height, ow, oh)
     } else {
-        (rgba.to_vec(), width, height, 1.0f32)
+        rgba.to_vec()
     };
     let lang_tag = configured_ocr_language(settings);
     let lang_opt = (!lang_tag.eq_ignore_ascii_case("auto")).then_some(lang_tag.as_str());
     let rec = recognize_rgba(&ocr_rgba, ow, oh, lang_opt)?;
-    Ok(rec
+    let lines = rec
         .line_boxes
         .into_iter()
-        .map(|b| tc_ocr::OcrLineBox {
-            x0: b.x0 * inv_scale,
-            y0: b.y0 * inv_scale,
-            x1: b.x1 * inv_scale,
-            y1: b.y1 * inv_scale,
-            text: b.text,
-            score: 1.0,
-        })
-        .collect())
+        .map(|b| scale_winrt_line_box(b, inv_scale_x, inv_scale_y))
+        .collect();
+    Ok((lines, rec.text_angle_deg))
+}
+
+const WINRT_SAFE_MAX_DIM: u32 = 2400;
+
+fn winrt_downscale_dims_and_inv_scale(width: u32, height: u32) -> (u32, u32, f32, f32) {
+    if width > WINRT_SAFE_MAX_DIM || height > WINRT_SAFE_MAX_DIM {
+        let ratio = (WINRT_SAFE_MAX_DIM as f32 / width as f32)
+            .min(WINRT_SAFE_MAX_DIM as f32 / height as f32);
+        let tw = ((width as f32 * ratio).floor() as u32).clamp(1, WINRT_SAFE_MAX_DIM);
+        let th = ((height as f32 * ratio).floor() as u32).clamp(1, WINRT_SAFE_MAX_DIM);
+        (tw, th, width as f32 / tw as f32, height as f32 / th as f32)
+    } else {
+        (width, height, 1.0, 1.0)
+    }
+}
+
+fn scale_winrt_line_box(
+    b: tc_platform_win::WinRtLineBox,
+    inv_scale_x: f32,
+    inv_scale_y: f32,
+) -> tc_ocr::OcrLineBox {
+    tc_ocr::OcrLineBox {
+        x0: b.x0 * inv_scale_x,
+        y0: b.y0 * inv_scale_y,
+        x1: b.x1 * inv_scale_x,
+        y1: b.y1 * inv_scale_y,
+        text: b.text,
+        score: 1.0,
+    }
 }
 
 fn downscale_rgba_nn(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
@@ -560,9 +575,9 @@ fn run_lens_session(
                         Some("Selected region was empty".to_string()),
                     );
                 };
-                let ocr_lines =
+                let (ocr_lines, text_angle_deg) =
                     match run_ocr_boxes_pipeline(&rgba, cw, ch, worker_settings.as_ref(), dark) {
-                        Ok(lines) => lines,
+                        Ok(result) => result,
                         Err(err) => {
                             return make_outcome(
                                 target,
@@ -571,10 +586,13 @@ fn run_lens_session(
                             );
                         }
                     };
-                let grouped = tc_ocr::group_lines_into_blocks(&ocr_lines);
+                let grouped = tc_ocr::group_lines_into_blocks_with_image(&ocr_lines, &rgba, cw, ch);
                 if grouped.is_empty() {
                     return make_outcome(target, Vec::new(), None);
                 }
+                let angle_deg = text_angle_deg
+                    .filter(|a| a.is_finite() && a.abs() >= 1.2)
+                    .unwrap_or(0.0);
                 let originals: Vec<String> = grouped.iter().map(|b| b.text.clone()).collect();
                 let (translated_list, err_opt) =
                     match translate::translate_blocks(&originals, target, &cfg) {
@@ -587,38 +605,47 @@ fn run_lens_session(
                     .map(|(block, translated)| {
                         let (gx0, gy0) = (local_x as f32 + block.x0, local_y as f32 + block.y0);
                         let (gx1, gy1) = (local_x as f32 + block.x1, local_y as f32 + block.y1);
-                        let (bg_rgb, fg_rgb) =
-                            sample_block_colors(&worker_snap, gx0, gy0, gx1, gy1);
+                        let snap_lines: Vec<LensLineRect> = block
+                            .lines
+                            .iter()
+                            .map(|l| LensLineRect {
+                                x0: local_x as f32 + l.x0,
+                                y0: local_y as f32 + l.y0,
+                                x1: local_x as f32 + l.x1,
+                                y1: local_y as f32 + l.y1,
+                            })
+                            .collect();
+                        let style =
+                            analyze_block_style(&worker_snap, gx0, gy0, gx1, gy1, &snap_lines);
                         LensTranslatedBlock {
                             x0: gx0,
                             y0: gy0,
                             x1: gx1,
                             y1: gy1,
+                            lines: snap_lines,
                             original: block.text,
                             translated,
                             line_count: block.line_count,
-                            bg_rgb,
-                            fg_rgb,
+                            bg_rgb: style.bg_rgb,
+                            fg_rgb: style.fg_rgb,
+                            alignment: style.alignment,
+                            font_weight: style.weight,
+                            bg_regime: style.regime,
+                            angle_deg,
                         }
                     })
                     .collect();
                 make_outcome(target, blocks, err_opt)
             }
             LensRequest::Retranslate {
-                mut blocks,
+                blocks,
                 target_code,
             } => {
-                let target = translate::set_target_language(worker_settings.as_ref(), &target_code);
+                let requested_target = translate::find_target_language(&target_code);
                 let originals: Vec<String> = blocks.iter().map(|b| b.original.clone()).collect();
-                let err_opt = match translate::translate_blocks(&originals, target, &cfg) {
-                    Ok(list) => {
-                        for (blk, tr) in blocks.iter_mut().zip(list) {
-                            blk.translated = tr;
-                        }
-                        None
-                    }
-                    Err(err) => Some(err),
-                };
+                let res = translate::translate_blocks(&originals, requested_target, &cfg);
+                let (target, blocks, err_opt) =
+                    apply_retranslate_result(worker_settings.as_ref(), blocks, &target_code, res);
                 make_outcome(target, blocks, err_opt)
             }
         }
@@ -639,6 +666,31 @@ fn run_lens_session(
         }
         Ok(LensOverlayResult::Closed) => {}
         Err(err) => tc_ui::show_hud(format!("Lens translate failed: {err}"), dark),
+    }
+}
+
+fn apply_retranslate_result(
+    settings: &impl Settings,
+    mut blocks: Vec<LensTranslatedBlock>,
+    target_code: &str,
+    result: Result<Vec<String>, String>,
+) -> (
+    &'static translate::TargetLanguage,
+    Vec<LensTranslatedBlock>,
+    Option<String>,
+) {
+    match result {
+        Ok(list) => {
+            let target = translate::set_target_language(settings, target_code);
+            for (blk, tr) in blocks.iter_mut().zip(list) {
+                blk.translated = tr;
+            }
+            (target, blocks, None)
+        }
+        Err(err) => {
+            let current = translate::configured_target_language(settings);
+            (current, blocks, Some(err))
+        }
     }
 }
 
@@ -1074,5 +1126,79 @@ mod tests {
         );
         assert_eq!(ocr_language_display("ja", &langs), "Japanese");
         assert_eq!(ocr_language_display("fr-FR", &langs), "fr-FR");
+    }
+
+    #[test]
+    fn winrt_downscale_uses_separate_x_and_y_inverse_scales_on_tall_narrow_crop() {
+        let (ow, oh, inv_x, inv_y) = winrt_downscale_dims_and_inv_scale(19, 3000);
+        assert_eq!((ow, oh), (15, 2400));
+        assert!((inv_x - (19.0 / 15.0)).abs() < 1e-6);
+        assert!((inv_y - 1.25).abs() < 1e-6);
+
+        let scaled = scale_winrt_line_box(
+            tc_platform_win::WinRtLineBox {
+                x0: 0.0,
+                y0: 1200.0,
+                x1: 15.0,
+                y1: 2400.0,
+                text: "Tall".to_string(),
+            },
+            inv_x,
+            inv_y,
+        );
+        assert!((scaled.x0 - 0.0).abs() < 1e-4);
+        assert!((scaled.x1 - 19.0).abs() < 1e-4);
+        assert!((scaled.y0 - 1500.0).abs() < 1e-4);
+        assert!((scaled.y1 - 3000.0).abs() < 1e-4);
+
+        let (nw, nh, nx, ny) = winrt_downscale_dims_and_inv_scale(800, 600);
+        assert_eq!((nw, nh), (800, 600));
+        assert_eq!((nx, ny), (1.0, 1.0));
+    }
+
+    #[test]
+    fn retranslate_only_persists_target_language_on_success() {
+        let settings = FakeSettings::new();
+        translate::set_target_language(&settings, "en");
+        let initial_blocks = vec![LensTranslatedBlock {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 100.0,
+            y1: 30.0,
+            lines: Vec::new(),
+            original: "Bonjour".to_string(),
+            translated: "Hello".to_string(),
+            line_count: 1,
+            bg_rgb: [255, 255, 255],
+            fg_rgb: [0, 0, 0],
+            alignment: tc_ui::LensTextAlignment::Left,
+            font_weight: tc_ui::LensFontWeight::Normal,
+            bg_regime: tc_ui::BackgroundRegime::Flat,
+            angle_deg: 0.0,
+        }];
+
+        // Failed retranslate to Japanese must keep configured target on English and preserve blocks.
+        let (target_err, blocks_err, err_msg) = apply_retranslate_result(
+            &settings,
+            initial_blocks.clone(),
+            "ja",
+            Err("network timeout".to_string()),
+        );
+        assert_eq!(target_err.code, "en");
+        assert_eq!(translate::configured_target_language(&settings).code, "en");
+        assert_eq!(blocks_err[0].translated, "Hello");
+        assert_eq!(err_msg.as_deref(), Some("network timeout"));
+
+        // Successful retranslate persists Japanese and updates translated text.
+        let (target_ok, blocks_ok, err_ok) = apply_retranslate_result(
+            &settings,
+            initial_blocks,
+            "ja",
+            Ok(vec!["こんにちは".to_string()]),
+        );
+        assert_eq!(target_ok.code, "ja");
+        assert_eq!(translate::configured_target_language(&settings).code, "ja");
+        assert_eq!(blocks_ok[0].translated, "こんにちは");
+        assert!(err_ok.is_none());
     }
 }

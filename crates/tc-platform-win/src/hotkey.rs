@@ -1579,11 +1579,11 @@ unsafe fn service_hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 dispatch_hotkey,
             } = action
             {
-                if mask_menu {
-                    suppress_modifier_menu_activation();
-                }
                 if let Some((tx, id)) = dispatch_hotkey {
                     let _ = tx.send(DispatchEvent::Hotkey(id));
+                }
+                if mask_menu {
+                    suppress_modifier_menu_activation();
                 }
                 return LRESULT(1);
             }

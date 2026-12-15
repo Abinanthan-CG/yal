@@ -215,6 +215,20 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
 
     let handle = native.handle();
     *lock_or_recover(&handle_slot) = Some(handle);
+    {
+        let preload_features = Arc::clone(&features);
+        let _ = std::thread::Builder::new()
+            .name("yal-emoji-preload".to_string())
+            .spawn(move || {
+                let glyphs: Vec<String> = preload_features
+                    .emoji_cells("")
+                    .into_iter()
+                    .take(56)
+                    .map(|cell| cell.glyph)
+                    .collect();
+                tc_ui::post_prewarm_emojis(handle, glyphs);
+            });
+    }
 
     let initial_bindings = hotkeys::build_all_bindings(&*settings);
     let hk_pending = Arc::clone(&pending_hotkey_command);

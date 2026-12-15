@@ -817,6 +817,51 @@ pub(crate) fn initial_overlay_cursor(snapshot: &OverlaySnapshot) -> (i32, i32) {
     )
 }
 
+pub(crate) fn upload_overlay_bgra_bitmap(
+    target: &ID2D1HwndRenderTarget,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Result<ID2D1Bitmap, String> {
+    if width == 0 || height == 0 {
+        return Err("overlay bitmap has zero dimensions".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "overlay bitmap byte size overflowed".to_string())?;
+    if bgra.len() != expected {
+        return Err(format!(
+            "overlay bitmap buffer length {} did not match expected {}",
+            bgra.len(),
+            expected
+        ));
+    }
+    let pitch = width
+        .checked_mul(4)
+        .ok_or_else(|| "snapshot stride overflowed".to_string())?;
+    let bmp_props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    let size = D2D_SIZE_U { width, height };
+    // SAFETY: `bgra` was validated to contain exactly `width * height * 4` bytes.
+    unsafe {
+        target
+            .CreateBitmap(
+                size,
+                Some(bgra.as_ptr() as *const c_void),
+                pitch,
+                &bmp_props,
+            )
+            .map_err(|e| format!("failed to upload overlay bitmap: {e}"))
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn create_overlay_target_and_bitmap(
     hwnd: HWND,
@@ -862,26 +907,8 @@ pub(crate) fn create_overlay_target_and_bitmap(
         rt.SetDpi(96.0, 96.0);
         rt
     };
-    let pitch = snapshot
-        .width
-        .checked_mul(4)
-        .ok_or_else(|| "snapshot stride overflowed".to_string())?;
-    let bmp_props = D2D1_BITMAP_PROPERTIES {
-        pixelFormat: px_format,
-        dpiX: 96.0,
-        dpiY: 96.0,
-    };
-    // SAFETY: `snapshot.bgra` was validated to contain `width * height * 4` bytes.
-    let bitmap = unsafe {
-        target
-            .CreateBitmap(
-                size,
-                Some(snapshot.bgra.as_ptr() as *const c_void),
-                pitch,
-                &bmp_props,
-            )
-            .map_err(|e| format!("failed to upload overlay bitmap: {e}"))?
-    };
+    let bitmap =
+        upload_overlay_bgra_bitmap(&target, snapshot.width, snapshot.height, &snapshot.bgra)?;
     // SAFETY: Creating a reusable solid-color brush on a live render target.
     let brush = unsafe {
         target

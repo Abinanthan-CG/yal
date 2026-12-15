@@ -218,3 +218,16 @@ fn shortcut_keycap_tokens_splits_chords_and_preserves_single_phrases() {
     );
     assert!(shortcut_keycap_tokens("   ").is_empty());
 }
+
+#[test]
+fn idle_bitmap_retention_keeps_small_app_icons_and_drops_large_previews() {
+    assert!(should_retain_bitmap_on_hide(20, 20));
+    assert!(should_retain_bitmap_on_hide(32, 32));
+    assert!(should_retain_bitmap_on_hide(48, 48));
+    assert!(should_retain_bitmap_on_hide(64, 64));
+
+    assert!(!should_retain_bitmap_on_hide(0, 32));
+    assert!(!should_retain_bitmap_on_hide(32, 0));
+    assert!(!should_retain_bitmap_on_hide(65, 64));
+    assert!(!should_retain_bitmap_on_hide(440, 260));
+}

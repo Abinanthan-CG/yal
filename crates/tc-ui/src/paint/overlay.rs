@@ -51,12 +51,21 @@ impl Renderer {
             }
         } else if let Some(active_emoji) = model.grid.as_ref().and_then(|g| g.active_cell()) {
             let status = if active_emoji.pinned {
-                format!("{}  {}  ·  Pinned", active_emoji.glyph, active_emoji.name)
+                format!("{}  ·  Pinned", active_emoji.name)
             } else {
-                format!("{}  {}", active_emoji.glyph, active_emoji.name)
+                active_emoji.name.clone()
             };
-            if let Some(layout) = self.layout(&status, &self.footer_format, 320.0, 18.0) {
-                self.draw_layout_color_font(&layout, left_x, mid_y - 8.5, theme.text_dim);
+            let sprite_rect =
+                crate::d2d_shared::DipRect::xywh(left_x - 3.0, mid_y - 9.0, 24.0, 18.0);
+            if self.draw_emoji_sprite_sized(&active_emoji.glyph, sprite_rect, theme.text) {
+                if let Some(layout) = self.layout(&status, &self.footer_format, 296.0, 18.0) {
+                    self.draw_layout(&layout, left_x + 22.0, mid_y - 8.5, theme.text_dim);
+                }
+            } else {
+                let full_status = format!("{}  {status}", active_emoji.glyph);
+                if let Some(layout) = self.layout(&full_status, &self.footer_format, 320.0, 18.0) {
+                    self.draw_layout_color_font(&layout, left_x, mid_y - 8.5, theme.text_dim);
+                }
             }
         } else {
             let bar_col = theme.text_dim.with_alpha(0.62);

@@ -37,7 +37,8 @@ pub const MEMORY_WINDOW: usize = 1000;
 pub const SEARCH_LIMIT: usize = 200;
 
 /// The largest PNG blob accepted by [`ClipboardStore::add_image_png`].
-const MAX_IMAGE_PNG_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum accepted clipboard image PNG blob size (32 MiB).
+pub const MAX_IMAGE_PNG_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long the history keeps an entry, in days.
 ///
@@ -430,7 +431,11 @@ impl ClipboardStore {
         if let Some(newest) = self.items.first() {
             if newest.kind == ItemKind::Image {
                 if let Some(existing_path) = newest.image_path.as_deref() {
-                    if std::fs::read(existing_path).ok().as_deref() == Some(png_bytes) {
+                    let same_size = std::fs::metadata(existing_path)
+                        .ok()
+                        .is_some_and(|m| m.len() == png_bytes.len() as u64);
+                    if same_size && std::fs::read(existing_path).ok().as_deref() == Some(png_bytes)
+                    {
                         return Ok(newest.clone());
                     }
                 }

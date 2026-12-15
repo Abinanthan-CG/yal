@@ -38,12 +38,17 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> 
     let raw_len = row_bytes.checked_add(1)?.checked_mul(h)?;
     let mut raw = Vec::with_capacity(raw_len);
     for y in 0..h {
-        raw.push(0u8); // Filter type 0 (None)
+        raw.push(1u8); // Filter type 1 (Sub): preserves compact PNG sizes with fast zlib
         let start = y * row_bytes;
-        raw.extend_from_slice(rgba.get(start..start + row_bytes)?);
+        let row = rgba.get(start..start + row_bytes)?;
+        let first_pixel = row.get(..4)?;
+        raw.extend_from_slice(first_pixel);
+        for x in 4..row_bytes {
+            raw.push(row[x].wrapping_sub(row[x - 4]));
+        }
     }
 
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(&raw).ok()?;
     let compressed = encoder.finish().ok()?;
 
@@ -224,15 +229,36 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// Compile-time 256-entry IEEE 802.3 CRC-32 lookup table.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// Standard IEEE 802.3 CRC-32 over a PNG chunk type and payload.
+#[inline]
 fn crc32(chunk_type: [u8; 4], data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
-    for &byte in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+    for &byte in &chunk_type {
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    for &byte in data {
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }

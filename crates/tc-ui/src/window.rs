@@ -6,6 +6,7 @@
 //! placeholder text with zero fake-text hacks).
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -97,8 +98,13 @@ const WM_APP_EDITOR_SUBMIT: u32 = 0x8018;
 const WM_APP_NEXT_SECTION: u32 = 0x8019;
 const WM_APP_PREV_SECTION: u32 = 0x801A;
 const WM_APP_APPLY_THEME: u32 = 0x801B;
+const WM_APP_PREWARM: u32 = 0x801C;
+const WM_APP_PREWARM_EMOJIS: u32 = 0x801D;
 const LOADER_TIMER_ID: usize = 2;
 const LOADER_TIMER_MS: u32 = 33;
+const EMOJI_PREWARM_TIMER_ID: usize = 3;
+const EMOJI_PREWARM_TIMER_MS: u32 = 16;
+const EMOJI_PREWARM_CHUNK: usize = 8;
 
 thread_local! {
     static OUTSIDE_CLICK_HOOK: Cell<isize> = const { Cell::new(0) };
@@ -187,6 +193,63 @@ pub struct Display {
     pub target_height: f32,
 }
 
+/// Tracks row click / double-click sequencing for `click_selects_only` screens
+/// (e.g. File Search, Clipboard History) so single-clicking selects & previews
+/// while double-clicking the same row activates it cleanly on `WM_LBUTTONUP`.
+#[derive(Default)]
+struct RowClickTracker {
+    last_clicked_row: Option<usize>,
+    pending_dblclk_row: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowClickAction {
+    SelectOnly(usize),
+    Activate(usize),
+}
+
+impl RowClickTracker {
+    fn reset(&mut self) {
+        self.last_clicked_row = None;
+        self.pending_dblclk_row = None;
+    }
+
+    fn on_lbutton_down(&mut self) {
+        self.pending_dblclk_row = None;
+    }
+
+    fn on_lbutton_dblclk(&mut self, click_selects_only: bool, hit: Option<usize>) {
+        self.pending_dblclk_row = if click_selects_only {
+            hit.filter(|&idx| self.last_clicked_row == Some(idx))
+        } else {
+            None
+        };
+    }
+
+    fn on_lbutton_up(
+        &mut self,
+        click_selects_only: bool,
+        hit: Option<usize>,
+    ) -> Option<RowClickAction> {
+        let armed = self.pending_dblclk_row.take();
+        let Some(index) = hit else {
+            self.last_clicked_row = None;
+            return None;
+        };
+        if !click_selects_only {
+            self.last_clicked_row = None;
+            return Some(RowClickAction::Activate(index));
+        }
+        if armed == Some(index) {
+            self.last_clicked_row = None;
+            Some(RowClickAction::Activate(index))
+        } else {
+            self.last_clicked_row = Some(index);
+            Some(RowClickAction::SelectOnly(index))
+        }
+    }
+}
+
 /// Everything the palette's window procedure needs.
 struct State {
     hwnd: HWND,
@@ -200,6 +263,7 @@ struct State {
     editor_edit_proc: isize,
     editor_font: Option<OwnedFont>,
     detail_text: DetailTextState,
+    row_click: RowClickTracker,
     editor_active: bool,
     editor_seed: Option<(String, String)>,
     edit_masked: bool,
@@ -215,6 +279,8 @@ struct State {
     in_size_move: bool,
     tracking_mouse_leave: bool,
     loader_timer_active: bool,
+    emoji_prewarm_timer_active: bool,
+    prewarm_emojis: VecDeque<String>,
     suppress_en_change: bool,
     handler: Handler,
 }
@@ -298,6 +364,27 @@ pub fn post_apply_theme(handle: PaletteHandle, theme: Theme) {
     }
 }
 
+/// Queues initial emoji glyphs to be pre-rasterized into the GPU sprite atlas in
+/// small background timer chunks while the palette is hidden.
+pub fn post_prewarm_emojis(handle: PaletteHandle, glyphs: Vec<String>) {
+    if glyphs.is_empty() {
+        return;
+    }
+    let boxed = Box::into_raw(Box::new(glyphs));
+    unsafe {
+        if PostMessageW(
+            Some(handle.hwnd()),
+            WM_APP_PREWARM_EMOJIS,
+            WPARAM(0),
+            LPARAM(boxed as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(boxed));
+        }
+    }
+}
+
 /// The palette's window.
 pub struct Palette {
     hwnd: HWND,
@@ -338,6 +425,7 @@ impl Palette {
             editor_edit_proc: 0,
             editor_font: None,
             detail_text: DetailTextState::default(),
+            row_click: RowClickTracker::default(),
             editor_active: false,
             editor_seed: None,
             edit_masked: false,
@@ -353,6 +441,8 @@ impl Palette {
             in_size_move: false,
             tracking_mouse_leave: false,
             loader_timer_active: false,
+            emoji_prewarm_timer_active: false,
+            prewarm_emojis: VecDeque::new(),
             suppress_en_change: false,
             handler,
         }));
@@ -386,6 +476,11 @@ impl Palette {
             (*state_ptr).hwnd = hwnd;
         }
         place_window_rect(hwnd, metrics, initial_height, None);
+        // Pre-warm the Direct2D/DirectWrite renderer asynchronously once the message
+        // loop starts so even the first reveal after `--autostart` opens immediately.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_PREWARM, WPARAM(0), LPARAM(0));
+        }
 
         Ok(Self {
             hwnd,
@@ -498,6 +593,10 @@ impl Drop for Palette {
                         let _ = KillTimer(Some(self.hwnd), LOADER_TIMER_ID);
                         (*self.state).loader_timer_active = false;
                     }
+                    if (*self.state).emoji_prewarm_timer_active {
+                        let _ = KillTimer(Some(self.hwnd), EMOJI_PREWARM_TIMER_ID);
+                        (*self.state).emoji_prewarm_timer_active = false;
+                    }
                     untag_exclude_foreground(self.hwnd);
                     let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(self.hwnd);
@@ -534,6 +633,7 @@ unsafe fn navigate_selection(state_ptr: *mut State, hwnd: HWND, dir: NavDir) {
 
     let (changed, notify_sel, new_sel) = {
         let state = &mut *state_ptr;
+        state.row_click.reset();
         if let Some(menu) = state.model.action_menu.as_mut() {
             let prev = menu.selected;
             match dir {
@@ -1079,6 +1179,7 @@ unsafe fn window_procedure_inner(
                 return LRESULT(0);
             }
             if state.model.editor.is_none() {
+                state.row_click.reset();
                 state
                     .model
                     .scroll_by(-(wheel_delta / 120.0) * (metrics.row_height * 1.5), metrics);
@@ -1092,8 +1193,10 @@ unsafe fn window_procedure_inner(
 
             let (started_drag, needs_repaint) = {
                 let state = &mut *state_ptr;
+                state.row_click.on_lbutton_down();
                 if state.model.action_menu.is_none() && state.model.editor.is_none() {
                     if state.detail_text.contains_point(x_dip, y_dip) {
+                        state.row_click.reset();
                         if let (Some(detail), Some(renderer)) =
                             (state.model.detail.as_ref(), state.renderer.as_ref())
                         {
@@ -1132,33 +1235,53 @@ unsafe fn window_procedure_inner(
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             let (x_dip, y_dip) = unpack_lparam_dip(lparam, dpi);
 
-            let state = &mut *state_ptr;
-            if state.model.action_menu.is_none()
-                && state.model.editor.is_none()
-                && state.detail_text.contains_point(x_dip, y_dip)
-            {
-                if let (Some(detail), Some(renderer)) =
-                    (state.model.detail.as_ref(), state.renderer.as_ref())
-                {
-                    let (text_x, text_y) = state.detail_text.text_origin;
-                    let text = detail_preview_text(detail);
-                    if let Some(pos) = renderer.hit_test_detail_text(
-                        text,
-                        state.detail_text.text_width,
-                        x_dip - text_x,
-                        (y_dip - text_y) + state.detail_text.scroll_offset,
-                    ) {
-                        state.detail_text.selection = Some(word_bounds_utf16(text, pos));
-                        state.detail_text.dragging = false;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+            let needs_repaint = {
+                let state = &mut *state_ptr;
+                if state.model.action_menu.is_none() && state.model.editor.is_none() {
+                    if state.detail_text.contains_point(x_dip, y_dip) {
+                        state.row_click.reset();
+                        if let (Some(detail), Some(renderer)) =
+                            (state.model.detail.as_ref(), state.renderer.as_ref())
+                        {
+                            let (text_x, text_y) = state.detail_text.text_origin;
+                            let text = detail_preview_text(detail);
+                            if let Some(pos) = renderer.hit_test_detail_text(
+                                text,
+                                state.detail_text.text_width,
+                                x_dip - text_x,
+                                (y_dip - text_y) + state.detail_text.scroll_offset,
+                            ) {
+                                state.detail_text.selection = Some(word_bounds_utf16(text, pos));
+                                state.detail_text.dragging = false;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else if state.model.click_selects_only {
+                        let hit = state.model.hit_test_dip(x_dip, y_dip, state.theme.metrics);
+                        state.row_click.on_lbutton_dblclk(true, hit);
+                        false
+                    } else {
+                        state.row_click.reset();
+                        false
                     }
+                } else {
+                    state.row_click.reset();
+                    false
                 }
+            };
+            if needs_repaint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             if (*state_ptr).detail_text.dragging {
                 (*state_ptr).detail_text.dragging = false;
+                (*state_ptr).row_click.reset();
                 let _ = ReleaseCapture();
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
@@ -1179,6 +1302,7 @@ unsafe fn window_procedure_inner(
             };
 
             if has_menu {
+                (*state_ptr).row_click.reset();
                 let (action_id, inside_card) = {
                     let state = &mut *state_ptr;
                     if let Some(menu) = state.model.action_menu.as_mut() {
@@ -1214,6 +1338,7 @@ unsafe fn window_procedure_inner(
             }
 
             if has_back && x_dip <= 44.0 && y_dip <= metrics.field_height {
+                (*state_ptr).row_click.reset();
                 dispatch(state_ptr, PaletteEvent::Escape);
                 return LRESULT(0);
             }
@@ -1225,13 +1350,14 @@ unsafe fn window_procedure_inner(
                     .and_then(|r| r.footer_hit_at(x_dip))
                     .map(|(_, k)| k.to_string());
                 if let Some(keycap) = hit_keycap {
+                    (*state_ptr).row_click.reset();
                     let selected = active_selected_index(&(*state_ptr).model);
                     dispatch_footer_keycap(state_ptr, &keycap, selected);
                     return LRESULT(0);
                 }
             }
 
-            let clicked = {
+            let click_action = {
                 let state = &mut *state_ptr;
                 let hit = state.model.hit_test_dip(x_dip, y_dip, metrics);
                 if let Some(index) = hit {
@@ -1242,21 +1368,26 @@ unsafe fn window_procedure_inner(
                         state.model.selected = index;
                     }
                 }
-                hit
+                state
+                    .row_click
+                    .on_lbutton_up(state.model.click_selects_only, hit)
             };
-            if let Some(index) = clicked {
-                if (*state_ptr).model.click_selects_only {
+            match click_action {
+                Some(RowClickAction::SelectOnly(index)) => {
                     if !dispatch(state_ptr, PaletteEvent::SelectionChanged(index)) {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
-                } else {
+                }
+                Some(RowClickAction::Activate(index)) => {
                     let _ = dispatch(state_ptr, PaletteEvent::Activated(index));
                 }
+                None => {}
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
             (*state_ptr).detail_text.dragging = false;
+            (*state_ptr).row_click.on_lbutton_down();
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
@@ -1556,12 +1687,72 @@ unsafe fn window_procedure_inner(
             }
             LRESULT(0)
         }
+        WM_APP_PREWARM => {
+            if IsWindow(Some(hwnd)).as_bool() && (*state_ptr).renderer.is_none() {
+                // Prime the D2D render target, GPU shaders, and DirectWrite glyph atlas once
+                // while hidden so the very first reveal after `--autostart` is instant.
+                paint_palette_now(state_ptr);
+                let state = &mut *state_ptr;
+                if let Some(renderer) = state.renderer.as_mut() {
+                    renderer.prewarm_emoji_batch(&["😀"], &state.theme);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_PREWARM_EMOJIS => {
+            if lparam.0 != 0 {
+                let glyphs = *Box::from_raw(lparam.0 as *mut Vec<String>);
+                if !glyphs.is_empty() && IsWindow(Some(hwnd)).as_bool() {
+                    let should_arm = {
+                        let state = &mut *state_ptr;
+                        state.prewarm_emojis.extend(glyphs);
+                        !state.emoji_prewarm_timer_active
+                    };
+                    if should_arm
+                        && SetTimer(
+                            Some(hwnd),
+                            EMOJI_PREWARM_TIMER_ID,
+                            EMOJI_PREWARM_TIMER_MS,
+                            None,
+                        ) != 0
+                    {
+                        (*state_ptr).emoji_prewarm_timer_active = true;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == LOADER_TIMER_ID {
                 if IsWindowVisible(hwnd).as_bool() && (*state_ptr).model.loading {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 } else {
                     sync_loader_timer(state_ptr);
+                }
+            } else if wparam.0 == EMOJI_PREWARM_TIMER_ID && !IsWindowVisible(hwnd).as_bool() {
+                let batch: Vec<String> = {
+                    let state = &mut *state_ptr;
+                    let mut chunk = Vec::with_capacity(EMOJI_PREWARM_CHUNK);
+                    for _ in 0..EMOJI_PREWARM_CHUNK {
+                        let Some(g) = state.prewarm_emojis.pop_front() else {
+                            break;
+                        };
+                        chunk.push(g);
+                    }
+                    chunk
+                };
+                if !batch.is_empty() {
+                    ensure_renderer(state_ptr);
+                    let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+                    let state = &mut *state_ptr;
+                    if let Some(renderer) = state.renderer.as_mut() {
+                        renderer.prewarm_emoji_batch(&refs, &state.theme);
+                    }
+                }
+                if (*state_ptr).prewarm_emojis.is_empty() && (*state_ptr).emoji_prewarm_timer_active
+                {
+                    let _ = KillTimer(Some(hwnd), EMOJI_PREWARM_TIMER_ID);
+                    (*state_ptr).emoji_prewarm_timer_active = false;
                 }
             }
             LRESULT(0)
@@ -1571,6 +1762,11 @@ unsafe fn window_procedure_inner(
                 let _ = KillTimer(Some(hwnd), LOADER_TIMER_ID);
                 (*state_ptr).loader_timer_active = false;
             }
+            if (*state_ptr).emoji_prewarm_timer_active {
+                let _ = KillTimer(Some(hwnd), EMOJI_PREWARM_TIMER_ID);
+                (*state_ptr).emoji_prewarm_timer_active = false;
+            }
+            (*state_ptr).prewarm_emojis.clear();
             untag_exclude_foreground(hwnd);
             uninstall_outside_click_hook();
             PostQuitMessage(0);
@@ -1948,6 +2144,7 @@ unsafe fn present_palette_window(state_ptr: *mut State, reset_caret: bool) {
     let width_px = (metrics.width * (dpi / 96.0)).round() as i32;
     sync_edit_positions(state_ptr, hwnd, width_px);
     sync_editor_control(state_ptr, hwnd, metrics, true);
+    ensure_renderer(state_ptr);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     let _ = InvalidateRect(Some(hwnd), None, false);
     let _ = UpdateWindow(hwnd);
@@ -2008,6 +2205,7 @@ unsafe fn hide_palette_window(state_ptr: *mut State, restore_previous: bool) {
     }
     {
         let state = &mut *state_ptr;
+        state.row_click.reset();
         state.tracking_mouse_leave = false;
         state.model.hovered = None;
         state.model.scrollbar_hovered = false;
@@ -2047,8 +2245,9 @@ unsafe fn hide_palette_window(state_ptr: *mut State, restore_previous: bool) {
     }
     (*state_ptr).hiding = false;
     let _ = AllowSetForegroundWindow(ASFW_ANY);
-    (*state_ptr).renderer = None;
-    crate::d2d_shared::trim_idle_working_set();
+    if let Some(renderer) = (*state_ptr).renderer.as_mut() {
+        renderer.trim_for_hide();
+    }
 }
 
 enum ReplyOutcome {
@@ -2061,27 +2260,30 @@ unsafe fn apply_palette_reply(
     state_ptr: *mut State,
     reply: PaletteReply,
     restore_on_close: bool,
+    layout_now: bool,
 ) -> ReplyOutcome {
     let (hwnd, edit) = ((*state_ptr).hwnd, (*state_ptr).edit);
     match reply {
         PaletteReply::Keep => ReplyOutcome::Kept,
         PaletteReply::Update(model) => {
-            apply_model_update(state_ptr, hwnd, edit, model);
+            apply_model_update(state_ptr, hwnd, edit, model, layout_now);
             ReplyOutcome::Updated { reset_caret: true }
         }
         PaletteReply::UpdateWithEdit(text, model) => {
+            (*state_ptr).row_click.reset();
             set_edit_text_silently(state_ptr, &text);
-            apply_model_update(state_ptr, hwnd, edit, model);
+            apply_model_update(state_ptr, hwnd, edit, model, layout_now);
             ReplyOutcome::Updated { reset_caret: false }
         }
         PaletteReply::Navigate(model) => {
+            (*state_ptr).row_click.reset();
             clear_edit_silently(state_ptr);
-            apply_model_update(state_ptr, hwnd, edit, model);
+            apply_model_update(state_ptr, hwnd, edit, model, layout_now);
             ReplyOutcome::Updated { reset_caret: true }
         }
         PaletteReply::UpdateTheme(new_theme, model) => {
             apply_theme_live(state_ptr, *new_theme);
-            apply_model_update(state_ptr, hwnd, edit, model);
+            apply_model_update(state_ptr, hwnd, edit, model, layout_now);
             ReplyOutcome::Updated { reset_caret: true }
         }
         PaletteReply::Close => {
@@ -2121,7 +2323,7 @@ unsafe fn show_window(state_ptr: *mut State) {
     }
 
     let reply = invoke_handler(state_ptr, PaletteEvent::Shown);
-    let reset_caret = match apply_palette_reply(state_ptr, reply, was_visible) {
+    let reset_caret = match apply_palette_reply(state_ptr, reply, was_visible, was_visible) {
         ReplyOutcome::Kept => true,
         ReplyOutcome::Updated { reset_caret } => reset_caret,
         ReplyOutcome::ClosedOrQuit => return,
@@ -2137,7 +2339,7 @@ unsafe fn dispatch_command(state_ptr: *mut State, code: u32) {
     }
 
     let reply = invoke_handler(state_ptr, PaletteEvent::Command(code));
-    let reset_caret = match apply_palette_reply(state_ptr, reply, was_visible) {
+    let reset_caret = match apply_palette_reply(state_ptr, reply, was_visible, was_visible) {
         ReplyOutcome::Kept => {
             if !was_visible {
                 (*state_ptr).previous_foreground = None;
@@ -2194,18 +2396,25 @@ unsafe fn apply_theme_live(state_ptr: *mut State, new_theme: Theme) {
 }
 
 unsafe fn ensure_renderer(state_ptr: *mut State) {
-    if (*state_ptr).renderer.is_some() {
-        return;
-    }
     let hwnd = (*state_ptr).hwnd;
     let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+    let mut client = RECT::default();
+    let client_size = GetClientRect(hwnd, &mut client).ok().map(|()| {
+        (
+            (client.right - client.left).max(1) as u32,
+            (client.bottom - client.top).max(1) as u32,
+        )
+    });
+    if let Some(renderer) = (*state_ptr).renderer.as_mut() {
+        renderer.set_dpi(dpi);
+        if let Some((w, h)) = client_size {
+            let _ = renderer.resize(w, h);
+        }
+        return;
+    }
     if let Ok(mut renderer) = Renderer::new(hwnd, dpi) {
-        let mut client = RECT::default();
-        if GetClientRect(hwnd, &mut client).is_ok() {
-            let _ = renderer.resize(
-                (client.right - client.left).max(1) as u32,
-                (client.bottom - client.top).max(1) as u32,
-            );
+        if let Some((w, h)) = client_size {
+            let _ = renderer.resize(w, h);
         }
         (*state_ptr).renderer = Some(renderer);
     }
@@ -2240,7 +2449,7 @@ unsafe fn paint_palette_now(state_ptr: *mut State) {
 unsafe fn dispatch(state_ptr: *mut State, event: PaletteEvent) -> bool {
     let reply = invoke_handler(state_ptr, event);
     !matches!(
-        apply_palette_reply(state_ptr, reply, true),
+        apply_palette_reply(state_ptr, reply, true, true),
         ReplyOutcome::Kept
     )
 }
@@ -2274,6 +2483,12 @@ unsafe fn dispatch_refresh(state_ptr: *mut State) {
     if let PaletteReply::Update(mut model) = reply {
         let (metrics, target_h) = {
             let state = &mut *state_ptr;
+            let same_list = model.query == state.model.query
+                && model.rows.len() == state.model.rows.len()
+                && model.click_selects_only == state.model.click_selects_only;
+            if !same_list {
+                state.row_click.reset();
+            }
             let metrics = state.theme.metrics;
             let max_idx = model.rows.len().saturating_sub(1);
             model.selected = state.model.selected.min(max_idx);
@@ -2299,10 +2514,22 @@ unsafe fn dispatch_refresh(state_ptr: *mut State) {
     }
 }
 
-unsafe fn apply_model_update(state_ptr: *mut State, hwnd: HWND, edit: HWND, mut model: Model) {
+unsafe fn apply_model_update(
+    state_ptr: *mut State,
+    hwnd: HWND,
+    edit: HWND,
+    mut model: Model,
+    layout_now: bool,
+) {
     let (metrics, placeholder_changed, placeholder, target_h) = {
         let state = &mut *state_ptr;
         let metrics = state.theme.metrics;
+        let same_list = model.query == state.model.query
+            && model.rows.len() == state.model.rows.len()
+            && model.click_selects_only == state.model.click_selects_only;
+        if !same_list {
+            state.row_click.reset();
+        }
         if model.scroll_offset == 0.0
             && model.query == state.model.query
             && model.rows.len() == state.model.rows.len()
@@ -2326,6 +2553,9 @@ unsafe fn apply_model_update(state_ptr: *mut State, hwnd: HWND, edit: HWND, mut 
     cancel_detail_drag_if_needed(state_ptr);
     if placeholder_changed {
         set_cue_banner(edit, &placeholder);
+    }
+    if !layout_now {
+        return;
     }
     let dpi = GetDpiForWindow(hwnd).max(96) as f32;
     let width_px = (metrics.width * (dpi / 96.0)).round() as i32;
@@ -2730,5 +2960,78 @@ mod tests {
         assert!(!should_forward_grid_horizontal(true, false, true, false));
         assert!(!should_forward_grid_horizontal(true, true, false, false));
         assert!(!should_forward_grid_horizontal(true, false, false, true));
+    }
+
+    #[test]
+    fn click_selects_only_previews_on_single_click_and_activates_on_double_click() {
+        let mut tracker = RowClickTracker::default();
+
+        // Single click selects & previews only.
+        tracker.on_lbutton_down();
+        assert_eq!(
+            tracker.on_lbutton_up(true, Some(2)),
+            Some(RowClickAction::SelectOnly(2))
+        );
+
+        // Two slow single clicks (WM_LBUTTONDOWN, not WM_LBUTTONDBLCLK) never activate.
+        tracker.on_lbutton_down();
+        assert_eq!(
+            tracker.on_lbutton_up(true, Some(2)),
+            Some(RowClickAction::SelectOnly(2))
+        );
+
+        // Double click on the same row activates on the second WM_LBUTTONUP.
+        tracker.on_lbutton_dblclk(true, Some(2));
+        assert_eq!(
+            tracker.on_lbutton_up(true, Some(2)),
+            Some(RowClickAction::Activate(2))
+        );
+
+        // Subsequent single click after activation only selects again.
+        tracker.on_lbutton_down();
+        assert_eq!(
+            tracker.on_lbutton_up(true, Some(2)),
+            Some(RowClickAction::SelectOnly(2))
+        );
+    }
+
+    #[test]
+    fn double_click_guards_against_row_shift_drag_off_and_non_preview_screens() {
+        let mut tracker = RowClickTracker::default();
+
+        // Click row 1, then list shifts so dblclk lands on row 2 -> must NOT activate row 2.
+        tracker.on_lbutton_down();
+        assert_eq!(
+            tracker.on_lbutton_up(true, Some(1)),
+            Some(RowClickAction::SelectOnly(1))
+        );
+        tracker.on_lbutton_dblclk(true, Some(2));
+        assert_eq!(
+            tracker.on_lbutton_up(true, Some(2)),
+            Some(RowClickAction::SelectOnly(2))
+        );
+
+        // Double-click armed on row 2, user drags off to row 3 before release -> select row 3 only.
+        tracker.on_lbutton_dblclk(true, Some(2));
+        assert_eq!(
+            tracker.on_lbutton_up(true, Some(3)),
+            Some(RowClickAction::SelectOnly(3))
+        );
+
+        // Double-click armed on row 3, reset (e.g. scroll/nav/hide) -> next click selects only.
+        tracker.on_lbutton_dblclk(true, Some(3));
+        tracker.reset();
+        assert_eq!(
+            tracker.on_lbutton_up(true, Some(3)),
+            Some(RowClickAction::SelectOnly(3))
+        );
+
+        // Non-click_selects_only screens (root launcher) still activate on single click.
+        tracker.on_lbutton_down();
+        assert_eq!(
+            tracker.on_lbutton_up(false, Some(0)),
+            Some(RowClickAction::Activate(0))
+        );
+        assert_eq!(tracker.on_lbutton_up(true, None), None);
     }
 }

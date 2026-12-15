@@ -23,6 +23,22 @@ impl Renderer {
         let visible_rows = (((list_bottom - list_top) / GRID_CELL_HEIGHT).ceil() as usize) + 2;
         let end_row = (first_row + visible_rows).min(grid.row_count());
 
+        let mut visible_glyphs: Vec<&str> = Vec::with_capacity((end_row - first_row) * cols);
+        for r in first_row..end_row {
+            let cell_top = list_top + r as f32 * GRID_CELL_HEIGHT - scroll;
+            if cell_top + GRID_CELL_HEIGHT < list_top || cell_top > list_bottom {
+                continue;
+            }
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let Some(cell) = grid.cells.get(idx) else {
+                    break;
+                };
+                visible_glyphs.push(cell.glyph.as_str());
+            }
+        }
+        self.ensure_emoji_batch(&visible_glyphs, theme.text);
+
         for r in first_row..end_row {
             let cell_top = list_top + r as f32 * GRID_CELL_HEIGHT - scroll;
             if cell_top + GRID_CELL_HEIGHT < list_top || cell_top > list_bottom {
@@ -78,15 +94,22 @@ impl Renderer {
                     self.fill_round(tl, tt, tr, tb, 8.0, theme.fg_alpha(0.03));
                 }
 
-                if let Some(glyph_layout) =
-                    self.layout(&cell.glyph, &self.emoji_glyph_format, cell_w - 6.0, 34.0)
-                {
-                    self.draw_layout_color_font(
-                        &glyph_layout,
-                        cell_left + 3.0,
-                        cell_top + 6.0,
-                        theme.text,
-                    );
+                if !self.draw_emoji_sprite(
+                    &cell.glyph,
+                    cell_left + cell_w * 0.5,
+                    cell_top + 5.0,
+                    theme.text,
+                ) {
+                    if let Some(glyph_layout) =
+                        self.layout(&cell.glyph, &self.emoji_glyph_format, cell_w - 6.0, 34.0)
+                    {
+                        self.draw_layout_color_font(
+                            &glyph_layout,
+                            cell_left + 3.0,
+                            cell_top + 6.0,
+                            theme.text,
+                        );
+                    }
                 }
 
                 if let Some(label_layout) =

@@ -36,6 +36,7 @@ pub struct OcrRecognition {
     pub lines: Vec<String>,
     pub line_boxes: Vec<WinRtLineBox>,
     pub language_tag: String,
+    pub text_angle_deg: Option<f32>,
 }
 
 /// Errors returned by native Windows OCR operations.
@@ -193,6 +194,12 @@ fn recognize_in_mta(
         .join()
         .map_err(|e| rec_err("RecognizeAsync::join", e))?;
     let ocr_lines = result.Lines().map_err(|e| rec_err("OcrResult::Lines", e))?;
+    let text_angle_deg = result
+        .TextAngle()
+        .ok()
+        .and_then(|angle_ref| angle_ref.Value().ok())
+        .map(|deg| deg as f32)
+        .filter(|deg| deg.is_finite());
 
     let mut lines = Vec::new();
     let mut line_boxes = Vec::new();
@@ -201,33 +208,40 @@ fn recognize_in_mta(
             continue;
         };
         let mut word_strings = Vec::new();
-        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
-        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut word_boxes = Vec::new();
         for word in words {
             if let Ok(text) = word.Text() {
                 let s = text.to_string();
                 if !s.is_empty() {
-                    word_strings.push(s);
                     if let Ok(rect) = word.BoundingRect() {
-                        min_x = min_x.min(rect.X);
-                        min_y = min_y.min(rect.Y);
-                        max_x = max_x.max(rect.X + rect.Width);
-                        max_y = max_y.max(rect.Y + rect.Height);
+                        let x0 = rect.X;
+                        let y0 = rect.Y;
+                        let x1 = rect.X + rect.Width;
+                        let y1 = rect.Y + rect.Height;
+                        if x0.is_finite()
+                            && y0.is_finite()
+                            && x1.is_finite()
+                            && y1.is_finite()
+                            && x1 > x0
+                            && y1 > y0
+                        {
+                            word_boxes.push(WordBox {
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                text: s.clone(),
+                            });
+                        }
                     }
+                    word_strings.push(s);
                 }
             }
         }
         let joined = join_ocr_words(&word_strings);
         if !joined.is_empty() {
-            if min_x.is_finite() && max_x > min_x && max_y > min_y {
-                line_boxes.push(WinRtLineBox {
-                    x0: min_x,
-                    y0: min_y,
-                    x1: max_x,
-                    y1: max_y,
-                    text: joined.clone(),
-                });
-            }
+            let runs = split_line_words_into_runs(&word_boxes, rgba, width, height, text_angle_deg);
+            line_boxes.extend(runs);
             lines.push(joined);
         }
     }
@@ -236,6 +250,7 @@ fn recognize_in_mta(
         lines,
         line_boxes,
         language_tag: resolved_tag,
+        text_angle_deg,
     })
 }
 
@@ -264,6 +279,370 @@ fn create_ocr_engine(language_tag: Option<&str>) -> Result<OcrEngine, OcrError> 
         return Err(OcrError::NoLanguagePacks);
     };
     OcrEngine::TryCreateFromLanguage(&first_lang).map_err(|e| OcrError::EngineInit(e.to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WordBox {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    text: String,
+}
+
+fn is_valid_rgba(rgba: &[u8], width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        == Some(rgba.len())
+}
+
+#[inline]
+fn pixel_luma(rgba: &[u8], width: u32, x: u32, y: u32) -> f32 {
+    let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+    0.299 * rgba[idx] as f32 + 0.587 * rgba[idx + 1] as f32 + 0.114 * rgba[idx + 2] as f32
+}
+
+fn median_f32(values: &mut [f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f32::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some(0.5 * values[mid - 1] + 0.5 * values[mid])
+    }
+}
+
+/// Map a WinRT OCR bounding rect from the deskewed frame back into original image pixel space.
+///
+/// When WinRT reports a significant `text_angle_deg` (`|deg| >= 1.2`), `OcrWord::BoundingRect()`
+/// coordinates live in the deskewed frame rotated by `-deg` around the image center.
+/// Rotating the 4 corners by `+deg` around `(width * 0.5, height * 0.5)` and taking their clamped
+/// enclosing AABB aligns both pixel sampling probes and returned `WinRtLineBox` bounds with the
+/// original image pixels.
+fn map_deskewed_rect_to_image(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width: u32,
+    height: u32,
+    text_angle_deg: Option<f32>,
+) -> (f32, f32, f32, f32) {
+    let Some(deg) = text_angle_deg.filter(|d| d.is_finite() && d.abs() >= 1.2) else {
+        return (x0, y0, x1, y1);
+    };
+    if width == 0
+        || height == 0
+        || !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+    {
+        return (x0, y0, x1, y1);
+    }
+    let cx = width as f64 * 0.5;
+    let cy = height as f64 * 0.5;
+    let (sin_a, cos_a) = (deg as f64).to_radians().sin_cos();
+    let corners = [
+        (x0 as f64, y0 as f64),
+        (x1 as f64, y0 as f64),
+        (x1 as f64, y1 as f64),
+        (x0 as f64, y1 as f64),
+    ];
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (px, py) in corners {
+        let dx = px - cx;
+        let dy = py - cy;
+        let rx = cx + dx * cos_a - dy * sin_a;
+        let ry = cy + dx * sin_a + dy * cos_a;
+        min_x = min_x.min(rx);
+        min_y = min_y.min(ry);
+        max_x = max_x.max(rx);
+        max_y = max_y.max(ry);
+    }
+    let w_f = width as f64;
+    let h_f = height as f64;
+    let out_x0 = min_x.clamp(0.0, w_f) as f32;
+    let out_y0 = min_y.clamp(0.0, h_f) as f32;
+    let out_x1 = max_x.clamp(out_x0 as f64, w_f) as f32;
+    let out_y1 = max_y.clamp(out_y0 as f64, h_f) as f32;
+    (out_x0, out_y0, out_x1, out_y1)
+}
+
+fn sample_border_bg_rgb(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    [x0, y0, x1, y1]: [f32; 4],
+) -> Option<[f32; 3]> {
+    if !is_valid_rgba(rgba, width, height)
+        || !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+    {
+        return None;
+    }
+    let max_x = (width - 1) as i64;
+    let max_y = (height - 1) as i64;
+    let x_lo = (x0.floor() as i64).clamp(0, max_x) as u32;
+    let x_hi = (x1.ceil() as i64)
+        .saturating_sub(1)
+        .clamp(x_lo as i64, max_x) as u32;
+    let y_above = (y0.floor() as i64).saturating_sub(2).clamp(0, max_y) as u32;
+    let y_below = (y1.ceil() as i64).saturating_add(1).clamp(0, max_y) as u32;
+
+    let span = (x_hi - x_lo).saturating_add(1);
+    let step = (span / 16).max(1);
+    let cap = ((span / step) as usize + 2) * 2;
+    let mut rs = Vec::with_capacity(cap);
+    let mut gs = Vec::with_capacity(cap);
+    let mut bs = Vec::with_capacity(cap);
+
+    let mut sample_row = |y: u32| {
+        let mut x = x_lo;
+        loop {
+            let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            rs.push(rgba[idx] as f32);
+            gs.push(rgba[idx + 1] as f32);
+            bs.push(rgba[idx + 2] as f32);
+            if x == x_hi {
+                break;
+            }
+            x = x.saturating_add(step).min(x_hi);
+        }
+    };
+    sample_row(y_above);
+    sample_row(y_below);
+
+    Some([
+        median_f32(&mut rs)?,
+        median_f32(&mut gs)?,
+        median_f32(&mut bs)?,
+    ])
+}
+
+fn rgb_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dr = a[0] - b[0];
+    let dg = a[1] - b[1];
+    let db = a[2] - b[2];
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+fn has_vertical_divider_barrier(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    a: [f32; 4],
+    b: [f32; 4],
+) -> bool {
+    if width < 3
+        || height < 4
+        || !is_valid_rgba(rgba, width, height)
+        || !a[1].is_finite()
+        || !a[2].is_finite()
+        || !a[3].is_finite()
+        || !b[0].is_finite()
+        || !b[1].is_finite()
+        || !b[3].is_finite()
+    {
+        return false;
+    }
+    let x_lo = (a[2].ceil() as i64).saturating_add(1).max(1);
+    let x_hi = (b[0].floor() as i64)
+        .saturating_sub(1)
+        .min((width as i64).saturating_sub(2));
+    if x_lo > x_hi {
+        return false;
+    }
+    let y_top = a[1].min(b[1]).floor().clamp(0.0, height as f32) as u32;
+    let y_bot = a[3].max(b[3]).ceil().clamp(0.0, height as f32) as u32;
+    let rows = y_bot.saturating_sub(y_top);
+    if rows < 4 {
+        return false;
+    }
+
+    for x in (x_lo as u32)..=(x_hi as u32) {
+        let mut edge_rows = 0u32;
+        let mut grad_sum = 0.0f32;
+        for y in y_top..y_bot {
+            let g =
+                (pixel_luma(rgba, width, x + 1, y) - pixel_luma(rgba, width, x - 1, y)).abs() * 0.5;
+            grad_sum += g;
+            if g >= 24.0 {
+                edge_rows += 1;
+            }
+        }
+        let coverage = edge_rows as f32 / rows as f32;
+        let mean_grad = grad_sum / rows as f32;
+        if coverage >= 0.75 && mean_grad >= 28.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_line_words_into_runs(
+    words: &[WordBox],
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    text_angle_deg: Option<f32>,
+) -> Vec<WinRtLineBox> {
+    let mut sorted: Vec<(usize, &WordBox)> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            !w.text.is_empty()
+                && w.x0.is_finite()
+                && w.y0.is_finite()
+                && w.x1.is_finite()
+                && w.y1.is_finite()
+                && w.x1 > w.x0
+                && w.y1 > w.y0
+        })
+        .collect();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    if sorted.len() > 1 {
+        sorted.sort_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
+    }
+
+    let mut heights: Vec<f32> = sorted
+        .iter()
+        .map(|(_, w)| (w.y1 - w.y0).max(1.0))
+        .filter(|h| h.is_finite())
+        .collect();
+    let ref_h = median_f32(&mut heights)
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .max(1.0);
+    let mut pos_gaps: Vec<f32> = sorted
+        .windows(2)
+        .map(|pair| pair[1].1.x0 - pair[0].1.x1)
+        .filter(|g| g.is_finite() && *g > 0.0)
+        .collect();
+    let min_gap_clamp = (0.20 * ref_h).min(f32::MAX);
+    let max_gap_clamp = (0.55 * ref_h).max(min_gap_clamp);
+    let median_gap = if min_gap_clamp.is_finite() && max_gap_clamp.is_finite() {
+        median_f32(&mut pos_gaps)
+            .filter(|v| v.is_finite())
+            .unwrap_or(min_gap_clamp)
+            .clamp(min_gap_clamp, max_gap_clamp)
+    } else {
+        1.0
+    };
+
+    let valid_rgba = is_valid_rgba(rgba, width, height);
+    let mut runs = Vec::new();
+    let mut run_start = 0usize;
+
+    for idx in 0..sorted.len() {
+        let is_last = idx + 1 == sorted.len();
+        let should_split = if is_last {
+            true
+        } else {
+            let a = sorted[idx].1;
+            let b = sorted[idx + 1].1;
+            let gap = b.x0 - a.x1;
+            let min_h = (a.y1 - a.y0).min(b.y1 - b.y0).max(1.0);
+            let both_cjk = a.text.chars().last().is_some_and(is_cjk_scalar)
+                && b.text.chars().next().is_some_and(is_cjk_scalar);
+            let gap_threshold = if both_cjk {
+                0.90 * min_h
+            } else {
+                (1.35 * min_h).max(2.6 * median_gap)
+            };
+
+            let gap_split = gap.is_finite() && gap > gap_threshold;
+            let (img_a, img_b) = if !gap_split && valid_rgba {
+                let (ax0, ay0, ax1, ay1) = map_deskewed_rect_to_image(
+                    a.x0,
+                    a.y0,
+                    a.x1,
+                    a.y1,
+                    width,
+                    height,
+                    text_angle_deg,
+                );
+                let (bx0, by0, bx1, by1) = map_deskewed_rect_to_image(
+                    b.x0,
+                    b.y0,
+                    b.x1,
+                    b.y1,
+                    width,
+                    height,
+                    text_angle_deg,
+                );
+                ([ax0, ay0, ax1, ay1], [bx0, by0, bx1, by1])
+            } else {
+                ([a.x0, a.y0, a.x1, a.y1], [b.x0, b.y0, b.x1, b.y1])
+            };
+            let divider_split = !gap_split
+                && valid_rgba
+                && gap.is_finite()
+                && gap >= 3.0
+                && has_vertical_divider_barrier(rgba, width, height, img_a, img_b);
+            let bg_split = !gap_split
+                && !divider_split
+                && valid_rgba
+                && match (
+                    sample_border_bg_rgb(rgba, width, height, img_a),
+                    sample_border_bg_rgb(rgba, width, height, img_b),
+                ) {
+                    (Some(bg_a), Some(bg_b)) => rgb_distance(bg_a, bg_b) >= 36.0,
+                    _ => false,
+                };
+            gap_split || divider_split || bg_split
+        };
+
+        if should_split {
+            let slice = &sorted[run_start..=idx];
+            let mut run_words: Vec<(usize, &WordBox)> = slice.to_vec();
+            run_words.sort_by_key(|(orig_idx, _)| *orig_idx);
+            let run_texts: Vec<String> = run_words.iter().map(|(_, w)| w.text.clone()).collect();
+            let text = join_ocr_words(&run_texts);
+            if !text.is_empty() {
+                let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
+                let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for (_, w) in slice {
+                    x0 = x0.min(w.x0);
+                    y0 = y0.min(w.y0);
+                    x1 = x1.max(w.x1);
+                    y1 = y1.max(w.y1);
+                }
+                let (x0, y0, x1, y1) =
+                    map_deskewed_rect_to_image(x0, y0, x1, y1, width, height, text_angle_deg);
+                if x0.is_finite()
+                    && y0.is_finite()
+                    && x1.is_finite()
+                    && y1.is_finite()
+                    && x1 > x0
+                    && y1 > y0
+                {
+                    runs.push(WinRtLineBox {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        text,
+                    });
+                }
+            }
+            run_start = idx + 1;
+        }
+    }
+
+    runs
 }
 
 fn join_ocr_words(words: &[String]) -> String {
@@ -532,6 +911,284 @@ mod tests {
             join_ocr_words(&["YAL".to_string(), "日本語".to_string(), "2026".to_string()]),
             "YAL 日本語 2026"
         );
+    }
+
+    #[test]
+    fn split_line_words_separates_wide_columns_and_keeps_normal_words() {
+        let words = vec![
+            WordBox {
+                x0: 10.0,
+                y0: 20.0,
+                x1: 50.0,
+                y1: 40.0,
+                text: "Hello".to_string(),
+            },
+            WordBox {
+                x0: 56.0,
+                y0: 20.0,
+                x1: 100.0,
+                y1: 40.0,
+                text: "world".to_string(),
+            },
+            WordBox {
+                x0: 210.0,
+                y0: 20.0,
+                x1: 260.0,
+                y1: 40.0,
+                text: "Column".to_string(),
+            },
+            WordBox {
+                x0: 266.0,
+                y0: 20.0,
+                x1: 280.0,
+                y1: 40.0,
+                text: "2".to_string(),
+            },
+        ];
+        let runs = split_line_words_into_runs(&words, &[], 0, 0, None);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "Hello world");
+        assert!((runs[0].x0 - 10.0).abs() < 1e-3 && (runs[0].x1 - 100.0).abs() < 1e-3);
+        assert_eq!(runs[1].text, "Column 2");
+        assert!((runs[1].x0 - 210.0).abs() < 1e-3 && (runs[1].x1 - 280.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn split_line_words_preserves_rtl_logical_order_after_column_split() {
+        // WinRT emits RTL words in logical reading order (right-to-left on screen).
+        let words = vec![
+            WordBox {
+                x0: 260.0,
+                y0: 20.0,
+                x1: 310.0,
+                y1: 40.0,
+                text: "مرحبا".to_string(),
+            },
+            WordBox {
+                x0: 204.0,
+                y0: 20.0,
+                x1: 254.0,
+                y1: 40.0,
+                text: "بالعالم".to_string(),
+            },
+            WordBox {
+                x0: 76.0,
+                y0: 20.0,
+                x1: 120.0,
+                y1: 40.0,
+                text: "عمود".to_string(),
+            },
+            WordBox {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 70.0,
+                y1: 40.0,
+                text: "ثاني".to_string(),
+            },
+        ];
+        let runs = split_line_words_into_runs(&words, &[], 0, 0, None);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "عمود ثاني");
+        assert_eq!(runs[1].text, "مرحبا بالعالم");
+    }
+
+    #[test]
+    fn map_deskewed_rect_to_image_round_trips_and_clamps() {
+        let (w, h) = (400u32, 200u32);
+        // Small angle (< 1.2 deg) or None leaves coordinates untouched.
+        assert_eq!(
+            map_deskewed_rect_to_image(10.0, 20.0, 50.0, 40.0, w, h, None),
+            (10.0, 20.0, 50.0, 40.0)
+        );
+        assert_eq!(
+            map_deskewed_rect_to_image(10.0, 20.0, 50.0, 40.0, w, h, Some(1.1)),
+            (10.0, 20.0, 50.0, 40.0)
+        );
+
+        // Exact 90-degree clockwise rotation around center (200, 100) and inverse round-trip.
+        let rot90 = map_deskewed_rect_to_image(240.0, 90.0, 260.0, 110.0, w, h, Some(90.0));
+        assert!((rot90.0 - 190.0).abs() < 1e-3);
+        assert!((rot90.1 - 140.0).abs() < 1e-3);
+        assert!((rot90.2 - 210.0).abs() < 1e-3);
+        assert!((rot90.3 - 160.0).abs() < 1e-3);
+
+        let back =
+            map_deskewed_rect_to_image(rot90.0, rot90.1, rot90.2, rot90.3, w, h, Some(-90.0));
+        assert!((back.0 - 240.0).abs() < 1e-3);
+        assert!((back.1 - 90.0).abs() < 1e-3);
+        assert!((back.2 - 260.0).abs() < 1e-3);
+        assert!((back.3 - 110.0).abs() < 1e-3);
+
+        // Arbitrary angle (+15 deg) moves rect center by +15 deg around image center.
+        let (rx0, ry0, rx1, ry1) =
+            map_deskewed_rect_to_image(240.0, 90.0, 260.0, 110.0, w, h, Some(15.0));
+        let (cx, cy) = (200.0f32, 100.0f32);
+        let (s, c) = 15.0f32.to_radians().sin_cos();
+        let exp_cx = cx + 50.0 * c;
+        let exp_cy = cy + 50.0 * s;
+        assert!(((rx0 + rx1) * 0.5 - exp_cx).abs() < 1e-2);
+        assert!(((ry0 + ry1) * 0.5 - exp_cy).abs() < 1e-2);
+        assert!(rx0 >= 0.0 && ry0 >= 0.0 && rx1 <= w as f32 && ry1 <= h as f32);
+
+        // Out-of-bounds rotated corners clamp safely inside [0, w] x [0, h].
+        let clamped = map_deskewed_rect_to_image(-500.0, -500.0, 900.0, 900.0, w, h, Some(30.0));
+        assert_eq!(clamped, (0.0, 0.0, w as f32, h as f32));
+    }
+
+    #[test]
+    fn split_line_words_extreme_f32_coords_never_panic() {
+        let (w, h) = (32u32, 32u32);
+        let rgba = vec![200u8; (w as usize) * (h as usize) * 4];
+        let extreme = vec![
+            WordBox {
+                x0: f32::MIN,
+                y0: f32::MIN,
+                x1: -1.0,
+                y1: 0.0,
+                text: "Left".to_string(),
+            },
+            WordBox {
+                x0: 0.0,
+                y0: -10.0,
+                x1: f32::MAX,
+                y1: f32::MAX,
+                text: "Right".to_string(),
+            },
+            WordBox {
+                x0: f32::MIN,
+                y0: f32::MIN,
+                x1: f32::MAX,
+                y1: f32::MAX,
+                text: "Span".to_string(),
+            },
+        ];
+        let runs_plain = split_line_words_into_runs(&extreme, &rgba, w, h, None);
+        assert!(!runs_plain.is_empty());
+        let runs_tilted = split_line_words_into_runs(&extreme, &rgba, w, h, Some(15.0));
+        for r in &runs_tilted {
+            assert!(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite());
+            assert!(r.x0 >= 0.0 && r.x1 <= w as f32 && r.y0 >= 0.0 && r.y1 <= h as f32);
+        }
+    }
+
+    #[test]
+    fn split_line_words_splits_on_vertical_divider_line() {
+        let (w, h) = (200u32, 60u32);
+        let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+        // Draw a 1px dark vertical divider at x = 90 spanning full height.
+        for y in 0..h {
+            let idx = ((y as usize) * (w as usize) + 90) * 4;
+            rgba[idx] = 40;
+            rgba[idx + 1] = 40;
+            rgba[idx + 2] = 40;
+        }
+        // Narrow gap (10px < 1.35 * 20 = 27px), but separated by the vertical divider.
+        let words = vec![
+            WordBox {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 85.0,
+                y1: 40.0,
+                text: "Sidebar".to_string(),
+            },
+            WordBox {
+                x0: 95.0,
+                y0: 20.0,
+                x1: 170.0,
+                y1: 40.0,
+                text: "Content".to_string(),
+            },
+        ];
+        let runs = split_line_words_into_runs(&words, &rgba, w, h, None);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "Sidebar");
+        assert_eq!(runs[1].text, "Content");
+    }
+
+    #[test]
+    fn split_line_words_splits_on_background_color_jump() {
+        let (w, h) = (200u32, 60u32);
+        let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+        // Dark sidebar on x < 90, white pane on x >= 90.
+        for y in 0..h {
+            for x in 0..90u32 {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba[idx] = 30;
+                rgba[idx + 1] = 32;
+                rgba[idx + 2] = 38;
+            }
+        }
+        // Narrow gap (2px, below divider gap threshold >= 3.0) so ONLY background jump triggers.
+        let words = vec![
+            WordBox {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 89.0,
+                y1: 40.0,
+                text: "Inbox".to_string(),
+            },
+            WordBox {
+                x0: 91.0,
+                y0: 20.0,
+                x1: 165.0,
+                y1: 40.0,
+                text: "Subject".to_string(),
+            },
+        ];
+        let runs = split_line_words_into_runs(&words, &rgba, w, h, None);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "Inbox");
+        assert_eq!(runs[1].text, "Subject");
+    }
+
+    #[test]
+    fn split_line_words_handles_empty_single_nan_and_truncated_buffers() {
+        assert!(split_line_words_into_runs(&[], &[], 0, 0, None).is_empty());
+
+        let single = vec![WordBox {
+            x0: 5.0,
+            y0: 10.0,
+            x1: 45.0,
+            y1: 30.0,
+            text: "Solo".to_string(),
+        }];
+        let runs = split_line_words_into_runs(&single, &[0u8; 7], 100, 100, None);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "Solo");
+
+        let dirty = vec![
+            WordBox {
+                x0: f32::NAN,
+                y0: 10.0,
+                x1: 40.0,
+                y1: 30.0,
+                text: "Bad".to_string(),
+            },
+            WordBox {
+                x0: 10.0,
+                y0: f32::INFINITY,
+                x1: 50.0,
+                y1: 30.0,
+                text: "Inf".to_string(),
+            },
+            WordBox {
+                x0: 60.0,
+                y0: 10.0,
+                x1: 50.0,
+                y1: 30.0,
+                text: "Inverted".to_string(),
+            },
+            WordBox {
+                x0: 20.0,
+                y0: 10.0,
+                x1: 60.0,
+                y1: 30.0,
+                text: "Valid".to_string(),
+            },
+        ];
+        let clean_runs = split_line_words_into_runs(&dirty, &[128u8; 12], 50, 50, None);
+        assert_eq!(clean_runs.len(), 1);
+        assert_eq!(clean_runs[0].text, "Valid");
     }
 
     #[test]

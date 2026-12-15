@@ -645,7 +645,7 @@ fn bench_clipboard_model_build_1000() -> BenchResult {
         0,
         0,
         true,
-        |_, _| None,
+        |_, _, _| None,
         |_| None,
     );
     assert_eq!(probe.rows.len(), 1_000);
@@ -658,7 +658,7 @@ fn bench_clipboard_model_build_1000() -> BenchResult {
             0,
             0,
             true,
-            |_, _| None,
+            |_, _, _| None,
             |_| None,
         );
         black_box(model);

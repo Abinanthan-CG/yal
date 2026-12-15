@@ -873,17 +873,37 @@ impl FeatureStores {
         if width == 0 || height == 0 || rgba.is_empty() {
             return;
         }
+        // Encode PNG bytes off-lock so clipboard searches and hotkeys are never
+        // blocked behind screenshot compression.
+        let Some(png) = tc_clipboard::encode_png_rgba(width, height, rgba) else {
+            return;
+        };
         self.with_clip_mut(|s| {
-            let _ = s.add_image_rgba(width, height, rgba, source);
+            let _ = s.add_image_png(&png, source);
         });
         lock_or_recover(&self.paste_queue).note_external_change();
     }
 
     pub fn load_clipboard_image_rgba(&self, item: &ClipboardItem) -> Option<(u32, u32, Vec<u8>)> {
+        use std::io::Read as _;
+
         if item.kind != tc_clipboard::ItemKind::Image {
             return None;
         }
-        let bytes = std::fs::read(item.image_path.as_deref()?).ok()?;
+        let path = item.image_path.as_deref()?;
+        if path.is_empty() || path.contains('\0') {
+            return None;
+        }
+        let max_bytes = tc_clipboard::store::MAX_IMAGE_PNG_BYTES as u64;
+        let file = std::fs::File::open(path).ok()?;
+        if file.metadata().ok().is_some_and(|m| m.len() > max_bytes) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > max_bytes {
+            return None;
+        }
         tc_clipboard::decode_png_rgba(&bytes)
     }
 

@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
     Common::D2D1_COLOR_F, ID2D1Bitmap, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -24,9 +24,13 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_WEIGHT,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STRETCH,
+    DWRITE_FONT_STRETCH_CONDENSED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STRETCH_SEMI_CONDENSED,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,19 +39,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
-    LoadCursorW, PostMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, GWLP_USERDATA,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NULL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASS_STYLES, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    LoadCursorW, PostMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SystemParametersInfoW, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    SPI_GETCLIENTAREAANIMATION, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASS_STYLES, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::capture_overlay::OverlaySnapshot;
 use crate::d2d_shared::{
-    create_text_format as d2d_create_format, d2d_rect, d2d_rounded, end_draw_ok, measure_layout,
-    rgba_f, DipRect, FONT_FAMILY,
+    apply_ellipsis_trimming, create_text_format as d2d_create_format, d2d_rect, d2d_rounded,
+    end_draw_ok, measure_layout, resolve_font_family, rgba_f, DipRect, FONT_FAMILY,
+};
+use crate::lens_inpaint::{
+    compute_obstacle_clearance, inpaint_text_regions_bgra, split_translation_across_lines,
+    BackgroundRegime, ClearanceBounds, LensFontWeight, LensLineRect, LensTextAlignment,
 };
 use crate::theme::Color;
 use crate::win32_host::{
@@ -55,7 +64,7 @@ use crate::win32_host::{
     extract_nccreate_userdata, initial_overlay_cursor, normalize_selection_rect,
     paint_dim_outside_selection, register_window_class, restore_previous_foreground,
     run_modal_overlay_loop, sample_snapshot_rgb, set_dpi_aware, unpack_lparam_xy,
-    validate_overlay_snapshot, MonitorBounds, SelectionRect,
+    upload_overlay_bgra_bitmap, validate_overlay_snapshot, MonitorBounds, SelectionRect,
 };
 
 type RectF = DipRect;
@@ -63,10 +72,12 @@ type RectF = DipRect;
 const WM_APP_LENS_RESULT: u32 = 0x8051;
 const TIMER_PULSE: usize = 1;
 const TIMER_STATUS_CLEAR: usize = 2;
+const TIMER_REVEAL: usize = 3;
+const REVEAL_DURATION_MS: f32 = 180.0;
 const MIN_SELECTION_PX: u32 = 8;
 const MONITOR_MARGIN_PX: f32 = 14.0;
-const MIN_FIT_FONT_PX: f32 = 11.0;
-const MAX_FIT_FONT_PX: f32 = 52.0;
+const MIN_FIT_FONT_PX: f32 = 10.0;
+const MAX_FIT_FONT_PX: f32 = 56.0;
 
 /// Target language option displayed in the Lens overlay toolbar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,11 +94,16 @@ pub struct LensTranslatedBlock {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    pub lines: Vec<LensLineRect>,
     pub original: String,
     pub translated: String,
     pub line_count: usize,
     pub bg_rgb: [u8; 3],
     pub fg_rgb: [u8; 3],
+    pub alignment: LensTextAlignment,
+    pub font_weight: LensFontWeight,
+    pub bg_regime: BackgroundRegime,
+    pub angle_deg: f32,
 }
 
 /// Request dispatched to the background worker callback when capturing or changing target language.
@@ -137,11 +153,23 @@ pub struct LensOverlayConfig {
     pub initial_selection: Option<(i32, i32, u32, u32)>,
 }
 
+struct FittedLineRun {
+    rect: RectF,
+    layout: IDWriteTextLayout,
+    text_x: f32,
+    text_y: f32,
+    scale_x: f32,
+    font_size: f32,
+    angle_deg: f32,
+    center_x: f32,
+    center_y: f32,
+}
+
 struct FittedBlock {
     block: LensTranslatedBlock,
     paint_rect: RectF,
-    tight: bool,
-    layout: Option<IDWriteTextLayout>,
+    runs: Vec<FittedLineRun>,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +196,8 @@ enum LensPhase {
         blocks: Vec<FittedBlock>,
         hovered: Option<usize>,
         peeking_original: bool,
+        revealed_at: Instant,
+        animate_reveal: bool,
         error: Option<String>,
         provider_label: String,
     },
@@ -176,6 +206,7 @@ enum LensPhase {
 struct LensGraphics {
     target: ID2D1HwndRenderTarget,
     bitmap: ID2D1Bitmap,
+    inpainted_bitmap: Option<ID2D1Bitmap>,
     dwrite: IDWriteFactory,
     ui_format: IDWriteTextFormat,
     ui_bold_format: IDWriteTextFormat,
@@ -211,6 +242,7 @@ impl LensGraphics {
         Ok(Self {
             target,
             bitmap,
+            inpainted_bitmap: None,
             dwrite,
             ui_format,
             ui_bold_format,
@@ -470,7 +502,10 @@ pub fn run_lens_overlay(
                     start_capture_translate(state_ptr, rect);
                 }
             }
-            paint_lens_overlay(&mut *state_ptr);
+            let needs_inval = paint_lens_overlay(&mut *state_ptr);
+            if needs_inval && IsWindow(Some(hwnd)).as_bool() {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
         },
         Err(err) => {
             unsafe {
@@ -480,13 +515,14 @@ pub fn run_lens_overlay(
                     let _ = DestroyWindow(hwnd);
                 }
                 drop(Box::from_raw(state_ptr));
+                crate::d2d_shared::release_thread_d2d_factories();
             }
             return Err(err);
         }
     }
 
     unsafe {
-        run_modal_overlay_loop(hwnd, snapshot, &(*state_ptr).finished);
+        run_modal_overlay_loop(hwnd, snapshot, std::ptr::addr_of!((*state_ptr).finished));
 
         if !(*state_ptr).finished {
             finish_lens_overlay(state_ptr, LensOverlayResult::Closed);
@@ -509,24 +545,45 @@ unsafe fn begin_translate_request(
     make_req: impl FnOnce(&str) -> LensRequest,
     thread_name: &str,
 ) {
-    let state = &mut *state_ptr;
-    let request_id = state.next_request_id;
-    state.next_request_id = state.next_request_id.wrapping_add(1).max(1);
-    let target_code = state.active_target().code.clone();
-    let target_label = state.active_target().label.clone();
-    let provider_label = state.provider_label.clone();
-    let req = make_req(&target_code);
-
-    state.phase = LensPhase::Translating {
-        selection,
-        started_at: Instant::now(),
+    let (
+        hwnd,
         request_id,
-    };
-    let _ = SetTimer(Some(state.hwnd), TIMER_PULSE, 40, None);
+        target_code,
+        target_label,
+        provider_label,
+        req,
+        worker_cb,
+        pending,
+        live_hwnd,
+    ) = {
+        let state = &mut *state_ptr;
+        let request_id = state.next_request_id;
+        state.next_request_id = state.next_request_id.wrapping_add(1).max(1);
+        let target_code = state.active_target().code.clone();
+        let target_label = state.active_target().label.clone();
+        let provider_label = state.provider_label.clone();
+        let req = make_req(&target_code);
 
-    let worker_cb = Arc::clone(&state.worker_cb);
-    let pending = Arc::clone(&state.pending_outcomes);
-    let live_hwnd = Arc::clone(&state.live_hwnd);
+        state.phase = LensPhase::Translating {
+            selection,
+            started_at: Instant::now(),
+            request_id,
+        };
+        (
+            state.hwnd,
+            request_id,
+            target_code,
+            target_label,
+            provider_label,
+            req,
+            Arc::clone(&state.worker_cb),
+            Arc::clone(&state.pending_outcomes),
+            Arc::clone(&state.live_hwnd),
+        )
+    };
+    let _ = KillTimer(Some(hwnd), TIMER_REVEAL);
+    let _ = SetTimer(Some(hwnd), TIMER_PULSE, 40, None);
+
     let _ = std::thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
@@ -551,12 +608,16 @@ unsafe fn begin_translate_request(
                 }
             }
         });
-    let _ = InvalidateRect(Some(state.hwnd), None, false);
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 unsafe fn start_capture_translate(state_ptr: *mut LensOverlayState, selection: SelectionRect) {
     let (abs_x, abs_y) = {
-        let snap = (*state_ptr).snapshot();
+        let state = &mut *state_ptr;
+        if let Some(gfx) = state.graphics.as_mut() {
+            gfx.inpainted_bitmap = None;
+        }
+        let snap = state.snapshot();
         (
             snap.origin_x.saturating_add(selection.x),
             snap.origin_y.saturating_add(selection.y),
@@ -597,91 +658,245 @@ unsafe fn start_retranslate(state_ptr: *mut LensOverlayState) {
     );
 }
 
-unsafe fn handle_worker_result(state_ptr: *mut LensOverlayState) {
-    let state = &mut *state_ptr;
-    let expected = match state.phase {
-        LensPhase::Translating {
-            selection,
-            request_id,
-            ..
-        } => Some((selection, request_id)),
-        _ => None,
+fn normalize_for_noop_compare(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_ws = false;
+    for ch in text.trim().chars() {
+        let mapped = match ch {
+            '\u{2018}' | '\u{2019}' | '\u{02BC}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn is_noop_translation(original: &str, translated: &str) -> bool {
+    let tr = translated.trim();
+    if tr.is_empty() {
+        return true;
+    }
+    let orig = original.trim();
+    if orig.is_empty() {
+        return false;
+    }
+    normalize_for_noop_compare(orig) == normalize_for_noop_compare(tr)
+}
+
+fn collect_block_erase_rects(blocks: &[LensTranslatedBlock]) -> Vec<LensLineRect> {
+    let mut out = Vec::new();
+    for block in blocks {
+        if is_noop_translation(&block.original, &block.translated) {
+            continue;
+        }
+        if block.lines.is_empty() {
+            out.push(LensLineRect {
+                x0: block.x0,
+                y0: block.y0,
+                x1: block.x1,
+                y1: block.y1,
+            });
+        } else {
+            out.extend_from_slice(&block.lines);
+        }
+    }
+    out
+}
+
+fn collect_fitted_erase_rects(blocks: &[FittedBlock]) -> Vec<LensLineRect> {
+    let mut out = Vec::new();
+    for fb in blocks {
+        if fb.runs.is_empty() || is_noop_translation(&fb.block.original, &fb.block.translated) {
+            continue;
+        }
+        if fb.block.lines.is_empty() {
+            out.push(LensLineRect {
+                x0: fb.block.x0,
+                y0: fb.block.y0,
+                x1: fb.block.x1,
+                y1: fb.block.y1,
+            });
+        } else {
+            out.extend_from_slice(&fb.block.lines);
+        }
+    }
+    out
+}
+
+fn reveal_animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    // SAFETY: `SPI_GETCLIENTAREAANIMATION` writes a `BOOL` into `enabled`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if ok {
+        enabled.as_bool()
+    } else {
+        true
+    }
+}
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let c = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        1.0
     };
-    let mut matched: Option<(SelectionRect, LensTranslationOutcome)> = None;
-    {
-        let mut queue = state
-            .pending_outcomes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        while let Some((req_id, outcome)) = queue.pop_front() {
-            if let Some((sel, want_id)) = expected {
-                if req_id == want_id {
-                    matched = Some((sel, outcome));
+    let inv = 1.0 - c;
+    1.0 - inv * inv * inv
+}
+
+unsafe fn handle_worker_result(state_ptr: *mut LensOverlayState) {
+    let (hwnd, matched) = {
+        let state = &mut *state_ptr;
+        let expected = match state.phase {
+            LensPhase::Translating {
+                selection,
+                request_id,
+                ..
+            } => Some((selection, request_id)),
+            _ => None,
+        };
+        let mut matched: Option<(SelectionRect, LensTranslationOutcome)> = None;
+        {
+            let mut queue = state
+                .pending_outcomes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while let Some((req_id, outcome)) = queue.pop_front() {
+                if let Some((sel, want_id)) = expected {
+                    if req_id == want_id {
+                        matched = Some((sel, outcome));
+                    }
                 }
             }
         }
-    }
+        (state.hwnd, matched)
+    };
     let Some((selection, outcome)) = matched else {
         return;
     };
 
-    let _ = KillTimer(Some(state.hwnd), TIMER_PULSE);
+    let _ = KillTimer(Some(hwnd), TIMER_PULSE);
+    let _ = KillTimer(Some(hwnd), TIMER_REVEAL);
+    if !IsWindow(Some(hwnd)).as_bool() {
+        return;
+    }
+    let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LensOverlayState;
+    if cur_ptr.is_null() {
+        return;
+    }
 
-    let snap = state.snapshot();
-    let mon = active_overlay_monitor_bounds(
-        snap,
-        (
-            selection.x.saturating_add((selection.width / 2) as i32),
-            selection.y.saturating_add((selection.height / 2) as i32),
-        ),
-    )
-    .to_rect_f();
+    let animate_reveal = reveal_animations_enabled();
+    let (need_status_timer, start_reveal_timer) = {
+        let state = &mut *cur_ptr;
+        let snap = &*state.snapshot;
+        let mon = active_overlay_monitor_bounds(
+            snap,
+            (
+                selection.x.saturating_add((selection.width / 2) as i32),
+                selection.y.saturating_add((selection.height / 2) as i32),
+            ),
+        )
+        .to_rect_f();
 
-    let mut fitted = Vec::with_capacity(outcome.blocks.len());
-    if let Some(gfx) = state.graphics.as_ref() {
-        for block in outcome.blocks {
-            fitted.push(fit_block_layout(&gfx.dwrite, block, mon));
+        let erase_rects = collect_block_erase_rects(&outcome.blocks);
+        let fitted = if let Some(gfx) = state.graphics.as_mut() {
+            if erase_rects.is_empty() {
+                gfx.inpainted_bitmap = None;
+            } else {
+                let inpainted_bgra = inpaint_text_regions_bgra(snap, &erase_rects);
+                gfx.inpainted_bitmap = upload_overlay_bgra_bitmap(
+                    &gfx.target,
+                    snap.width,
+                    snap.height,
+                    &inpainted_bgra,
+                )
+                .ok();
+                drop(inpainted_bgra);
+            }
+            fit_all_blocks(&gfx.dwrite, outcome.blocks, snap, mon)
+        } else {
+            outcome
+                .blocks
+                .into_iter()
+                .map(|block| {
+                    let paint_rect = sanitize_block_rect(&block);
+                    FittedBlock {
+                        block,
+                        paint_rect,
+                        runs: Vec::new(),
+                        truncated: false,
+                    }
+                })
+                .collect()
+        };
+
+        state.provider_label = outcome.provider_label;
+        if let Some(idx) = state
+            .target_languages
+            .iter()
+            .position(|t| t.code.eq_ignore_ascii_case(&outcome.target_code))
+        {
+            state.target_index = idx;
         }
-    } else {
-        for block in outcome.blocks {
-            let paint_rect = RectF::new(block.x0, block.y0, block.x1, block.y1);
-            fitted.push(FittedBlock {
-                block,
-                paint_rect,
-                tight: false,
-                layout: None,
-            });
+
+        let need_status = fitted.is_empty() && outcome.error.is_none();
+        if need_status {
+            state.status_flash =
+                Some("No text detected in region — press R to try again".to_string());
         }
-    }
+        let start_reveal = animate_reveal && !fitted.is_empty();
 
-    state.provider_label = outcome.provider_label;
-    if let Some(idx) = state
-        .target_languages
-        .iter()
-        .position(|t| t.code.eq_ignore_ascii_case(&outcome.target_code))
-    {
-        state.target_index = idx;
-    }
-
-    if fitted.is_empty() && outcome.error.is_none() {
-        flash_status(state, "No text detected in region — press R to try again");
-    }
-
-    state.phase = LensPhase::Translated {
-        selection,
-        blocks: fitted,
-        hovered: None,
-        peeking_original: false,
-        error: outcome.error,
-        provider_label: state.provider_label.clone(),
+        state.phase = LensPhase::Translated {
+            selection,
+            blocks: fitted,
+            hovered: None,
+            peeking_original: false,
+            revealed_at: Instant::now(),
+            animate_reveal: start_reveal,
+            error: outcome.error,
+            provider_label: state.provider_label.clone(),
+        };
+        (need_status, start_reveal)
     };
-    let _ = InvalidateRect(Some(state.hwnd), None, false);
+
+    if need_status_timer {
+        let _ = SetTimer(Some(hwnd), TIMER_STATUS_CLEAR, 1600, None);
+    }
+    if start_reveal_timer {
+        let _ = SetTimer(Some(hwnd), TIMER_REVEAL, 16, None);
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
-unsafe fn flash_status(state: &mut LensOverlayState, msg: impl Into<String>) {
-    state.status_flash = Some(msg.into());
-    let _ = SetTimer(Some(state.hwnd), TIMER_STATUS_CLEAR, 1600, None);
-    let _ = InvalidateRect(Some(state.hwnd), None, false);
+unsafe fn flash_status(state_ptr: *mut LensOverlayState, msg: impl Into<String>) {
+    let hwnd = {
+        let state = &mut *state_ptr;
+        state.status_flash = Some(msg.into());
+        state.hwnd
+    };
+    let _ = SetTimer(Some(hwnd), TIMER_STATUS_CLEAR, 1600, None);
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 unsafe fn trigger_full_monitor(state_ptr: *mut LensOverlayState) {
@@ -707,11 +922,15 @@ unsafe fn finish_lens_overlay(state_ptr: *mut LensOverlayState, result: LensOver
         state.tearing_down = true;
         state.finished = true;
         state.result = Some(result);
+        if let Some(gfx) = state.graphics.as_mut() {
+            gfx.inpainted_bitmap = None;
+        }
         *state.live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = None;
         (state.hwnd, state.previous_foreground)
     };
     let _ = KillTimer(Some(hwnd), TIMER_PULSE);
     let _ = KillTimer(Some(hwnd), TIMER_STATUS_CLEAR);
+    let _ = KillTimer(Some(hwnd), TIMER_REVEAL);
     let _ = ReleaseCapture();
     if IsWindow(Some(hwnd)).as_bool() {
         let _ = SetWindowPos(
@@ -754,23 +973,28 @@ unsafe fn lens_wnd_proc_inner(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            paint_lens_overlay(&mut *state_ptr);
+            let needs_inval = paint_lens_overlay(&mut *state_ptr);
             let _ = EndPaint(hwnd, &ps);
+            if needs_inval && IsWindow(Some(hwnd)).as_bool() {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let state = &*state_ptr;
-            let cursor_id = if state.hovered_button.is_some() {
-                IDC_HAND
-            } else {
-                match &state.phase {
-                    LensPhase::Selecting { .. } => IDC_CROSS,
-                    LensPhase::Translating { .. } => IDC_ARROW,
-                    LensPhase::Translated { hovered, .. } => {
-                        if hovered.is_some() {
-                            IDC_HAND
-                        } else {
-                            IDC_ARROW
+            let cursor_id = {
+                let state = &*state_ptr;
+                if state.hovered_button.is_some() {
+                    IDC_HAND
+                } else {
+                    match &state.phase {
+                        LensPhase::Selecting { .. } => IDC_CROSS,
+                        LensPhase::Translating { .. } => IDC_ARROW,
+                        LensPhase::Translated { hovered, .. } => {
+                            if hovered.is_some() {
+                                IDC_HAND
+                            } else {
+                                IDC_ARROW
+                            }
                         }
                     }
                 }
@@ -785,52 +1009,82 @@ unsafe fn lens_wnd_proc_inner(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER => {
-            let state = &mut *state_ptr;
             if wparam.0 == TIMER_PULSE {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             } else if wparam.0 == TIMER_STATUS_CLEAR {
+                {
+                    (*state_ptr).status_flash = None;
+                }
                 let _ = KillTimer(Some(hwnd), TIMER_STATUS_CLEAR);
-                state.status_flash = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if wparam.0 == TIMER_REVEAL {
+                let done = {
+                    let state = &mut *state_ptr;
+                    match &mut state.phase {
+                        LensPhase::Translated {
+                            revealed_at,
+                            animate_reveal,
+                            ..
+                        } => {
+                            if !*animate_reveal
+                                || revealed_at.elapsed().as_secs_f32() * 1000.0
+                                    >= REVEAL_DURATION_MS
+                            {
+                                *animate_reveal = false;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => true,
+                    }
+                };
+                if done {
+                    let _ = KillTimer(Some(hwnd), TIMER_REVEAL);
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let (x, y) = unpack_lparam_xy(lparam);
-            let state = &mut *state_ptr;
-            state.cursor = (x, y);
-            let prev_btn = state.hovered_button;
-            state.hovered_button = hit_test_toolbar(&state.toolbar_buttons, x as f32, y as f32);
-            let mut dirty = state.hovered_button != prev_btn;
+            let dirty = {
+                let state = &mut *state_ptr;
+                state.cursor = (x, y);
+                let prev_btn = state.hovered_button;
+                state.hovered_button = hit_test_toolbar(&state.toolbar_buttons, x as f32, y as f32);
+                let mut dirty = state.hovered_button != prev_btn;
 
-            match &mut state.phase {
-                LensPhase::Selecting {
-                    drag_start,
-                    drag_current,
-                } => {
-                    *drag_current = (x, y);
-                    if drag_start.is_some() {
-                        dirty = true;
+                match &mut state.phase {
+                    LensPhase::Selecting {
+                        drag_start,
+                        drag_current,
+                    } => {
+                        *drag_current = (x, y);
+                        if drag_start.is_some() {
+                            dirty = true;
+                        }
                     }
-                }
-                LensPhase::Translated {
-                    blocks,
-                    hovered,
-                    peeking_original,
-                    ..
-                } => {
-                    let next_hover = if *peeking_original || state.hovered_button.is_some() {
-                        None
-                    } else {
-                        hit_test_block(blocks, x as f32, y as f32)
-                    };
-                    if next_hover != *hovered {
-                        *hovered = next_hover;
-                        dirty = true;
+                    LensPhase::Translated {
+                        blocks,
+                        hovered,
+                        peeking_original,
+                        ..
+                    } => {
+                        let next_hover = if *peeking_original || state.hovered_button.is_some() {
+                            None
+                        } else {
+                            hit_test_block(blocks, x as f32, y as f32)
+                        };
+                        if next_hover != *hovered {
+                            *hovered = next_hover;
+                            dirty = true;
+                        }
                     }
+                    LensPhase::Translating { .. } => {}
                 }
-                LensPhase::Translating { .. } => {}
-            }
+                dirty
+            };
             if dirty {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -936,11 +1190,16 @@ unsafe fn lens_wnd_proc_inner(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            let state = &mut *state_ptr;
-            if let LensPhase::Selecting { drag_start, .. } = &mut state.phase {
-                if drag_start.take().is_some() {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+            let had_drag = {
+                let state = &mut *state_ptr;
+                if let LensPhase::Selecting { drag_start, .. } = &mut state.phase {
+                    drag_start.take().is_some()
+                } else {
+                    false
                 }
+            };
+            if had_drag {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
@@ -955,15 +1214,24 @@ unsafe fn lens_wnd_proc_inner(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 VK_SPACE => {
-                    let state = &mut *state_ptr;
-                    if let LensPhase::Translated {
-                        peeking_original, ..
-                    } = &mut state.phase
-                    {
-                        if !*peeking_original {
-                            *peeking_original = true;
-                            let _ = InvalidateRect(Some(hwnd), None, false);
+                    let changed = {
+                        let state = &mut *state_ptr;
+                        if let LensPhase::Translated {
+                            peeking_original, ..
+                        } = &mut state.phase
+                        {
+                            if !*peeking_original {
+                                *peeking_original = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
                         }
+                    };
+                    if changed {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
                 VK_C => copy_all_and_close(state_ptr),
@@ -1000,15 +1268,24 @@ unsafe fn lens_wnd_proc_inner(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYUP | WM_KILLFOCUS => {
             if message == WM_KILLFOCUS || VIRTUAL_KEY(wparam.0 as u16) == VK_SPACE {
-                let state = &mut *state_ptr;
-                if let LensPhase::Translated {
-                    peeking_original, ..
-                } = &mut state.phase
-                {
-                    if *peeking_original {
-                        *peeking_original = false;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                let changed = {
+                    let state = &mut *state_ptr;
+                    if let LensPhase::Translated {
+                        peeking_original, ..
+                    } = &mut state.phase
+                    {
+                        if *peeking_original {
+                            *peeking_original = false;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     }
+                };
+                if changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
             LRESULT(0)
@@ -1029,8 +1306,8 @@ unsafe fn run_copy_and_flash(hwnd: HWND, cb: &CopyCallback, text: &str, ok_msg: 
         let cur_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LensOverlayState;
         if !cur_ptr.is_null() {
             match copy_res {
-                Ok(()) => flash_status(&mut *cur_ptr, ok_msg),
-                Err(err) => flash_status(&mut *cur_ptr, format!("Copy failed: {err}")),
+                Ok(()) => flash_status(cur_ptr, ok_msg),
+                Err(err) => flash_status(cur_ptr, format!("Copy failed: {err}")),
             }
         }
     }
@@ -1058,13 +1335,20 @@ unsafe fn handle_toolbar_click(state_ptr: *mut LensOverlayState, btn: ToolbarHit
         }
         ToolbarHit::CopyAll => copy_all_and_close(state_ptr),
         ToolbarHit::NewRegion => {
-            let state = &mut *state_ptr;
-            let _ = KillTimer(Some(state.hwnd), TIMER_PULSE);
-            state.phase = LensPhase::Selecting {
-                drag_start: None,
-                drag_current: state.cursor,
+            let hwnd = {
+                let state = &mut *state_ptr;
+                if let Some(gfx) = state.graphics.as_mut() {
+                    gfx.inpainted_bitmap = None;
+                }
+                state.phase = LensPhase::Selecting {
+                    drag_start: None,
+                    drag_current: state.cursor,
+                };
+                state.hwnd
             };
-            let _ = InvalidateRect(Some(state.hwnd), None, false);
+            let _ = KillTimer(Some(hwnd), TIMER_PULSE);
+            let _ = KillTimer(Some(hwnd), TIMER_REVEAL);
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
         ToolbarHit::Close => finish_lens_overlay(state_ptr, LensOverlayResult::Closed),
     }
@@ -1072,7 +1356,7 @@ unsafe fn handle_toolbar_click(state_ptr: *mut LensOverlayState, btn: ToolbarHit
 
 unsafe fn copy_all_and_close(state_ptr: *mut LensOverlayState) {
     let copy_job = {
-        let state = &mut *state_ptr;
+        let state = &*state_ptr;
         let LensPhase::Translated { blocks, .. } = &state.phase else {
             return;
         };
@@ -1089,18 +1373,21 @@ unsafe fn copy_all_and_close(state_ptr: *mut LensOverlayState) {
             .collect::<Vec<_>>()
             .join("\n\n");
         if joined.is_empty() {
-            flash_status(state, "Nothing to copy");
-            return;
+            None
+        } else {
+            Some((
+                state.hwnd,
+                blocks.len(),
+                state.active_target().label.clone(),
+                Arc::clone(&state.copy_cb),
+                joined,
+            ))
         }
-        (
-            state.hwnd,
-            blocks.len(),
-            state.active_target().label.clone(),
-            Arc::clone(&state.copy_cb),
-            joined,
-        )
     };
-    let (hwnd, count, target_label, cb, joined) = copy_job;
+    let Some((hwnd, count, target_label, cb, joined)) = copy_job else {
+        flash_status(state_ptr, "Nothing to copy");
+        return;
+    };
     let copy_res = cb(&joined);
     if !IsWindow(Some(hwnd)).as_bool() {
         return;
@@ -1117,11 +1404,11 @@ unsafe fn copy_all_and_close(state_ptr: *mut LensOverlayState) {
                 target_label,
             },
         ),
-        Err(err) => flash_status(&mut *cur_ptr, format!("Copy failed: {err}")),
+        Err(err) => flash_status(cur_ptr, format!("Copy failed: {err}")),
     }
 }
 
-fn paint_lens_overlay(state: &mut LensOverlayState) {
+fn paint_lens_overlay(state: &mut LensOverlayState) -> bool {
     let snap = unsafe { &*state.snapshot };
     let monitor = match &state.phase {
         LensPhase::Translating { selection, .. } | LensPhase::Translated { selection, .. } => {
@@ -1141,7 +1428,7 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
     let hovered_btn = state.hovered_button;
 
     let Some(gfx) = state.graphics.as_ref() else {
-        return;
+        return false;
     };
     let full = d2d_rect(0.0, 0.0, snap.width as f32, snap.height as f32);
 
@@ -1150,13 +1437,6 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
         gfx.target.SetTransform(&Matrix3x2::identity());
         gfx.target
             .SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        gfx.target.DrawBitmap(
-            &gfx.bitmap,
-            Some(&full),
-            1.0,
-            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            None,
-        );
     }
 
     let (fw, fh) = (snap.width as f32, snap.height as f32);
@@ -1165,6 +1445,15 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
             drag_start,
             drag_current,
         } => {
+            unsafe {
+                gfx.target.DrawBitmap(
+                    &gfx.bitmap,
+                    Some(&full),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
             let sel = drag_start.map(|s| normalize_selection(s, *drag_current, snap));
             paint_dim_outside_selection(
                 &gfx.target,
@@ -1176,7 +1465,7 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
             );
             if let Some(r) = sel {
                 if r.width >= 2 && r.height >= 2 {
-                    paint_selection_frame(gfx, r, rgba_f(94, 158, 255, 1.0));
+                    paint_selection_frame(gfx, r, rgba_f(94, 158, 255, 1.0), 2.0);
                 }
             }
             paint_toolbar(
@@ -1200,6 +1489,15 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
             started_at,
             ..
         } => {
+            unsafe {
+                gfx.target.DrawBitmap(
+                    &gfx.bitmap,
+                    Some(&full),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
             paint_dim_outside_selection(
                 &gfx.target,
                 &gfx.brush,
@@ -1209,7 +1507,12 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
                 rgba_f(8, 10, 16, 0.42),
             );
             let phase = (started_at.elapsed().as_secs_f32() * 4.5).sin() * 0.5 + 0.5;
-            paint_selection_frame(gfx, *selection, rgba_f(94, 158, 255, 0.55 + 0.45 * phase));
+            paint_selection_frame(
+                gfx,
+                *selection,
+                rgba_f(94, 158, 255, 0.55 + 0.45 * phase),
+                2.0,
+            );
             paint_center_status_pill(
                 gfx,
                 *selection,
@@ -1230,9 +1533,43 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
             blocks,
             hovered,
             peeking_original,
+            revealed_at,
+            animate_reveal,
             error,
             provider_label,
         } => {
+            let reveal_alpha = if *peeking_original {
+                0.0
+            } else if !*animate_reveal {
+                1.0
+            } else {
+                let t = (revealed_at.elapsed().as_secs_f32() * 1000.0 / REVEAL_DURATION_MS)
+                    .clamp(0.0, 1.0);
+                ease_out_cubic(t)
+            };
+            let has_inpainted = gfx.inpainted_bitmap.is_some();
+            unsafe {
+                if reveal_alpha < 1.0 || !has_inpainted {
+                    gfx.target.DrawBitmap(
+                        &gfx.bitmap,
+                        Some(&full),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        None,
+                    );
+                }
+                if reveal_alpha > 0.0 {
+                    if let Some(ref inpainted) = gfx.inpainted_bitmap {
+                        gfx.target.DrawBitmap(
+                            inpainted,
+                            Some(&full),
+                            reveal_alpha,
+                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                            None,
+                        );
+                    }
+                }
+            }
             paint_dim_outside_selection(
                 &gfx.target,
                 &gfx.brush,
@@ -1241,15 +1578,24 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
                 Some(*selection),
                 rgba_f(8, 10, 16, 0.28),
             );
-            paint_selection_frame(gfx, *selection, rgba_f(94, 158, 255, 0.72));
+            paint_selection_frame(gfx, *selection, rgba_f(94, 158, 255, 0.42), 1.5);
 
-            if !*peeking_original {
+            if reveal_alpha > 0.0 {
                 for (idx, fb) in blocks.iter().enumerate() {
-                    paint_translated_block(gfx, fb, *hovered == Some(idx));
+                    paint_translated_block(
+                        gfx,
+                        fb,
+                        *hovered == Some(idx),
+                        reveal_alpha,
+                        has_inpainted,
+                    );
                 }
                 if let Some(hov_idx) = *hovered {
                     if let Some(fb) = blocks.get(hov_idx) {
-                        if fb.tight {
+                        if fb.truncated
+                            || (!fb.block.original.trim().is_empty()
+                                && fb.block.original != fb.block.translated)
+                        {
                             paint_hover_tooltip(gfx, fb, monitor);
                         }
                     }
@@ -1303,16 +1649,29 @@ fn paint_lens_overlay(state: &mut LensOverlayState) {
 
     state.toolbar_buttons = new_buttons;
     if !end_draw_ok(&gfx.target) {
-        if let Ok(fresh) = LensGraphics::new(state.hwnd, snap) {
-            state.graphics = Some(fresh);
-            unsafe {
-                let _ = InvalidateRect(Some(state.hwnd), None, false);
+        if let Ok(mut fresh) = LensGraphics::new(state.hwnd, snap) {
+            if let LensPhase::Translated { blocks, .. } = &state.phase {
+                let erase_rects = collect_fitted_erase_rects(blocks);
+                if !erase_rects.is_empty() {
+                    let inpainted_bgra = inpaint_text_regions_bgra(snap, &erase_rects);
+                    fresh.inpainted_bitmap = upload_overlay_bgra_bitmap(
+                        &fresh.target,
+                        snap.width,
+                        snap.height,
+                        &inpainted_bgra,
+                    )
+                    .ok();
+                    drop(inpainted_bgra);
+                }
             }
+            state.graphics = Some(fresh);
+            return true;
         }
     }
+    false
 }
 
-fn paint_selection_frame(gfx: &LensGraphics, r: SelectionRect, color: D2D1_COLOR_F) {
+fn paint_selection_frame(gfx: &LensGraphics, r: SelectionRect, color: D2D1_COLOR_F, stroke_w: f32) {
     let w_i32 = i32::try_from(r.width).unwrap_or(i32::MAX);
     let h_i32 = i32::try_from(r.height).unwrap_or(i32::MAX);
     let rect = d2d_rect(
@@ -1322,43 +1681,124 @@ fn paint_selection_frame(gfx: &LensGraphics, r: SelectionRect, color: D2D1_COLOR
         r.y.saturating_add(h_i32) as f32 - 0.5,
     );
     unsafe {
-        gfx.target.DrawRectangle(&rect, gfx.brush(color), 2.0, None);
+        gfx.target
+            .DrawRectangle(&rect, gfx.brush(color), stroke_w, None);
     }
 }
 
-fn paint_translated_block(gfx: &LensGraphics, fb: &FittedBlock, hovered: bool) {
+fn compose_run_transform(scale_x: f32, angle_deg: f32, pivot_x: f32, pivot_y: f32) -> Matrix3x2 {
+    if !pivot_x.is_finite() || !pivot_y.is_finite() {
+        return Matrix3x2::identity();
+    }
+    let sx = if scale_x.is_finite() && scale_x > 0.0 {
+        scale_x.clamp(0.5, 1.0)
+    } else {
+        1.0
+    };
+    let rad = if angle_deg.is_finite() && angle_deg.abs() >= 1.2 {
+        angle_deg.clamp(-45.0, 45.0).to_radians()
+    } else {
+        0.0
+    };
+    let (s, c) = rad.sin_cos();
+    let m11 = sx * c;
+    let m12 = sx * s;
+    let m21 = -s;
+    let m22 = c;
+    let m31 = pivot_x - pivot_x * m11 + pivot_y * s;
+    let m32 = pivot_y - pivot_x * m12 - pivot_y * c;
+    if m11.is_finite()
+        && m12.is_finite()
+        && m21.is_finite()
+        && m22.is_finite()
+        && m31.is_finite()
+        && m32.is_finite()
+    {
+        Matrix3x2 {
+            M11: m11,
+            M12: m12,
+            M21: m21,
+            M22: m22,
+            M31: m31,
+            M32: m32,
+        }
+    } else {
+        Matrix3x2::identity()
+    }
+}
+
+fn paint_translated_block(
+    gfx: &LensGraphics,
+    fb: &FittedBlock,
+    hovered: bool,
+    reveal_alpha: f32,
+    has_inpainted: bool,
+) {
     let [br, bg, bb] = fb.block.bg_rgb;
     let [fr, fg, fb_ch] = fb.block.fg_rgb;
-    let rr = fb.paint_rect.to_rounded(4.5);
+    let alpha = if reveal_alpha.is_finite() {
+        reveal_alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     unsafe {
-        gfx.target
-            .FillRoundedRectangle(&rr, gfx.brush(rgba_f(br, bg, bb, 0.97)));
+        if !has_inpainted && !fb.runs.is_empty() {
+            let rr = fb.paint_rect.to_rounded(3.0);
+            gfx.target
+                .FillRoundedRectangle(&rr, gfx.brush(rgba_f(br, bg, bb, 0.97 * alpha)));
+        }
 
-        let border_color = if hovered {
-            rgba_f(94, 158, 255, 0.98)
-        } else if Color::rgb(br, bg, bb).relative_luminance() > 0.5 {
-            rgba_f(15, 23, 42, 0.16)
-        } else {
-            rgba_f(255, 255, 255, 0.14)
-        };
-        gfx.target.DrawRoundedRectangle(
-            &rr,
-            gfx.brush(border_color),
-            if hovered { 2.0 } else { 1.0 },
-            None,
-        );
+        if hovered {
+            let rr = fb.paint_rect.to_rounded(4.0);
+            gfx.target
+                .FillRoundedRectangle(&rr, gfx.brush(rgba_f(94, 158, 255, 0.14 * alpha)));
+            gfx.target.DrawRoundedRectangle(
+                &rr,
+                gfx.brush(rgba_f(94, 158, 255, 0.78 * alpha)),
+                1.5,
+                None,
+            );
+        }
 
-        if let Some(layout) = fb.layout.as_ref() {
+        let is_complex = fb.block.bg_regime == BackgroundRegime::Complex;
+        for run in &fb.runs {
+            let needs_xform = run.scale_x < 0.999 || run.angle_deg.abs() >= 1.2;
+            if needs_xform {
+                let xform =
+                    compose_run_transform(run.scale_x, run.angle_deg, run.center_x, run.center_y);
+                gfx.target.SetTransform(&xform);
+            }
+
+            if is_complex {
+                let d = (run.font_size * 0.045).clamp(0.8, 1.6);
+                let halo = rgba_f(br, bg, bb, 0.85 * alpha);
+                for (ox, oy) in [(-d, -d), (d, -d), (-d, d), (d, d)] {
+                    gfx.target.DrawTextLayout(
+                        Vector2 {
+                            X: run.text_x + ox,
+                            Y: run.text_y + oy,
+                        },
+                        &run.layout,
+                        gfx.brush(halo),
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
+
             gfx.target.DrawTextLayout(
                 Vector2 {
-                    X: fb.paint_rect.left + 4.0,
-                    Y: fb.paint_rect.top + 2.0,
+                    X: run.text_x,
+                    Y: run.text_y,
                 },
-                layout,
-                gfx.brush(rgba_f(fr, fg, fb_ch, 1.0)),
+                &run.layout,
+                gfx.brush(rgba_f(fr, fg, fb_ch, alpha)),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
+
+            if needs_xform {
+                gfx.target.SetTransform(&Matrix3x2::identity());
+            }
         }
     }
 }
@@ -1620,119 +2060,861 @@ fn paint_error_banner(gfx: &LensGraphics, monitor: MonitorBounds, text: &str) {
     );
 }
 
-fn fit_block_layout(
-    dwrite: &IDWriteFactory,
-    block: LensTranslatedBlock,
-    monitor: RectF,
-) -> FittedBlock {
-    let display_text = if block.translated.trim().is_empty() {
-        block.original.as_str()
+#[inline]
+fn sanitize_rect_f(x0: f32, y0: f32, x1: f32, y1: f32) -> RectF {
+    let sx0 = if x0.is_finite() {
+        x0.clamp(-1e7, 1e7)
     } else {
-        block.translated.as_str()
+        0.0
     };
-    let orig_w = (block.x1 - block.x0).max(20.0);
-    let orig_h = (block.y1 - block.y0).max(16.0);
-    let est_lines = block.line_count.max(1) as f32;
-    let max_font = ((orig_h / est_lines) * 0.84).clamp(MIN_FIT_FONT_PX, MAX_FIT_FONT_PX);
+    let sy0 = if y0.is_finite() {
+        y0.clamp(-1e7, 1e7)
+    } else {
+        0.0
+    };
+    let sx1 = if x1.is_finite() {
+        x1.clamp(-1e7, 1e7)
+    } else {
+        sx0
+    };
+    let sy1 = if y1.is_finite() {
+        y1.clamp(-1e7, 1e7)
+    } else {
+        sy0
+    };
+    RectF::new(sx0.min(sx1), sy0.min(sy1), sx0.max(sx1), sy0.max(sy1))
+}
 
-    let (pad_x, pad_y) = (8.0f32, 4.0f32);
-    let (mut lo, mut hi) = (MIN_FIT_FONT_PX, max_font);
+#[inline]
+fn sanitize_block_rect(block: &LensTranslatedBlock) -> RectF {
+    sanitize_rect_f(block.x0, block.y0, block.x1, block.y1)
+}
+
+#[inline]
+fn map_font_weight(weight: LensFontWeight) -> DWRITE_FONT_WEIGHT {
+    match weight {
+        LensFontWeight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
+        LensFontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        LensFontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
+    }
+}
+
+#[inline]
+fn map_text_alignment(alignment: LensTextAlignment) -> DWRITE_TEXT_ALIGNMENT {
+    match alignment {
+        LensTextAlignment::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+        LensTextAlignment::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        LensTextAlignment::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+    }
+}
+
+#[inline]
+fn alignment_pivot_and_text_x(
+    rect: RectF,
+    layout_w: f32,
+    _alignment: LensTextAlignment,
+) -> (f32, f32) {
+    // Always pivot at geometric center so rotation never swings line ends out of the box,
+    // while `[text_x, text_x + layout_w]` maps identically onto `[rect.left, rect.right]`
+    // under horizontal `scale_x` for Leading, Center, and Trailing DirectWrite alignments.
+    let pivot_x = rect.center_x();
+    (pivot_x, pivot_x - 0.5 * layout_w)
+}
+
+fn is_uniform_paragraph(lines: &[LensLineRect], angle_deg: f32) -> bool {
+    if lines.len() < 2 || !angle_deg.is_finite() || angle_deg.abs() >= 1.2 {
+        return false;
+    }
+    let mut max_w = 0.0_f32;
+    let mut min_left = f32::INFINITY;
+    let mut max_left = f32::NEG_INFINITY;
+    for line in lines {
+        if !line.x0.is_finite()
+            || !line.y0.is_finite()
+            || !line.x1.is_finite()
+            || !line.y1.is_finite()
+        {
+            return false;
+        }
+        let lx0 = line.x0.min(line.x1);
+        let lx1 = line.x0.max(line.x1);
+        max_w = max_w.max(lx1 - lx0);
+        min_left = min_left.min(lx0);
+        max_left = max_left.max(lx0);
+    }
+    if max_w <= 1.0 || (max_left - min_left) > 16.0 {
+        return false;
+    }
+    for line in &lines[..lines.len() - 1] {
+        if (line.x1 - line.x0).abs() < 0.65 * max_w {
+            return false;
+        }
+    }
+    true
+}
+
+fn expand_rect_horizontally_in_clearance(
+    orig: RectF,
+    needed_w: f32,
+    alignment: LensTextAlignment,
+    clearance: ClearanceBounds,
+) -> RectF {
+    let cl = if clearance.left.is_finite() {
+        clearance.left
+    } else {
+        orig.left
+    };
+    let cr = if clearance.right.is_finite() {
+        clearance.right.max(cl)
+    } else {
+        orig.right.max(cl)
+    };
+    let ol = orig.left.clamp(cl, cr);
+    let or = orig.right.clamp(ol, cr);
+    let orig_w = (or - ol).max(0.0);
+    let target_w = if needed_w.is_finite() {
+        needed_w.max(orig_w).min(cr - cl)
+    } else {
+        orig_w
+    };
+    let extra = (target_w - orig_w).max(0.0);
+    if extra <= 0.0 {
+        return RectF::new(ol, orig.top, or, orig.bottom);
+    }
+    let (new_l, new_r) = match alignment {
+        LensTextAlignment::Left => {
+            let grow_r = extra.min((cr - or).max(0.0));
+            let rem = (extra - grow_r).max(0.0);
+            let grow_l = rem.min((ol - cl).max(0.0));
+            (ol - grow_l, or + grow_r)
+        }
+        LensTextAlignment::Right => {
+            let grow_l = extra.min((ol - cl).max(0.0));
+            let rem = (extra - grow_l).max(0.0);
+            let grow_r = rem.min((cr - or).max(0.0));
+            (ol - grow_l, or + grow_r)
+        }
+        LensTextAlignment::Center => {
+            let half = extra * 0.5;
+            let mut grow_l = half.min((ol - cl).max(0.0));
+            let mut grow_r = half.min((cr - or).max(0.0));
+            let rem = (extra - grow_l - grow_r).max(0.0);
+            if rem > 0.0 {
+                let add_r = rem.min((cr - (or + grow_r)).max(0.0));
+                grow_r += add_r;
+                let rem2 = (rem - add_r).max(0.0);
+                let add_l = rem2.min(((ol - grow_l) - cl).max(0.0));
+                grow_l += add_l;
+            }
+            (ol - grow_l, or + grow_r)
+        }
+    };
+    RectF::new(
+        new_l.clamp(cl, cr),
+        orig.top,
+        new_r.clamp(cl, cr),
+        orig.bottom,
+    )
+}
+
+fn expand_rect_in_clearance(
+    orig: RectF,
+    needed_w: f32,
+    needed_h: f32,
+    alignment: LensTextAlignment,
+    clearance: ClearanceBounds,
+) -> RectF {
+    let h_rect = expand_rect_horizontally_in_clearance(orig, needed_w, alignment, clearance);
+    let ct = if clearance.top.is_finite() {
+        clearance.top
+    } else {
+        orig.top
+    };
+    let cb = if clearance.bottom.is_finite() {
+        clearance.bottom.max(ct)
+    } else {
+        orig.bottom.max(ct)
+    };
+    let ot = orig.top.clamp(ct, cb);
+    let ob = orig.bottom.clamp(ot, cb);
+    let orig_h = (ob - ot).max(0.0);
+    let target_h = if needed_h.is_finite() {
+        needed_h.max(orig_h).min(cb - ct)
+    } else {
+        orig_h
+    };
+    let extra_h = (target_h - orig_h).max(0.0);
+    let grow_b = extra_h.min((cb - ob).max(0.0));
+    let rem = (extra_h - grow_b).max(0.0);
+    let grow_t = rem.min((ot - ct).max(0.0));
+    RectF::new(
+        h_rect.left,
+        (ot - grow_t).clamp(ct, cb),
+        h_rect.right,
+        (ob + grow_b).clamp(ct, cb),
+    )
+}
+
+#[inline]
+fn rect_union(a: RectF, b: RectF) -> RectF {
+    RectF::new(
+        a.left.min(b.left),
+        a.top.min(b.top),
+        a.right.max(b.right),
+        a.bottom.max(b.bottom),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_fitted_line_run(
+    rect: RectF,
+    layout: IDWriteTextLayout,
+    layout_w: f32,
+    th: f32,
+    scale_x: f32,
+    font_size: f32,
+    alignment: LensTextAlignment,
+    angle_deg: f32,
+) -> FittedLineRun {
+    let safe_scale = scale_x.clamp(0.82, 1.0);
+    let safe_layout_w = if layout_w.is_finite() {
+        layout_w.max(1.0)
+    } else {
+        (rect.width() / safe_scale).max(1.0)
+    };
+    let (pivot_x, text_x) = alignment_pivot_and_text_x(rect, safe_layout_w, alignment);
+    let text_y = rect.top + (rect.height() - th) * 0.5;
+    FittedLineRun {
+        rect,
+        layout,
+        text_x,
+        text_y,
+        scale_x: safe_scale,
+        font_size,
+        angle_deg,
+        center_x: pivot_x,
+        center_y: rect.center_y(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_binary_search_line(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    rect: RectF,
+    max_font: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    stretch: DWRITE_FONT_STRETCH,
+    align: DWRITE_TEXT_ALIGNMENT,
+    alignment: LensTextAlignment,
+    scale_x: f32,
+    angle_deg: f32,
+) -> Option<FittedLineRun> {
+    let avail_w = rect.width().max(4.0);
+    let avail_h = rect.height().max(MIN_FIT_FONT_PX);
+    let safe_scale = scale_x.clamp(0.82, 1.0);
+    let layout_w = (avail_w / safe_scale).max(4.0);
+    let max_h_allow = (avail_h * 1.28 + 2.0).max(MIN_FIT_FONT_PX * 1.45);
+    let hi_bound = max_font.clamp(MIN_FIT_FONT_PX, MAX_FIT_FONT_PX);
+
+    let try_size = |sz: f32| -> Option<(IDWriteTextLayout, f32, f32)> {
+        let fmt = create_lens_text_format(dwrite, sz, weight, stretch, align, false).ok()?;
+        let layout =
+            create_text_layout(dwrite, &fmt, text, layout_w, max_h_allow.max(sz * 1.6)).ok()?;
+        let (tw, th) = measure_layout(&layout);
+        if tw.is_finite() && th.is_finite() && tw * safe_scale <= avail_w && th <= max_h_allow {
+            let final_w = layout_w.max(tw).max(1.0);
+            let final_h = th.max(rect.height()).max(1.0);
+            unsafe {
+                let _ = layout.SetMaxWidth(final_w);
+                let _ = layout.SetMaxHeight(final_h);
+            }
+            Some((layout, final_w, th))
+        } else {
+            None
+        }
+    };
+
+    if let Some((layout, final_w, th)) = try_size(hi_bound) {
+        return Some(make_fitted_line_run(
+            rect, layout, final_w, th, safe_scale, hi_bound, alignment, angle_deg,
+        ));
+    }
+
+    let (mut best_layout, mut best_w, mut best_th) = try_size(MIN_FIT_FONT_PX)?;
     let mut best_font = MIN_FIT_FONT_PX;
-    let mut best_layout: Option<IDWriteTextLayout> = None;
-    let mut fits_original = false;
+    let mut lo = MIN_FIT_FONT_PX;
+    let mut hi = hi_bound;
 
     for _ in 0..8 {
         let mid = 0.5 * (lo + hi);
-        if let Ok(fmt) = create_text_format(
-            dwrite,
-            mid,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            true,
+        if (hi - lo) < 0.25 {
+            break;
+        }
+        if let Some((layout, final_w, th)) = try_size(mid) {
+            best_font = mid;
+            best_layout = layout;
+            best_w = final_w;
+            best_th = th;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    Some(make_fitted_line_run(
+        rect,
+        best_layout,
+        best_w,
+        best_th,
+        safe_scale,
+        best_font,
+        alignment,
+        angle_deg,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_condensed_line_candidates(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    rect: RectF,
+    max_font: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    align: DWRITE_TEXT_ALIGNMENT,
+    alignment: LensTextAlignment,
+    angle_deg: f32,
+    initial: Option<FittedLineRun>,
+) -> Option<FittedLineRun> {
+    let mut best = initial;
+    let candidates = [
+        (DWRITE_FONT_STRETCH_SEMI_CONDENSED, 1.0_f32),
+        (DWRITE_FONT_STRETCH_CONDENSED, 1.0),
+        (DWRITE_FONT_STRETCH_SEMI_CONDENSED, 0.92),
+        (DWRITE_FONT_STRETCH_SEMI_CONDENSED, 0.86),
+        (DWRITE_FONT_STRETCH_SEMI_CONDENSED, 0.82),
+        (DWRITE_FONT_STRETCH_NORMAL, 0.82),
+    ];
+    for (stretch, sx) in candidates {
+        if let Some(cand) = try_binary_search_line(
+            dwrite, text, rect, max_font, weight, stretch, align, alignment, sx, angle_deg,
         ) {
-            if let Ok(layout) = create_text_layout(
-                dwrite,
-                &fmt,
-                display_text,
-                (orig_w - pad_x).max(12.0),
-                2000.0,
-            ) {
-                let (tw, th) = measure_layout(&layout);
-                if tw <= orig_w - pad_x + 1.0 && th <= orig_h - pad_y + 2.0 {
-                    fits_original = true;
-                    best_font = mid;
-                    best_layout = Some(layout);
-                    lo = mid;
-                } else {
-                    hi = mid;
+            let better = match &best {
+                None => true,
+                Some(cur) => {
+                    cand.font_size > cur.font_size + 0.35
+                        || ((cand.font_size - cur.font_size).abs() <= 0.35
+                            && cand.scale_x > cur.scale_x + 0.01)
+                }
+            };
+            if better {
+                best = Some(cand);
+                if best
+                    .as_ref()
+                    .is_some_and(|b| b.font_size >= max_font - 0.35 && b.scale_x >= 0.99)
+                {
+                    break;
                 }
             }
         }
     }
-
-    if fits_original {
-        let paint_rect = RectF::new(
-            (block.x0 - 2.0).max(monitor.left),
-            (block.y0 - 1.0).max(monitor.top),
-            (block.x1 + 2.0).min(monitor.right),
-            (block.y1 + 1.0).min(monitor.bottom),
-        );
-        return FittedBlock {
-            block,
-            paint_rect,
-            tight: best_font <= 12.0,
-            layout: best_layout,
-        };
-    }
-
-    let font_size = (orig_h / est_lines * 0.65).clamp(MIN_FIT_FONT_PX, 15.0);
-    let max_expand_w = (orig_w * 2.2)
-        .max(140.0)
-        .min(orig_w.max(460.0))
-        .min((monitor.width() - 24.0).max(40.0));
-    let mut final_layout = None;
-    let (mut req_w, mut req_h) = (orig_w, orig_h);
-    if let Ok(fmt) = create_text_format(
-        dwrite,
-        font_size,
-        DWRITE_FONT_WEIGHT_MEDIUM,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        true,
-    ) {
-        if let Ok(layout) = create_text_layout(
-            dwrite,
-            &fmt,
-            display_text,
-            (max_expand_w - pad_x).max(24.0),
-            600.0,
-        ) {
-            let (tw, th) = measure_layout(&layout);
-            req_w = (tw + pad_x + 2.0).max(orig_w);
-            req_h = (th + pad_y + 2.0).max(orig_h);
-            final_layout = Some(layout);
-        }
-    }
-
-    let paint_rect = expand_pill_rect(
-        RectF::new(block.x0, block.y0, block.x1, block.y1),
-        req_w,
-        req_h,
-        monitor,
-    );
-    if let Some(ref layout) = final_layout {
-        unsafe {
-            let _ = layout.SetMaxWidth((paint_rect.width() - pad_x).max(1.0));
-            let _ = layout.SetMaxHeight((paint_rect.height() - pad_y).max(1.0));
-        }
-    }
-    FittedBlock {
-        block,
-        paint_rect,
-        tight: true,
-        layout: final_layout,
-    }
+    best
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fit_single_line_run(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    line_rect: RectF,
+    weight: DWRITE_FONT_WEIGHT,
+    alignment: LensTextAlignment,
+    align: DWRITE_TEXT_ALIGNMENT,
+    angle_deg: f32,
+    block_idx: usize,
+    all_block_rects: &[RectF],
+    snap: &OverlaySnapshot,
+    monitor: RectF,
+) -> (Option<FittedLineRun>, bool) {
+    let line_h = line_rect.height().max(MIN_FIT_FONT_PX);
+    let max_font = (line_h * 0.86).clamp(MIN_FIT_FONT_PX, MAX_FIT_FONT_PX);
+
+    // Step 1: Natural fit inside exact line rect.
+    let natural = try_binary_search_line(
+        dwrite,
+        text,
+        line_rect,
+        max_font,
+        weight,
+        DWRITE_FONT_STRETCH_NORMAL,
+        align,
+        alignment,
+        1.0,
+        angle_deg,
+    );
+    let in_box_best = match natural {
+        Some(run) if run.font_size >= 0.78 * max_font => return (Some(run), false),
+        other => try_condensed_line_candidates(
+            dwrite, text, line_rect, max_font, weight, align, alignment, angle_deg, other,
+        ),
+    };
+    if let Some(ref best) = in_box_best {
+        if best.font_size >= 0.78 * max_font && best.scale_x >= 0.99 {
+            return (in_box_best, false);
+        }
+    }
+
+    // Step 3: Obstacle-aware horizontal clearance expansion (also evaluated when Step 1/2 only
+    // succeeded by shrinking below `0.78 * max_font` or condensing below `0.99`).
+    let clearance =
+        compute_obstacle_clearance(line_rect, block_idx, all_block_rects, snap, monitor);
+    let needed_w = create_lens_text_format(
+        dwrite,
+        max_font,
+        weight,
+        DWRITE_FONT_STRETCH_NORMAL,
+        align,
+        false,
+    )
+    .ok()
+    .and_then(|fmt| create_text_layout(dwrite, &fmt, text, 10_000.0, 200.0).ok())
+    .map(|l| measure_layout(&l).0 + 2.0)
+    .unwrap_or_else(|| clearance.right - clearance.left);
+
+    let expanded_rect =
+        expand_rect_horizontally_in_clearance(line_rect, needed_w, alignment, clearance);
+    let expanded_best = if expanded_rect.width() > line_rect.width() + 0.5 {
+        let exp_nat = try_binary_search_line(
+            dwrite,
+            text,
+            expanded_rect,
+            max_font,
+            weight,
+            DWRITE_FONT_STRETCH_NORMAL,
+            align,
+            alignment,
+            1.0,
+            angle_deg,
+        );
+        match exp_nat {
+            Some(run) if run.font_size >= 0.78 * max_font => Some(run),
+            other => try_condensed_line_candidates(
+                dwrite,
+                text,
+                expanded_rect,
+                max_font,
+                weight,
+                align,
+                alignment,
+                angle_deg,
+                other,
+            ),
+        }
+    } else {
+        None
+    };
+
+    match (in_box_best, expanded_best) {
+        (Some(in_box), Some(exp)) => {
+            if exp.font_size > in_box.font_size {
+                return (Some(exp), false);
+            }
+            return (Some(in_box), false);
+        }
+        (None, Some(exp)) => return (Some(exp), false),
+        (Some(in_box), None) => return (Some(in_box), false),
+        (None, None) => {}
+    }
+
+    // Step 4: Strictly clamp inside clearance and apply DirectWrite ellipsis trimming.
+    let clamp_rect = expand_rect_horizontally_in_clearance(
+        line_rect,
+        (clearance.right - clearance.left).max(line_rect.width()),
+        alignment,
+        clearance,
+    );
+    let scale_x = 0.85_f32;
+    let layout_w = (clamp_rect.width() / scale_x).max(4.0);
+    let layout_h = (clamp_rect.height() * 1.28 + 2.0).max(MIN_FIT_FONT_PX * 1.5);
+    if let Ok(fmt) = create_lens_text_format(
+        dwrite,
+        MIN_FIT_FONT_PX,
+        weight,
+        DWRITE_FONT_STRETCH_SEMI_CONDENSED,
+        align,
+        false,
+    ) {
+        let _ = apply_ellipsis_trimming(dwrite, &[&fmt]);
+        if let Ok(layout) = create_text_layout(dwrite, &fmt, text, layout_w, layout_h) {
+            let (_, th) = measure_layout(&layout);
+            unsafe {
+                let _ = layout.SetMaxHeight(layout_h.max(th).max(clamp_rect.height()).max(1.0));
+            }
+            return (
+                Some(make_fitted_line_run(
+                    clamp_rect,
+                    layout,
+                    layout_w,
+                    th,
+                    scale_x,
+                    MIN_FIT_FONT_PX,
+                    alignment,
+                    angle_deg,
+                )),
+                true,
+            );
+        }
+    }
+    (None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_binary_search_paragraph(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    rect: RectF,
+    max_font: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    stretch: DWRITE_FONT_STRETCH,
+    align: DWRITE_TEXT_ALIGNMENT,
+    alignment: LensTextAlignment,
+    line_spacing: f32,
+    baseline: f32,
+) -> Option<FittedLineRun> {
+    let avail_w = rect.width().max(8.0);
+    let avail_h = rect.height().max(MIN_FIT_FONT_PX);
+    let hi_bound = max_font.clamp(MIN_FIT_FONT_PX, MAX_FIT_FONT_PX);
+
+    let try_size = |sz: f32| -> Option<(IDWriteTextLayout, f32, f32)> {
+        let fmt = create_lens_text_format(dwrite, sz, weight, stretch, align, true).ok()?;
+        let layout = create_text_layout(dwrite, &fmt, text, avail_w, 4000.0).ok()?;
+        unsafe {
+            let _ = layout.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_PROPORTIONAL,
+                line_spacing,
+                baseline,
+            );
+        }
+        let (tw, th) = measure_layout(&layout);
+        if tw.is_finite() && th.is_finite() && tw <= avail_w && th <= avail_h + 2.0 {
+            let final_w = avail_w.max(tw).max(1.0);
+            let final_h = avail_h.max(th).max(rect.height()).max(1.0);
+            unsafe {
+                let _ = layout.SetMaxWidth(final_w);
+                let _ = layout.SetMaxHeight(final_h);
+            }
+            Some((layout, final_w, th))
+        } else {
+            None
+        }
+    };
+
+    if let Some((layout, final_w, th)) = try_size(hi_bound) {
+        return Some(make_fitted_line_run(
+            rect, layout, final_w, th, 1.0, hi_bound, alignment, 0.0,
+        ));
+    }
+
+    let (mut best_layout, mut best_w, mut best_th) = try_size(MIN_FIT_FONT_PX)?;
+    let mut best_font = MIN_FIT_FONT_PX;
+    let mut lo = MIN_FIT_FONT_PX;
+    let mut hi = hi_bound;
+    for _ in 0..8 {
+        let mid = 0.5 * (lo + hi);
+        if (hi - lo) < 0.25 {
+            break;
+        }
+        if let Some((layout, final_w, th)) = try_size(mid) {
+            best_font = mid;
+            best_layout = layout;
+            best_w = final_w;
+            best_th = th;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(make_fitted_line_run(
+        rect,
+        best_layout,
+        best_w,
+        best_th,
+        1.0,
+        best_font,
+        alignment,
+        0.0,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_paragraph_reflow(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    para_rect: RectF,
+    max_font: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    alignment: LensTextAlignment,
+    align: DWRITE_TEXT_ALIGNMENT,
+    block_idx: usize,
+    all_block_rects: &[RectF],
+    snap: &OverlaySnapshot,
+    monitor: RectF,
+) -> (Option<FittedLineRun>, bool) {
+    let try_in_rect = |r: RectF| -> Option<FittedLineRun> {
+        let mut best: Option<FittedLineRun> = None;
+        let configs = [
+            (DWRITE_FONT_STRETCH_NORMAL, 1.02_f32, 0.82_f32),
+            (DWRITE_FONT_STRETCH_NORMAL, 0.96, 0.78),
+            (DWRITE_FONT_STRETCH_SEMI_CONDENSED, 0.96, 0.78),
+        ];
+        for (stretch, ls, bl) in configs {
+            if let Some(cand) = try_binary_search_paragraph(
+                dwrite, text, r, max_font, weight, stretch, align, alignment, ls, bl,
+            ) {
+                if best
+                    .as_ref()
+                    .is_none_or(|cur| cand.font_size > cur.font_size + 0.3)
+                {
+                    best = Some(cand);
+                }
+            }
+        }
+        best
+    };
+
+    let in_box_best = try_in_rect(para_rect);
+    if let Some(ref run) = in_box_best {
+        if run.font_size >= 0.78 * max_font && run.scale_x >= 0.99 {
+            return (in_box_best, false);
+        }
+    }
+
+    let clearance =
+        compute_obstacle_clearance(para_rect, block_idx, all_block_rects, snap, monitor);
+    let max_clear_w = (clearance.right - clearance.left).max(para_rect.width());
+    let target_font = max_font.clamp(MIN_FIT_FONT_PX, MAX_FIT_FONT_PX);
+    let (need_w, need_h) = create_lens_text_format(
+        dwrite,
+        target_font,
+        weight,
+        DWRITE_FONT_STRETCH_NORMAL,
+        align,
+        true,
+    )
+    .ok()
+    .and_then(|fmt| {
+        let layout = create_text_layout(dwrite, &fmt, text, max_clear_w, 4000.0).ok()?;
+        unsafe {
+            let _ = layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, 1.02, 0.82);
+        }
+        let (tw, th) = measure_layout(&layout);
+        Some((tw + 2.0, th + 2.0))
+    })
+    .unwrap_or((max_clear_w, clearance.bottom - clearance.top));
+
+    let expanded = expand_rect_in_clearance(para_rect, need_w, need_h, alignment, clearance);
+    let expanded_best = if expanded.width() > para_rect.width() + 0.5
+        || expanded.height() > para_rect.height() + 0.5
+    {
+        try_in_rect(expanded)
+    } else {
+        None
+    };
+
+    match (in_box_best, expanded_best) {
+        (Some(in_box), Some(exp)) => {
+            if exp.font_size > in_box.font_size {
+                return (Some(exp), false);
+            }
+            return (Some(in_box), false);
+        }
+        (None, Some(exp)) => return (Some(exp), false),
+        (Some(in_box), None) => return (Some(in_box), false),
+        (None, None) => {}
+    }
+
+    let clamp_rect = expand_rect_in_clearance(
+        para_rect,
+        max_clear_w,
+        (clearance.bottom - clearance.top).max(para_rect.height()),
+        alignment,
+        clearance,
+    );
+    let layout_w = clamp_rect.width().max(8.0);
+    let layout_h = clamp_rect.height().max(MIN_FIT_FONT_PX);
+    if let Ok(fmt) = create_lens_text_format(
+        dwrite,
+        MIN_FIT_FONT_PX,
+        weight,
+        DWRITE_FONT_STRETCH_SEMI_CONDENSED,
+        align,
+        true,
+    ) {
+        let _ = apply_ellipsis_trimming(dwrite, &[&fmt]);
+        if let Ok(layout) = create_text_layout(dwrite, &fmt, text, layout_w, layout_h) {
+            unsafe {
+                let _ = layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, 0.96, 0.78);
+            }
+            let (_, th) = measure_layout(&layout);
+            return (
+                Some(make_fitted_line_run(
+                    clamp_rect,
+                    layout,
+                    layout_w,
+                    th.min(layout_h),
+                    1.0,
+                    MIN_FIT_FONT_PX,
+                    alignment,
+                    0.0,
+                )),
+                true,
+            );
+        }
+    }
+    (None, true)
+}
+
+fn fit_all_blocks(
+    dwrite: &IDWriteFactory,
+    blocks: Vec<LensTranslatedBlock>,
+    snap: &OverlaySnapshot,
+    monitor: RectF,
+) -> Vec<FittedBlock> {
+    let mut all_block_rects: Vec<RectF> = blocks.iter().map(sanitize_block_rect).collect();
+    let mut out = Vec::with_capacity(blocks.len());
+
+    for (block_idx, block) in blocks.into_iter().enumerate() {
+        let block_rect = all_block_rects[block_idx];
+        let display_text = if block.translated.trim().is_empty() {
+            block.original.as_str()
+        } else {
+            block.translated.as_str()
+        };
+        if display_text.trim().is_empty() || is_noop_translation(&block.original, &block.translated)
+        {
+            out.push(FittedBlock {
+                block,
+                paint_rect: block_rect,
+                runs: Vec::new(),
+                truncated: false,
+            });
+            continue;
+        }
+
+        let weight = map_font_weight(block.font_weight);
+        let align = map_text_alignment(block.alignment);
+        let angle_deg = if block.angle_deg.is_finite() && block.angle_deg.abs() >= 1.2 {
+            block.angle_deg.clamp(-45.0, 45.0)
+        } else {
+            0.0
+        };
+        let fallback_line = [LensLineRect {
+            x0: block_rect.left,
+            y0: block_rect.top,
+            x1: block_rect.right,
+            y1: block_rect.bottom,
+        }];
+        let effective_lines: &[LensLineRect] = if block.lines.is_empty() {
+            &fallback_line
+        } else {
+            &block.lines
+        };
+
+        let segments = split_translation_across_lines(display_text, effective_lines);
+        let mut per_line_runs = Vec::with_capacity(segments.len());
+        let mut per_line_truncated = false;
+        let mut per_line_min_font = f32::INFINITY;
+        let mut nat_font_sum = 0.0_f32;
+        let mut nat_font_cnt = 0usize;
+
+        for (line_raw, seg) in effective_lines.iter().zip(segments.iter()) {
+            if seg.trim().is_empty() {
+                continue;
+            }
+            let line_rect = sanitize_rect_f(line_raw.x0, line_raw.y0, line_raw.x1, line_raw.y1);
+            let line_nat_font = (line_rect.height().max(MIN_FIT_FONT_PX) * 0.86)
+                .clamp(MIN_FIT_FONT_PX, MAX_FIT_FONT_PX);
+            nat_font_sum += line_nat_font;
+            nat_font_cnt += 1;
+            let (run_opt, trunc) = fit_single_line_run(
+                dwrite,
+                seg,
+                line_rect,
+                weight,
+                block.alignment,
+                align,
+                angle_deg,
+                block_idx,
+                &all_block_rects,
+                snap,
+                monitor,
+            );
+            per_line_truncated |= trunc;
+            if let Some(run) = run_opt {
+                per_line_min_font = per_line_min_font.min(run.font_size);
+                per_line_runs.push(run);
+            }
+        }
+
+        let natural_line_font = if nat_font_cnt > 0 {
+            nat_font_sum / nat_font_cnt as f32
+        } else {
+            (block_rect.height() / block.line_count.max(1) as f32 * 0.86)
+                .clamp(MIN_FIT_FONT_PX, MAX_FIT_FONT_PX)
+        };
+        let min_font_seen = if per_line_min_font.is_finite() {
+            per_line_min_font
+        } else {
+            0.0
+        };
+
+        let (final_runs, final_truncated) = if is_uniform_paragraph(effective_lines, angle_deg)
+            && (per_line_truncated || min_font_seen < 0.72 * natural_line_font)
+        {
+            let (para_run, para_trunc) = fit_paragraph_reflow(
+                dwrite,
+                display_text,
+                block_rect,
+                natural_line_font,
+                weight,
+                block.alignment,
+                align,
+                block_idx,
+                &all_block_rects,
+                snap,
+                monitor,
+            );
+            let use_para = match &para_run {
+                Some(pr) => {
+                    (per_line_truncated && !para_trunc)
+                        || (!para_trunc && pr.font_size > min_font_seen + 0.25)
+                }
+                None => false,
+            };
+            if use_para {
+                (para_run.into_iter().collect(), para_trunc)
+            } else {
+                (per_line_runs, per_line_truncated)
+            }
+        } else {
+            (per_line_runs, per_line_truncated)
+        };
+
+        let paint_rect = final_runs
+            .iter()
+            .fold(block_rect, |acc, r| rect_union(acc, r.rect));
+        all_block_rects[block_idx] = paint_rect;
+        out.push(FittedBlock {
+            block,
+            paint_rect,
+            runs: final_runs,
+            truncated: final_truncated,
+        });
+    }
+
+    out
+}
+
+#[cfg(test)]
 fn expand_pill_rect(orig: RectF, target_w: f32, target_h: f32, monitor: RectF) -> RectF {
     let safe_coord = |v: f32, fallback: f32| -> f32 {
         if v.is_finite() {
@@ -1783,7 +2965,9 @@ fn hit_test_block(blocks: &[FittedBlock], x: f32, y: f32) -> Option<usize> {
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, fb)| fb.paint_rect.contains(x, y))
+        .find(|(_, fb)| {
+            fb.paint_rect.contains(x, y) || fb.runs.iter().any(|r| r.rect.contains(x, y))
+        })
         .map(|(idx, _)| idx)
 }
 
@@ -1841,6 +3025,45 @@ fn create_text_format(
     Ok(fmt)
 }
 
+fn create_lens_text_format(
+    dwrite: &IDWriteFactory,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    stretch: DWRITE_FONT_STRETCH,
+    align: DWRITE_TEXT_ALIGNMENT,
+    wrap: bool,
+) -> Result<IDWriteTextFormat, String> {
+    let safe_size = if size.is_finite() {
+        size.clamp(1.0, 256.0)
+    } else {
+        MIN_FIT_FONT_PX
+    };
+    let resolved = resolve_font_family(dwrite, &[FONT_FAMILY, "Segoe UI"]);
+    let wide_family: Vec<u16> = resolved.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide_family` and `w!("en-us")` are valid null-terminated UTF-16 strings.
+    unsafe {
+        let fmt = dwrite
+            .CreateTextFormat(
+                PCWSTR(wide_family.as_ptr()),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                stretch,
+                safe_size,
+                w!("en-us"),
+            )
+            .map_err(|e| format!("CreateTextFormat failed: {e}"))?;
+        let _ = fmt.SetWordWrapping(if wrap {
+            DWRITE_WORD_WRAPPING_WRAP
+        } else {
+            DWRITE_WORD_WRAPPING_NO_WRAP
+        });
+        let _ = fmt.SetTextAlignment(align);
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        Ok(fmt)
+    }
+}
+
 fn create_text_layout(
     dwrite: &IDWriteFactory,
     format: &IDWriteTextFormat,
@@ -1848,8 +3071,18 @@ fn create_text_layout(
     max_w: f32,
     max_h: f32,
 ) -> Result<IDWriteTextLayout, String> {
+    let safe_w = if max_w.is_finite() {
+        max_w.clamp(1.0, 1e6)
+    } else {
+        1.0
+    };
+    let safe_h = if max_h.is_finite() {
+        max_h.clamp(1.0, 1e6)
+    } else {
+        1.0
+    };
     let wide: Vec<u16> = text.encode_utf16().collect();
-    unsafe { dwrite.CreateTextLayout(&wide, format, max_w.max(1.0), max_h.max(1.0)) }
+    unsafe { dwrite.CreateTextLayout(&wide, format, safe_w, safe_h) }
         .map_err(|e| format!("CreateTextLayout failed: {e}"))
 }
 
@@ -1933,11 +3166,16 @@ mod tests {
                 y0,
                 x1,
                 y1,
+                lines: vec![LensLineRect { x0, y0, x1, y1 }],
                 original: "a".to_string(),
                 translated: "b".to_string(),
                 line_count: 1,
                 bg_rgb: [0, 0, 0],
                 fg_rgb: [255, 255, 255],
+                alignment: LensTextAlignment::Left,
+                font_weight: LensFontWeight::Normal,
+                bg_regime: BackgroundRegime::Flat,
+                angle_deg: 0.0,
             },
             paint_rect: RectF {
                 left: x0,
@@ -1945,13 +3183,322 @@ mod tests {
                 right: x1,
                 bottom: y1,
             },
-            tight: false,
-            layout: None,
+            runs: Vec::new(),
+            truncated: false,
         };
         let blocks = vec![mk(10.0, 10.0, 120.0, 50.0), mk(80.0, 20.0, 200.0, 60.0)];
         assert_eq!(hit_test_block(&blocks, 30.0, 30.0), Some(0));
         assert_eq!(hit_test_block(&blocks, 100.0, 35.0), Some(1));
         assert_eq!(hit_test_block(&blocks, 5.0, 5.0), None);
+    }
+
+    #[test]
+    fn is_uniform_paragraph_distinguishes_uniform_irregular_and_rotated_blocks() {
+        let uniform = [
+            LensLineRect {
+                x0: 40.0,
+                y0: 20.0,
+                x1: 340.0,
+                y1: 40.0,
+            },
+            LensLineRect {
+                x0: 42.0,
+                y0: 44.0,
+                x1: 330.0,
+                y1: 64.0,
+            },
+            LensLineRect {
+                x0: 40.0,
+                y0: 68.0,
+                x1: 180.0,
+                y1: 88.0,
+            },
+        ];
+        assert!(is_uniform_paragraph(&uniform, 0.0));
+        assert!(is_uniform_paragraph(&uniform, 0.8));
+        assert!(!is_uniform_paragraph(&uniform, 1.5));
+        assert!(!is_uniform_paragraph(&uniform, -3.0));
+        assert!(!is_uniform_paragraph(&uniform, f32::NAN));
+        assert!(!is_uniform_paragraph(&uniform[..1], 0.0));
+
+        // Staggered left edges (> 16 px apart) should not be treated as a uniform paragraph.
+        let staggered = [
+            LensLineRect {
+                x0: 40.0,
+                y0: 20.0,
+                x1: 340.0,
+                y1: 40.0,
+            },
+            LensLineRect {
+                x0: 90.0,
+                y0: 44.0,
+                x1: 340.0,
+                y1: 64.0,
+            },
+            LensLineRect {
+                x0: 40.0,
+                y0: 68.0,
+                x1: 240.0,
+                y1: 88.0,
+            },
+        ];
+        assert!(!is_uniform_paragraph(&staggered, 0.0));
+
+        // Short non-last line (< 0.65 * max_w) should stay in per-line mode.
+        let irregular = [
+            LensLineRect {
+                x0: 40.0,
+                y0: 20.0,
+                x1: 340.0,
+                y1: 40.0,
+            },
+            LensLineRect {
+                x0: 40.0,
+                y0: 44.0,
+                x1: 160.0,
+                y1: 64.0,
+            },
+            LensLineRect {
+                x0: 40.0,
+                y0: 68.0,
+                x1: 300.0,
+                y1: 88.0,
+            },
+        ];
+        assert!(!is_uniform_paragraph(&irregular, 0.0));
+    }
+
+    #[test]
+    fn compose_run_transform_preserves_pivots_alignment_and_finite_safety() {
+        let apply = |m: Matrix3x2, x: f32, y: f32| -> (f32, f32) {
+            (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32)
+        };
+        let rect = RectF::new(100.0, 50.0, 200.0, 70.0);
+        let sx = 0.85_f32;
+        let layout_w = rect.width() / sx;
+
+        // Left, Center, and Right alignments must ALWAYS pivot at `rect.center_x()` and map
+        // `[text_x, text_x + layout_w]` identically onto `[rect.left, rect.right]` under both
+        // horizontal condensation (`scale_x < 1.0`) and combined rotation (`angle_deg != 0.0`).
+        for align in [
+            LensTextAlignment::Left,
+            LensTextAlignment::Center,
+            LensTextAlignment::Right,
+        ] {
+            let (pivot_x, text_x) = alignment_pivot_and_text_x(rect, layout_w, align);
+            assert!((pivot_x - rect.center_x()).abs() < 1e-4);
+            assert!((text_x - (rect.center_x() - 0.5 * layout_w)).abs() < 1e-4);
+
+            let m = compose_run_transform(sx, 0.0, pivot_x, rect.center_y());
+            let (px, py) = apply(m, pivot_x, rect.center_y());
+            assert!((px - rect.center_x()).abs() < 1e-4);
+            assert!((py - rect.center_y()).abs() < 1e-4);
+            let (l_mapped, _) = apply(m, text_x, rect.center_y());
+            let (r_mapped, _) = apply(m, text_x + layout_w, rect.center_y());
+            assert!((l_mapped - rect.left).abs() < 1e-3);
+            assert!((r_mapped - rect.right).abs() < 1e-3);
+
+            let angle = 15.0_f32;
+            let (sin_a, cos_a) = angle.to_radians().sin_cos();
+            let half_w = 0.5 * rect.width();
+            let m_rot = compose_run_transform(sx, angle, pivot_x, rect.center_y());
+            let (rpx, rpy) = apply(m_rot, pivot_x, rect.center_y());
+            assert!((rpx - rect.center_x()).abs() < 1e-4);
+            assert!((rpy - rect.center_y()).abs() < 1e-4);
+            let (rlx, rly) = apply(m_rot, text_x, rect.center_y());
+            let (rrx, rry) = apply(m_rot, text_x + layout_w, rect.center_y());
+            assert!((rlx - (rect.center_x() - half_w * cos_a)).abs() < 1e-3);
+            assert!((rly - (rect.center_y() - half_w * sin_a)).abs() < 1e-3);
+            assert!((rrx - (rect.center_x() + half_w * cos_a)).abs() < 1e-3);
+            assert!((rry - (rect.center_y() + half_w * sin_a)).abs() < 1e-3);
+        }
+
+        // Combined condensation + rotation preserves the pivot point exactly.
+        let rot_m = compose_run_transform(0.88, 12.5, 150.0, 60.0);
+        let (rx, ry) = apply(rot_m, 150.0, 60.0);
+        assert!((rx - 150.0).abs() < 1e-4);
+        assert!((ry - 60.0).abs() < 1e-4);
+
+        // Non-finite inputs and zero scale produce finite identity-safe matrices.
+        for m in [
+            compose_run_transform(f32::NAN, f32::INFINITY, f32::NAN, 10.0),
+            compose_run_transform(0.0, 0.0, 100.0, 100.0),
+            compose_run_transform(-2.0, f32::NEG_INFINITY, 50.0, 50.0),
+        ] {
+            assert!(m.M11.is_finite() && m.M12.is_finite());
+            assert!(m.M21.is_finite() && m.M22.is_finite());
+            assert!(m.M31.is_finite() && m.M32.is_finite());
+        }
+    }
+
+    #[test]
+    fn clearance_expansion_respects_alignment_anchor_and_zero_overlap() {
+        let snap = OverlaySnapshot {
+            origin_x: 0,
+            origin_y: 0,
+            width: 600,
+            height: 200,
+            bgra: vec![240u8; 600 * 200 * 4],
+        };
+        let monitor = RectF::new(0.0, 0.0, 600.0, 200.0);
+        let left_blk = RectF::new(20.0, 50.0, 100.0, 74.0);
+        let mid_blk = RectF::new(150.0, 50.0, 250.0, 74.0);
+        let right_blk = RectF::new(300.0, 50.0, 420.0, 74.0);
+        let all = [left_blk, mid_blk, right_blk];
+
+        let clearance = compute_obstacle_clearance(mid_blk, 1, &all, &snap, monitor);
+        assert!(clearance.left >= left_blk.right + 3.9);
+        assert!(clearance.right <= right_blk.left - 3.9);
+
+        // Left alignment grows right first while keeping left anchored.
+        let exp_left = expand_rect_horizontally_in_clearance(
+            mid_blk,
+            130.0,
+            LensTextAlignment::Left,
+            clearance,
+        );
+        assert!((exp_left.left - mid_blk.left).abs() < 1e-3);
+        assert!(exp_left.right <= clearance.right + 1e-3);
+        assert!(!exp_left.intersects(left_blk) && !exp_left.intersects(right_blk));
+
+        // Right alignment grows left first while keeping right anchored.
+        let exp_right = expand_rect_horizontally_in_clearance(
+            mid_blk,
+            130.0,
+            LensTextAlignment::Right,
+            clearance,
+        );
+        assert!((exp_right.right - mid_blk.right).abs() < 1e-3);
+        assert!(exp_right.left >= clearance.left - 1e-3);
+        assert!(!exp_right.intersects(left_blk) && !exp_right.intersects(right_blk));
+
+        // Center alignment grows symmetrically around the original center.
+        let exp_center = expand_rect_horizontally_in_clearance(
+            mid_blk,
+            140.0,
+            LensTextAlignment::Center,
+            clearance,
+        );
+        assert!((exp_center.center_x() - mid_blk.center_x()).abs() < 1e-3);
+        assert!(!exp_center.intersects(left_blk) && !exp_center.intersects(right_blk));
+    }
+
+    #[test]
+    fn fit_all_blocks_tracks_incremental_expansion_and_improves_shrunk_fonts() {
+        let dwrite = crate::d2d_shared::shared_dwrite_factory().expect("DirectWrite factory");
+        let snap = OverlaySnapshot {
+            origin_x: 0,
+            origin_y: 0,
+            width: 800,
+            height: 240,
+            bgra: vec![245u8; 800 * 240 * 4],
+        };
+        let monitor = RectF::new(0.0, 0.0, 800.0, 240.0);
+
+        // Two adjacent blocks with a 60 px gap between them: both want to expand into the gap.
+        // Incremental collision tracking must guarantee their final paint_rects never overlap.
+        let block_a = LensTranslatedBlock {
+            x0: 40.0,
+            y0: 40.0,
+            x1: 140.0,
+            y1: 64.0,
+            lines: vec![LensLineRect {
+                x0: 40.0,
+                y0: 40.0,
+                x1: 140.0,
+                y1: 64.0,
+            }],
+            original: "Save".to_string(),
+            translated: "Save all changes now".to_string(),
+            line_count: 1,
+            bg_rgb: [245, 245, 245],
+            fg_rgb: [20, 20, 24],
+            alignment: LensTextAlignment::Left,
+            font_weight: LensFontWeight::Normal,
+            bg_regime: BackgroundRegime::Flat,
+            angle_deg: 0.0,
+        };
+        let block_b = LensTranslatedBlock {
+            x0: 200.0,
+            y0: 40.0,
+            x1: 300.0,
+            y1: 64.0,
+            lines: vec![LensLineRect {
+                x0: 200.0,
+                y0: 40.0,
+                x1: 300.0,
+                y1: 64.0,
+            }],
+            original: "Cancel".to_string(),
+            translated: "Discard every change".to_string(),
+            line_count: 1,
+            bg_rgb: [245, 245, 245],
+            fg_rgb: [20, 20, 24],
+            alignment: LensTextAlignment::Right,
+            font_weight: LensFontWeight::Normal,
+            bg_regime: BackgroundRegime::Flat,
+            angle_deg: 0.0,
+        };
+        let fitted = fit_all_blocks(&dwrite, vec![block_a, block_b], &snap, monitor);
+        assert_eq!(fitted.len(), 2);
+        // No-op translations must skip erasure and leave original pixels untouched.
+        assert!(is_noop_translation("it’s live", "it's live"));
+        assert!(is_noop_translation("  @notjazii  ", "@notjazii"));
+        assert!(!is_noop_translation("Hola mundo", "Hello world"));
+        assert!(
+            !fitted[0].paint_rect.intersects(fitted[1].paint_rect),
+            "adjacent expanded blocks must never overlap: {:?} vs {:?}",
+            fitted[0].paint_rect,
+            fitted[1].paint_rect
+        );
+
+        // Finding #10: when Step 1/2 shrinks below 0.78 * max_font inside a narrow box with
+        // generous free clearance, Step 3 expansion should produce a strictly larger font.
+        let narrow = LensTranslatedBlock {
+            x0: 40.0,
+            y0: 120.0,
+            x1: 120.0,
+            y1: 152.0,
+            lines: vec![LensLineRect {
+                x0: 40.0,
+                y0: 120.0,
+                x1: 120.0,
+                y1: 152.0,
+            }],
+            original: "Edit".to_string(),
+            translated: "Configuration".to_string(),
+            line_count: 1,
+            bg_rgb: [245, 245, 245],
+            fg_rgb: [20, 20, 24],
+            alignment: LensTextAlignment::Left,
+            font_weight: LensFontWeight::Normal,
+            bg_regime: BackgroundRegime::Flat,
+            angle_deg: 0.0,
+        };
+        let narrow_fitted = fit_all_blocks(&dwrite, vec![narrow], &snap, monitor);
+        let run = &narrow_fitted[0].runs[0];
+        assert!(
+            narrow_fitted[0].paint_rect.width() > 80.5,
+            "expected clearance expansion for shrunk label, got width {}",
+            narrow_fitted[0].paint_rect.width()
+        );
+        assert!(
+            run.font_size >= 18.0,
+            "expected expanded font_size >= 18.0, got {}",
+            run.font_size
+        );
+        // Verify symmetric vertical centering & non-clipping maxHeight.
+        let (tw, th) = measure_layout(&run.layout);
+        let max_w = unsafe { run.layout.GetMaxWidth() };
+        let max_h = unsafe { run.layout.GetMaxHeight() };
+        assert!(max_w >= tw - 1e-3, "max_w {max_w} < tw {tw}");
+        assert!(max_h >= th - 1e-3, "max_h {max_h} < th {th}");
+        assert!((run.text_y - (run.rect.top + (run.rect.height() - th) * 0.5)).abs() < 1e-3);
+
+        drop(fitted);
+        drop(narrow_fitted);
+        drop(dwrite);
+        crate::d2d_shared::release_thread_d2d_factories();
     }
 
     #[test]

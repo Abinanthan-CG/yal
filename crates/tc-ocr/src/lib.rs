@@ -77,6 +77,7 @@ pub struct TextBlock {
     pub y1: f32,
     pub text: String,
     pub line_count: usize,
+    pub lines: Vec<OcrLineBox>,
 }
 
 /// Loaded pure-Rust `PP-OCRv6 Small` detection + recognition engine.
@@ -223,7 +224,9 @@ impl NeuralOcrEngine {
         let mw = prob.size(3);
 
         let boxes = extract_db_boxes(map, mw, mh, sx_scale, sy_scale, width as f32, height as f32);
-        Ok(sort_and_merge_same_line_boxes(boxes))
+        Ok(sort_and_merge_same_line_boxes_with_image(
+            boxes, rgba, width, height,
+        ))
     }
 
     fn recognize_box(
@@ -438,30 +441,262 @@ fn extract_db_boxes(
     boxes
 }
 
+fn is_valid_rgba(rgba: &[u8], width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        == Some(rgba.len())
+}
+
+#[inline]
+fn pixel_luma(rgba: &[u8], width: u32, x: u32, y: u32) -> f32 {
+    let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+    0.299 * rgba[idx] as f32 + 0.587 * rgba[idx + 1] as f32 + 0.114 * rgba[idx + 2] as f32
+}
+
+fn median_f32(values: &mut [f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f32::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some(0.5 * (values[mid - 1] + values[mid]))
+    }
+}
+
+fn rgb_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dr = a[0] - b[0];
+    let dg = a[1] - b[1];
+    let db = a[2] - b[2];
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+fn sample_border_bg_rgb(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    [x0, y0, x1, y1]: [f32; 4],
+    include_sides: bool,
+) -> Option<[f32; 3]> {
+    if !is_valid_rgba(rgba, width, height)
+        || !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+    {
+        return None;
+    }
+    let max_x = (width - 1) as i64;
+    let max_y = (height - 1) as i64;
+    let x_lo = (x0.floor() as i64).clamp(0, max_x) as u32;
+    let x_hi = (x1.ceil() as i64)
+        .saturating_sub(1)
+        .clamp(x_lo as i64, max_x) as u32;
+    let y_lo = (y0.floor() as i64).clamp(0, max_y) as u32;
+    let y_hi = (y1.ceil() as i64)
+        .saturating_sub(1)
+        .clamp(y_lo as i64, max_y) as u32;
+
+    let y_above = (y0.floor() as i64).saturating_sub(2).clamp(0, max_y) as u32;
+    let y_below = (y1.ceil() as i64).saturating_add(1).clamp(0, max_y) as u32;
+
+    let mut rs = Vec::with_capacity(48);
+    let mut gs = Vec::with_capacity(48);
+    let mut bs = Vec::with_capacity(48);
+
+    let mut push_px = |x: u32, y: u32| {
+        let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+        rs.push(rgba[idx] as f32);
+        gs.push(rgba[idx + 1] as f32);
+        bs.push(rgba[idx + 2] as f32);
+    };
+
+    let x_step = ((x_hi - x_lo).saturating_add(1) / 16).max(1);
+    for y in [y_above, y_below] {
+        let mut x = x_lo;
+        loop {
+            push_px(x, y);
+            if x == x_hi {
+                break;
+            }
+            x = x.saturating_add(x_step).min(x_hi);
+        }
+    }
+
+    if include_sides {
+        let x_left = (x0.floor() as i64).saturating_sub(2).clamp(0, max_x) as u32;
+        let x_right = (x1.ceil() as i64).saturating_add(1).clamp(0, max_x) as u32;
+        let y_step = ((y_hi - y_lo).saturating_add(1) / 8).max(1);
+        for x in [x_left, x_right] {
+            let mut y = y_lo;
+            loop {
+                push_px(x, y);
+                if y == y_hi {
+                    break;
+                }
+                y = y.saturating_add(y_step).min(y_hi);
+            }
+        }
+    }
+
+    Some([
+        median_f32(&mut rs)?,
+        median_f32(&mut gs)?,
+        median_f32(&mut bs)?,
+    ])
+}
+
+fn has_vertical_divider_barrier(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    a: &TextBox,
+    b: &TextBox,
+) -> bool {
+    if width < 3
+        || height < 4
+        || !is_valid_rgba(rgba, width, height)
+        || !a.x1.is_finite()
+        || !a.y0.is_finite()
+        || !a.y1.is_finite()
+        || !b.x0.is_finite()
+        || !b.y0.is_finite()
+        || !b.y1.is_finite()
+    {
+        return false;
+    }
+    let x_lo = (a.x1.ceil() as i64).saturating_add(1).max(1);
+    let x_hi = (b.x0.floor() as i64)
+        .saturating_sub(1)
+        .min((width as i64).saturating_sub(2));
+    if x_lo > x_hi {
+        return false;
+    }
+    let y_top = a.y0.min(b.y0).floor().clamp(0.0, height as f32) as u32;
+    let y_bot = a.y1.max(b.y1).ceil().clamp(0.0, height as f32) as u32;
+    let rows = y_bot.saturating_sub(y_top);
+    if rows < 4 {
+        return false;
+    }
+
+    for x in (x_lo as u32)..=(x_hi as u32) {
+        let mut edge_rows = 0u32;
+        let mut grad_sum = 0.0f32;
+        for y in y_top..y_bot {
+            let g =
+                (pixel_luma(rgba, width, x + 1, y) - pixel_luma(rgba, width, x - 1, y)).abs() * 0.5;
+            grad_sum += g;
+            if g >= 24.0 {
+                edge_rows += 1;
+            }
+        }
+        let coverage = edge_rows as f32 / rows as f32;
+        let mean_grad = grad_sum / rows as f32;
+        if coverage >= 0.75 && mean_grad >= 28.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_horizontal_divider_barrier(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    x_ov_lo: f32,
+    x_ov_hi: f32,
+    upper_y1: f32,
+    lower_y0: f32,
+) -> bool {
+    if width < 4
+        || height < 3
+        || !is_valid_rgba(rgba, width, height)
+        || !x_ov_lo.is_finite()
+        || !x_ov_hi.is_finite()
+        || !upper_y1.is_finite()
+        || !lower_y0.is_finite()
+    {
+        return false;
+    }
+    let y_lo = (upper_y1.ceil() as i64).saturating_add(1).max(1);
+    let y_hi = (lower_y0.floor() as i64)
+        .saturating_sub(1)
+        .min((height as i64).saturating_sub(2));
+    if y_lo > y_hi {
+        return false;
+    }
+    let x_lo = x_ov_lo.floor().clamp(0.0, width as f32) as u32;
+    let x_hi = x_ov_hi.ceil().clamp(0.0, width as f32) as u32;
+    let cols = x_hi.saturating_sub(x_lo);
+    if cols < 4 {
+        return false;
+    }
+
+    for y in (y_lo as u32)..=(y_hi as u32) {
+        let mut edge_cols = 0u32;
+        let mut grad_sum = 0.0f32;
+        for x in x_lo..x_hi {
+            let g =
+                (pixel_luma(rgba, width, x, y + 1) - pixel_luma(rgba, width, x, y - 1)).abs() * 0.5;
+            grad_sum += g;
+            if g >= 24.0 {
+                edge_cols += 1;
+            }
+        }
+        let coverage = edge_cols as f32 / cols as f32;
+        let mean_grad = grad_sum / cols as f32;
+        if coverage >= 0.70 && mean_grad >= 28.0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Sort detected boxes into top-to-bottom, left-to-right reading order using a strictly
 /// transitive comparator (row-bucket clustering after total-order `y_center` sort so Rust's
 /// `slice::sort_by` can never panic on staggered baselines), then merge horizontally adjacent
 /// fragments on the same visual line.
-pub(crate) fn sort_and_merge_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
+#[cfg(test)]
+pub(crate) fn sort_and_merge_same_line_boxes(boxes: Vec<TextBox>) -> Vec<TextBox> {
+    sort_and_merge_same_line_boxes_with_image(boxes, &[], 0, 0)
+}
+
+pub(crate) fn sort_and_merge_same_line_boxes_with_image(
+    mut boxes: Vec<TextBox>,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Vec<TextBox> {
     if boxes.is_empty() {
         return boxes;
     }
 
     // Step 1: Strict total order by `(y_center, x0)` — guaranteed transitive.
     boxes.sort_by(|a, b| {
-        let ay = 0.5 * (a.y0 + a.y1);
-        let by = 0.5 * (b.y0 + b.y1);
+        let ay = 0.5 * a.y0 + 0.5 * a.y1;
+        let by = 0.5 * b.y0 + 0.5 * b.y1;
         ay.total_cmp(&by).then_with(|| a.x0.total_cmp(&b.x0))
     });
 
     // Step 2: Cluster into visual rows, then sort each row left-to-right by `x0`.
     let mut rows: Vec<(f32, f32, Vec<TextBox>)> = Vec::new();
     for b in boxes {
-        let by = 0.5 * (b.y0 + b.y1);
+        let by = 0.5 * b.y0 + 0.5 * b.y1;
         let bh = (b.y1 - b.y0).max(1.0);
         if let Some((row_y, row_h, items)) = rows.last_mut() {
             let tol = 0.5 * (*row_h).min(bh);
-            if (by - *row_y).abs() < tol {
+            if by.is_finite()
+                && bh.is_finite()
+                && row_y.is_finite()
+                && row_h.is_finite()
+                && (by - *row_y).abs() < tol
+            {
                 let n = items.len() as f32;
                 *row_y = (*row_y * n + by) / (n + 1.0);
                 *row_h = (*row_h * n + bh) / (n + 1.0);
@@ -478,22 +713,69 @@ pub(crate) fn sort_and_merge_same_line_boxes(mut boxes: Vec<TextBox>) -> Vec<Tex
         ordered.extend(row);
     }
 
+    let valid_rgba = is_valid_rgba(rgba, width, height);
     let mut merged: Vec<TextBox> = Vec::with_capacity(ordered.len());
     for b in ordered {
         if let Some(prev) = merged.last_mut() {
-            let ph = prev.y1 - prev.y0;
-            let bh = b.y1 - b.y0;
-            let py = 0.5 * (prev.y0 + prev.y1);
-            let by = 0.5 * (b.y0 + b.y1);
-            let gap = b.x0 - prev.x1;
-            let line_h = ph.max(bh);
-            if (py - by).abs() < 0.45 * line_h && gap >= -line_h && gap <= 3.0 * line_h {
-                prev.x0 = prev.x0.min(b.x0);
-                prev.y0 = prev.y0.min(b.y0);
-                prev.x1 = prev.x1.max(b.x1);
-                prev.y1 = prev.y1.max(b.y1);
-                prev.score = prev.score.max(b.score);
-                continue;
+            let coords_finite = prev.x0.is_finite()
+                && prev.y0.is_finite()
+                && prev.x1.is_finite()
+                && prev.y1.is_finite()
+                && b.x0.is_finite()
+                && b.y0.is_finite()
+                && b.x1.is_finite()
+                && b.y1.is_finite();
+            if coords_finite {
+                let prev_h = prev.y1 - prev.y0;
+                let b_h = b.y1 - b.y0;
+                let min_h = prev_h.min(b_h).max(1.0);
+                let max_h = prev_h.max(b_h);
+                let v_overlap = prev.y1.min(b.y1) - prev.y0.max(b.y0);
+                let overlap_ratio = v_overlap / min_h;
+                let height_ratio = max_h / min_h;
+                let gap = b.x0 - prev.x1;
+                let geom_ok = prev_h > 0.0
+                    && b_h > 0.0
+                    && overlap_ratio.is_finite()
+                    && height_ratio.is_finite()
+                    && gap.is_finite()
+                    && overlap_ratio >= 0.60
+                    && height_ratio <= 1.30
+                    && gap >= -0.5 * min_h
+                    && gap <= 1.45 * min_h;
+
+                let barrier = geom_ok
+                    && valid_rgba
+                    && ((gap >= 3.0
+                        && has_vertical_divider_barrier(rgba, width, height, prev, &b))
+                        || match (
+                            sample_border_bg_rgb(
+                                rgba,
+                                width,
+                                height,
+                                [prev.x0, prev.y0, prev.x1, prev.y1],
+                                false,
+                            ),
+                            sample_border_bg_rgb(
+                                rgba,
+                                width,
+                                height,
+                                [b.x0, b.y0, b.x1, b.y1],
+                                false,
+                            ),
+                        ) {
+                            (Some(bg_a), Some(bg_b)) => rgb_distance(bg_a, bg_b) >= 36.0,
+                            _ => false,
+                        });
+
+                if geom_ok && !barrier {
+                    prev.x0 = prev.x0.min(b.x0);
+                    prev.y0 = prev.y0.min(b.y0);
+                    prev.x1 = prev.x1.max(b.x1);
+                    prev.y1 = prev.y1.max(b.y1);
+                    prev.score = prev.score.max(b.score);
+                    continue;
+                }
             }
         }
         merged.push(b);
@@ -580,9 +862,46 @@ fn join_block_text(dst: &mut String, next: &str) {
     dst.push_str(trimmed);
 }
 
+fn starts_with_list_marker(text: &str) -> bool {
+    let t = text.trim_start();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        '>' | '•' | '·' | '▪' | '▫' | '▸' | '▹' | '►' | '–' | '—' | '\u{2460}'..='\u{2473}'
+    ) {
+        return true;
+    }
+    if matches!(first, '-' | '*' | '+') {
+        return t[first.len_utf8()..].starts_with(char::is_whitespace);
+    }
+    // Numbered list markers: `1. `, `2) `, `(1) `
+    let rest = t.strip_prefix('(').unwrap_or(t);
+    let digit_bytes = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digit_bytes) {
+        let after = &rest[digit_bytes..];
+        if after.starts_with(". ") || after.starts_with(") ") || after.starts_with(".\t") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Group vertically adjacent, same-column [`OcrLineBox`]es into coherent paragraph [`TextBlock`]s
 /// for fluent full-sentence translation while keeping distinct headings, buttons, and columns apart.
 pub fn group_lines_into_blocks(lines: &[OcrLineBox]) -> Vec<TextBlock> {
+    group_lines_into_blocks_with_image(lines, &[], 0, 0)
+}
+
+/// Layout-aware paragraph grouping that additionally inspects the source RGBA image to prevent
+/// merging lines separated by a horizontal UI divider or a background color jump.
+pub fn group_lines_into_blocks_with_image(
+    lines: &[OcrLineBox],
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Vec<TextBlock> {
     if lines.is_empty() {
         return Vec::new();
     }
@@ -590,8 +909,8 @@ pub fn group_lines_into_blocks(lines: &[OcrLineBox]) -> Vec<TextBlock> {
     let mut sorted: Vec<&OcrLineBox> = lines.iter().filter(|l| !l.text.trim().is_empty()).collect();
     // Strict total order by `(y_center, x0)` — guaranteed transitive for driftsort.
     sorted.sort_by(|a, b| {
-        let ay = 0.5 * (a.y0 + a.y1);
-        let by = 0.5 * (b.y0 + b.y1);
+        let ay = 0.5 * a.y0 + 0.5 * a.y1;
+        let by = 0.5 * b.y0 + 0.5 * b.y1;
         ay.total_cmp(&by).then_with(|| a.x0.total_cmp(&b.x0))
     });
 
@@ -602,52 +921,115 @@ pub fn group_lines_into_blocks(lines: &[OcrLineBox]) -> Vec<TextBlock> {
         last_line_h: f32,
         last_line_x0: f32,
         last_line_x1: f32,
+        last_bg_rgb: Option<[f32; 3]>,
     }
 
+    let valid_rgba = is_valid_rgba(rgba, width, height);
     let mut active: Vec<ActiveBlock> = Vec::with_capacity(sorted.len());
 
     for line in sorted {
+        let line_coords_finite = line.x0.is_finite()
+            && line.y0.is_finite()
+            && line.x1.is_finite()
+            && line.y1.is_finite();
         let lh = (line.y1 - line.y0).max(1.0);
         let lw = (line.x1 - line.x0).max(1.0);
+        let line_bg_rgb = if valid_rgba && line_coords_finite {
+            sample_border_bg_rgb(
+                rgba,
+                width,
+                height,
+                [line.x0, line.y0, line.x1, line.y1],
+                true,
+            )
+        } else {
+            None
+        };
 
         // Find the closest preceding open block that aligns vertically & horizontally with `line`.
+        // Bullet/numbered list items always start a fresh block so list items never fuse together.
         let mut best_idx: Option<usize> = None;
         let mut best_gap = f32::INFINITY;
 
-        for (idx, cand) in active.iter().enumerate() {
-            let avg_h = 0.5 * (cand.last_line_h + lh);
-            let height_ratio = cand.last_line_h.max(lh) / cand.last_line_h.min(lh).max(1.0);
-            if height_ratio > 1.55 {
-                continue;
-            }
-            // Must sit below the previous line (not on the exact same horizontal row as a second column).
-            let v_gap = line.y0 - cand.last_line_y1;
-            if v_gap < -0.25 * avg_h || v_gap > 0.85 * avg_h {
-                continue;
-            }
-            // Reject lines that are vertically centered on the same row.
-            let prev_cy = 0.5 * (cand.last_line_y0 + cand.last_line_y1);
-            let line_cy = 0.5 * (line.y0 + line.y1);
-            if (line_cy - prev_cy).abs() < 0.55 * avg_h {
-                continue;
-            }
+        if !starts_with_list_marker(&line.text)
+            && line_coords_finite
+            && lh.is_finite()
+            && lw.is_finite()
+        {
+            for (idx, cand) in active.iter().enumerate() {
+                if !cand.block.x0.is_finite()
+                    || !cand.block.x1.is_finite()
+                    || !cand.last_line_y0.is_finite()
+                    || !cand.last_line_y1.is_finite()
+                    || !cand.last_line_h.is_finite()
+                    || !cand.last_line_x0.is_finite()
+                    || !cand.last_line_x1.is_finite()
+                {
+                    continue;
+                }
+                let avg_h = 0.5 * cand.last_line_h + 0.5 * lh;
+                let height_ratio = cand.last_line_h.max(lh) / cand.last_line_h.min(lh).max(1.0);
+                if !avg_h.is_finite() || !height_ratio.is_finite() || height_ratio > 1.22 {
+                    continue;
+                }
+                // Must sit below the previous line (not on the exact same horizontal row as a second column).
+                let v_gap = line.y0 - cand.last_line_y1;
+                if !v_gap.is_finite() || v_gap < -0.25 * avg_h || v_gap > 0.78 * avg_h {
+                    continue;
+                }
+                // Reject lines that are vertically centered on the same row.
+                let prev_cy = 0.5 * cand.last_line_y0 + 0.5 * cand.last_line_y1;
+                let line_cy = 0.5 * line.y0 + 0.5 * line.y1;
+                if (line_cy - prev_cy).abs() < 0.55 * avg_h {
+                    continue;
+                }
 
-            let overlap = (cand.block.x1.min(line.x1) - cand.block.x0.max(line.x0)).max(0.0);
-            let min_w = (cand.block.x1 - cand.block.x0).max(1.0).min(lw);
-            let overlap_ratio = overlap / min_w;
-            let left_aligned = (cand.last_line_x0 - line.x0).abs() <= 1.8 * avg_h
-                && (cand.block.x0 - line.x0).abs() <= 2.2 * avg_h;
-            let right_or_center_overlap = overlap_ratio >= 0.50;
-            // Guard against bridging two side-by-side columns when horizontal ranges don't overlap.
-            let has_any_overlap = overlap > 0.0;
-            let last_x_overlap =
-                (cand.last_line_x1.min(line.x1) - cand.last_line_x0.max(line.x0)).max(0.0) > 0.0;
+                let overlap = (cand.block.x1.min(line.x1) - cand.block.x0.max(line.x0)).max(0.0);
+                let min_w = (cand.block.x1 - cand.block.x0).max(1.0).min(lw);
+                let overlap_ratio = overlap / min_w;
+                let left_aligned = (cand.last_line_x0 - line.x0).abs() <= 1.8 * avg_h
+                    && (cand.block.x0 - line.x0).abs() <= 2.2 * avg_h;
+                let right_or_center_overlap = overlap_ratio >= 0.50;
+                // Guard against bridging two side-by-side columns when horizontal ranges don't overlap.
+                let has_any_overlap = overlap > 0.0;
+                let last_x_overlap =
+                    (cand.last_line_x1.min(line.x1) - cand.last_line_x0.max(line.x0)).max(0.0)
+                        > 0.0;
 
-            if has_any_overlap && (left_aligned && last_x_overlap || right_or_center_overlap) {
-                let score_gap = v_gap.abs();
-                if score_gap < best_gap {
-                    best_gap = score_gap;
-                    best_idx = Some(idx);
+                if has_any_overlap && (left_aligned && last_x_overlap || right_or_center_overlap) {
+                    if valid_rgba {
+                        if let (Some(prev_bg), Some(cur_bg)) = (cand.last_bg_rgb, line_bg_rgb) {
+                            if rgb_distance(prev_bg, cur_bg) >= 36.0 {
+                                continue;
+                            }
+                        }
+                        let (ov_lo, ov_hi) = if last_x_overlap {
+                            (
+                                cand.last_line_x0.max(line.x0),
+                                cand.last_line_x1.min(line.x1),
+                            )
+                        } else {
+                            (cand.block.x0.max(line.x0), cand.block.x1.min(line.x1))
+                        };
+                        if v_gap >= 2.0
+                            && has_horizontal_divider_barrier(
+                                rgba,
+                                width,
+                                height,
+                                ov_lo,
+                                ov_hi,
+                                cand.last_line_y1,
+                                line.y0,
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                    let score_gap = v_gap.abs();
+                    if score_gap < best_gap {
+                        best_gap = score_gap;
+                        best_idx = Some(idx);
+                    }
                 }
             }
         }
@@ -660,11 +1042,13 @@ pub fn group_lines_into_blocks(lines: &[OcrLineBox]) -> Vec<TextBlock> {
             entry.block.y1 = entry.block.y1.max(line.y1);
             join_block_text(&mut entry.block.text, &line.text);
             entry.block.line_count += 1;
+            entry.block.lines.push(line.clone());
             entry.last_line_y0 = line.y0;
             entry.last_line_y1 = line.y1;
             entry.last_line_h = lh;
             entry.last_line_x0 = line.x0;
             entry.last_line_x1 = line.x1;
+            entry.last_bg_rgb = line_bg_rgb;
         } else {
             active.push(ActiveBlock {
                 block: TextBlock {
@@ -674,12 +1058,14 @@ pub fn group_lines_into_blocks(lines: &[OcrLineBox]) -> Vec<TextBlock> {
                     y1: line.y1,
                     text: line.text.trim().to_string(),
                     line_count: 1,
+                    lines: vec![line.clone()],
                 },
                 last_line_y0: line.y0,
                 last_line_y1: line.y1,
                 last_line_h: lh,
                 last_line_x0: line.x0,
                 last_line_x1: line.x1,
+                last_bg_rgb: line_bg_rgb,
             });
         }
     }
@@ -724,13 +1110,13 @@ mod tests {
                 score: 0.9,
             },
             TextBox {
-                x0: 195.0,
+                x0: 155.0,
                 y0: 80.0,
                 x1: 520.0,
                 y1: 109.0,
                 score: 0.7,
             },
-            // Separate far-right column (> 3 * line_h away)
+            // Separate far-right column (> 1.45 * min_h away)
             TextBox {
                 x0: 700.0,
                 y0: 82.0,
@@ -744,11 +1130,140 @@ mod tests {
         assert_eq!(merged.len(), 3);
         // Line 1 first
         assert!((merged[0].y0 - 12.0).abs() < 1e-3);
-        // Line 2 merged `symbols:` + right symbols across the 70px gap (< 3 * 29 = 87px)
+        // Line 2 merged close fragments across the 30px gap (<= 1.45 * 26 = 37.7px)
         assert!((merged[1].x0 - 14.0).abs() < 1e-3);
         assert!((merged[1].x1 - 520.0).abs() < 1e-3);
         // Far column stayed distinct
         assert!((merged[2].x0 - 700.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sort_and_merge_same_line_boxes_does_not_merge_2_5x_height_gap() {
+        let boxes = vec![
+            TextBox {
+                x0: 10.0,
+                y0: 20.0,
+                x1: 100.0,
+                y1: 40.0,
+                score: 0.9,
+            },
+            // 2.5 * 20 = 50px horizontal gap -> must stay separate
+            TextBox {
+                x0: 150.0,
+                y0: 20.0,
+                x1: 240.0,
+                y1: 40.0,
+                score: 0.9,
+            },
+        ];
+        let merged = sort_and_merge_same_line_boxes(boxes);
+        assert_eq!(merged.len(), 2);
+        assert!((merged[0].x1 - 100.0).abs() < 1e-3);
+        assert!((merged[1].x0 - 150.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sort_and_merge_same_line_boxes_with_image_respects_vertical_divider_and_bg_jump() {
+        let (w, h) = (200u32, 60u32);
+        let mut rgba_div = vec![255u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            let idx = ((y as usize) * (w as usize) + 90) * 4;
+            rgba_div[idx] = 40;
+            rgba_div[idx + 1] = 40;
+            rgba_div[idx + 2] = 40;
+        }
+        let boxes = vec![
+            TextBox {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 85.0,
+                y1: 40.0,
+                score: 0.9,
+            },
+            TextBox {
+                x0: 95.0,
+                y0: 20.0,
+                x1: 170.0,
+                y1: 40.0,
+                score: 0.9,
+            },
+        ];
+        // Without image, 10px <= 1.45 * 20 merges; with divider image, stays separate.
+        assert_eq!(sort_and_merge_same_line_boxes(boxes.clone()).len(), 1);
+        assert_eq!(
+            sort_and_merge_same_line_boxes_with_image(boxes.clone(), &rgba_div, w, h).len(),
+            2
+        );
+
+        // Background color jump (dark left half, white right half) prevents merge too.
+        let mut rgba_bg = vec![255u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..90u32 {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba_bg[idx] = 28;
+                rgba_bg[idx + 1] = 30;
+                rgba_bg[idx + 2] = 36;
+            }
+        }
+        assert_eq!(
+            sort_and_merge_same_line_boxes_with_image(boxes, &rgba_bg, w, h).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn group_lines_into_blocks_keeps_bullet_and_numbered_list_items_separate() {
+        let lines = vec![
+            OcrLineBox {
+                x0: 40.0,
+                y0: 20.0,
+                x1: 320.0,
+                y1: 40.0,
+                text: "> edit one part without changing the rest".to_string(),
+                score: 0.99,
+            },
+            OcrLineBox {
+                x0: 40.0,
+                y0: 46.0,
+                x1: 260.0,
+                y1: 66.0,
+                text: "> transparent backgrounds".to_string(),
+                score: 0.99,
+            },
+            OcrLineBox {
+                x0: 40.0,
+                y0: 72.0,
+                x1: 300.0,
+                y1: 92.0,
+                text: "> split images into separate layers".to_string(),
+                score: 0.99,
+            },
+            OcrLineBox {
+                x0: 40.0,
+                y0: 98.0,
+                x1: 240.0,
+                y1: 118.0,
+                text: "1. first numbered step".to_string(),
+                score: 0.99,
+            },
+            OcrLineBox {
+                x0: 40.0,
+                y0: 124.0,
+                x1: 260.0,
+                y1: 144.0,
+                text: "2. second numbered step".to_string(),
+                score: 0.99,
+            },
+        ];
+        let blocks = group_lines_into_blocks(&lines);
+        assert_eq!(
+            blocks.len(),
+            5,
+            "each bullet/numbered item must stay separate"
+        );
+        assert_eq!(blocks[0].text, "> edit one part without changing the rest");
+        assert_eq!(blocks[1].text, "> transparent backgrounds");
+        assert_eq!(blocks[4].text, "2. second numbered step");
     }
 
     #[test]
@@ -851,10 +1366,91 @@ mod tests {
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0].text, "Title Heading");
         assert_eq!(blocks[0].line_count, 1);
+        assert_eq!(blocks[0].lines.len(), 1);
         assert_eq!(blocks[1].text, "First line of the paragraph.");
         assert_eq!(blocks[1].line_count, 2);
+        assert_eq!(blocks[1].lines.len(), 2);
         assert_eq!(blocks[2].text, "日本語の文章です。");
         assert_eq!(blocks[2].line_count, 2);
+        assert_eq!(blocks[2].lines.len(), 2);
+    }
+
+    #[test]
+    fn group_lines_into_blocks_with_image_splits_on_horizontal_divider() {
+        let (w, h) = (320u32, 120u32);
+        let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+        // Draw a 1px horizontal divider at y = 50 across full width.
+        for x in 0..w {
+            let idx = (50 * (w as usize) + (x as usize)) * 4;
+            rgba[idx] = 50;
+            rgba[idx + 1] = 50;
+            rgba[idx + 2] = 50;
+        }
+        let lines = vec![
+            OcrLineBox {
+                x0: 20.0,
+                y0: 24.0,
+                x1: 260.0,
+                y1: 44.0,
+                text: "Section One".to_string(),
+                score: 0.9,
+            },
+            OcrLineBox {
+                x0: 20.0,
+                y0: 56.0,
+                x1: 260.0,
+                y1: 76.0,
+                text: "Section Two".to_string(),
+                score: 0.9,
+            },
+        ];
+        // Without image, gap = 12 <= 0.78 * 20 = 15.6 merges into 1 block.
+        assert_eq!(group_lines_into_blocks(&lines).len(), 1);
+        // With horizontal divider in image, must stay 2 separate blocks.
+        let blocks = group_lines_into_blocks_with_image(&lines, &rgba, w, h);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "Section One");
+        assert_eq!(blocks[0].lines.len(), 1);
+        assert_eq!(blocks[1].text, "Section Two");
+        assert_eq!(blocks[1].lines.len(), 1);
+    }
+
+    #[test]
+    fn group_lines_into_blocks_with_image_splits_on_background_color_jump() {
+        let (w, h) = (320u32, 120u32);
+        let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+        // Colored header bar on y < 48, white body on y >= 48.
+        for y in 0..48u32 {
+            for x in 0..w {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba[idx] = 28;
+                rgba[idx + 1] = 72;
+                rgba[idx + 2] = 148;
+            }
+        }
+        let lines = vec![
+            OcrLineBox {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 240.0,
+                y1: 40.0,
+                text: "Header Title".to_string(),
+                score: 0.95,
+            },
+            OcrLineBox {
+                x0: 20.0,
+                y0: 52.0,
+                x1: 240.0,
+                y1: 72.0,
+                text: "Body content line".to_string(),
+                score: 0.95,
+            },
+        ];
+        assert_eq!(group_lines_into_blocks(&lines).len(), 1);
+        let blocks = group_lines_into_blocks_with_image(&lines, &rgba, w, h);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "Header Title");
+        assert_eq!(blocks[1].text, "Body content line");
     }
 }
 
@@ -1004,6 +1600,64 @@ mod proptest_tests {
         }
 
         #[test]
+        fn group_lines_into_blocks_with_image_extreme_coords_invariants(
+            wild_lines in prop::collection::vec(arb_wild_line_box(), 0..=40),
+            norm_lines in prop::collection::vec(arb_norm_line_box(), 0..=40),
+            wild_boxes in prop::collection::vec(arb_wild_text_box(), 0..=32),
+            img_w in 1u32..=32,
+            img_h in 1u32..=32,
+            fill_r in any::<u8>(),
+            fill_g in any::<u8>(),
+            fill_b in any::<u8>(),
+        ) {
+            let mut rgba = vec![255u8; (img_w as usize) * (img_h as usize) * 4];
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let alt = ((i % 7) == 0) as u8;
+                px[0] = fill_r.wrapping_add(alt.wrapping_mul(90));
+                px[1] = fill_g.wrapping_add(alt.wrapping_mul(90));
+                px[2] = fill_b.wrapping_add(alt.wrapping_mul(90));
+                px[3] = 255;
+            }
+
+            // Wild lines (NaN, Inf, MIN, MAX, negative) with a real non-empty RGBA buffer.
+            let wild_expected = wild_lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+            let wild_blocks = group_lines_into_blocks_with_image(&wild_lines, &rgba, img_w, img_h);
+            let wild_sum: usize = wild_blocks.iter().map(|b| b.line_count).sum();
+            prop_assert_eq!(wild_sum, wild_expected);
+            for block in &wild_blocks {
+                prop_assert!(block.line_count >= 1);
+                prop_assert_eq!(block.lines.len(), block.line_count);
+                prop_assert!(!block.text.trim().is_empty());
+            }
+
+            // Normalized finite lines (including f32::MIN / f32::MAX) preserve exact union invariants.
+            let norm_expected = norm_lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+            let norm_blocks = group_lines_into_blocks_with_image(&norm_lines, &rgba, img_w, img_h);
+            let norm_sum: usize = norm_blocks.iter().map(|b| b.line_count).sum();
+            prop_assert_eq!(norm_sum, norm_expected);
+            for block in &norm_blocks {
+                prop_assert!(block.line_count >= 1);
+                prop_assert_eq!(block.lines.len(), block.line_count);
+                prop_assert!(!block.text.trim().is_empty());
+                prop_assert!(block.x0.is_finite() && block.y0.is_finite() && block.x1.is_finite() && block.y1.is_finite());
+                prop_assert!(block.x0 <= block.x1 && block.y0 <= block.y1);
+                let ux0 = block.lines.iter().map(|l| l.x0).fold(f32::INFINITY, f32::min);
+                let uy0 = block.lines.iter().map(|l| l.y0).fold(f32::INFINITY, f32::min);
+                let ux1 = block.lines.iter().map(|l| l.x1).fold(f32::NEG_INFINITY, f32::max);
+                let uy1 = block.lines.iter().map(|l| l.y1).fold(f32::NEG_INFINITY, f32::max);
+                prop_assert_eq!(block.x0.to_bits(), ux0.to_bits());
+                prop_assert_eq!(block.y0.to_bits(), uy0.to_bits());
+                prop_assert_eq!(block.x1.to_bits(), ux1.to_bits());
+                prop_assert_eq!(block.y1.to_bits(), uy1.to_bits());
+            }
+
+            // Also exercise same-line merge pixel sampling against the same real RGBA buffer.
+            let box_in_len = wild_boxes.len();
+            let merged = sort_and_merge_same_line_boxes_with_image(wild_boxes, &rgba, img_w, img_h);
+            prop_assert!(merged.len() <= box_in_len);
+        }
+
+        #[test]
         fn group_lines_into_blocks_invariants(
             wild_lines in prop::collection::vec(arb_wild_line_box(), 0..=40),
             norm_lines in prop::collection::vec(arb_norm_line_box(), 0..=40),
@@ -1014,6 +1668,7 @@ mod proptest_tests {
             prop_assert_eq!(wild_sum, wild_expected);
             for block in &wild_blocks {
                 prop_assert!(block.line_count >= 1);
+                prop_assert_eq!(block.lines.len(), block.line_count);
                 prop_assert!(!block.text.trim().is_empty());
             }
 
@@ -1023,9 +1678,18 @@ mod proptest_tests {
             prop_assert_eq!(norm_sum, norm_expected);
             for block in &norm_blocks {
                 prop_assert!(block.line_count >= 1);
+                prop_assert_eq!(block.lines.len(), block.line_count);
                 prop_assert!(!block.text.trim().is_empty());
                 prop_assert!(block.x0.is_finite() && block.y0.is_finite() && block.x1.is_finite() && block.y1.is_finite());
                 prop_assert!(block.x0 <= block.x1 && block.y0 <= block.y1);
+                let ux0 = block.lines.iter().map(|l| l.x0).fold(f32::INFINITY, f32::min);
+                let uy0 = block.lines.iter().map(|l| l.y0).fold(f32::INFINITY, f32::min);
+                let ux1 = block.lines.iter().map(|l| l.x1).fold(f32::NEG_INFINITY, f32::max);
+                let uy1 = block.lines.iter().map(|l| l.y1).fold(f32::NEG_INFINITY, f32::max);
+                prop_assert_eq!(block.x0.to_bits(), ux0.to_bits());
+                prop_assert_eq!(block.y0.to_bits(), uy0.to_bits());
+                prop_assert_eq!(block.x1.to_bits(), ux1.to_bits());
+                prop_assert_eq!(block.y1.to_bits(), uy1.to_bits());
             }
         }
 

@@ -512,8 +512,9 @@ pub struct Model {
     pub primary_action: Option<String>,
     /// Render as a single compact search bar (hiding list & footer until typing or expanding).
     pub compact: bool,
-    /// When `true` (e.g. Clipboard History), single-clicking a row only selects and
-    /// previews it instead of immediately activating/pasting; `Enter` activates.
+    /// When `true` (e.g. File Search, Clipboard History), single-clicking a row only selects and
+    /// previews it instead of immediately activating; double-clicking the row or pressing `Enter`
+    /// activates it.
     pub click_selects_only: bool,
     /// Optional native multi-line text editor surface (e.g. Edit Clipboard Entry).
     pub editor: Option<EditorModel>,

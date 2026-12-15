@@ -710,7 +710,8 @@ pub fn clipboard_model(
     mut image_lookup: impl FnMut(
         &ClipboardItem,
         bool,
-    ) -> Option<(u32, u32, Arc<IconBitmap>, Arc<IconBitmap>)>,
+        bool,
+    ) -> Option<(u32, u32, Option<Arc<IconBitmap>>, Arc<IconBitmap>)>,
     mut shell_icon_lookup: impl FnMut(&str) -> Option<Arc<IconBitmap>>,
 ) -> Model {
     let clamped_sel = selected.min(items.len().saturating_sub(1));
@@ -747,9 +748,13 @@ pub fn clipboard_model(
                     }
                     // Decode thumbnails for the first 32 list items plus the active selection.
                     let load_thumb = is_selected || idx < 32;
-                    if let Some((w, h, detail_bmp, row_thumb)) = image_lookup(item, load_thumb) {
+                    if let Some((w, h, detail_bmp, row_thumb)) =
+                        image_lookup(item, load_thumb, is_selected)
+                    {
                         if is_selected {
-                            selected_image_info = Some((w, h, detail_bmp));
+                            if let Some(detail_bmp) = detail_bmp {
+                                selected_image_info = Some((w, h, detail_bmp));
+                            }
                         }
                         row_bitmap = Some((format!("clip-row:{}", item.id), row_thumb));
                         format!("Image · {w}×{h}")
@@ -1536,7 +1541,7 @@ pub fn files_model(
         (badge, "Search files & folders…".to_string(), h)
     };
 
-    screen_model(
+    let mut model = screen_model(
         query,
         rows,
         clamped,
@@ -1546,7 +1551,9 @@ pub fn files_model(
         footer_hints,
         "Open",
         detail,
-    )
+    );
+    model.click_selects_only = true;
+    model
 }
 
 pub fn file_detail(row: &ResultRow) -> DetailPane {
@@ -3093,7 +3100,7 @@ mod tests {
             2,
             0,
             true,
-            |_, _| None,
+            |_, _, _| None,
             |_| None,
         );
         assert_eq!(model.rows.len(), 1);
@@ -3116,7 +3123,7 @@ mod tests {
             0,
             0,
             false,
-            |_, _| None,
+            |_, _, _| None,
             |_| None,
         );
         assert!(hidden.detail.is_none());
@@ -3271,10 +3278,25 @@ mod tests {
         assert_eq!(model.header_badge.as_deref(), Some("📁 dabin / Projects"));
         assert_eq!(model.placeholder, "Filter inside Projects…");
         assert_eq!(model.rows[0].section, "Folder Contents");
+        assert!(model.click_selects_only);
         assert!(model
             .footer_hints
             .iter()
             .any(|(k, v)| k == "Shift+Tab" && v == "Up"));
+    }
+
+    #[test]
+    fn files_model_sets_click_selects_only_for_preview_before_open() {
+        let row = ResultRow {
+            name: "readme.md".to_string(),
+            detail: "C:\\Users\\dabin\\readme.md".to_string(),
+            target: "C:\\Users\\dabin\\readme.md".to_string(),
+            is_dir: Some(false),
+            ..ResultRow::default()
+        };
+        let model = files_model("", &[row], FileType::All, None, false, 0, true, |_| None);
+        assert!(model.click_selects_only);
+        assert!(model.detail.is_some());
     }
 
     #[test]

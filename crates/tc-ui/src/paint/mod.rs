@@ -2,6 +2,7 @@
 //! DirectWrite typography in pure 1:1 DIP coordinates.
 
 mod detail;
+mod emoji_atlas;
 mod grid;
 mod overlay;
 mod rows;
@@ -43,13 +44,13 @@ use windows_numerics::{Matrix3x2, Vector2};
 use crate::d2d_shared::{
     apply_ellipsis_trimming, create_hwnd_render_target, create_round_stroke_style, d2d_rect,
     d2d_rounded, draw_line_d2d, draw_text_d2d, draw_vertical_fade_d2d, end_draw_ok,
-    fill_ellipse_d2d, fill_rect_d2d, fill_rounded_d2d, shared_d2d_factory, shared_dwrite_factory,
+    fill_ellipse_d2d, fill_rect_d2d, fill_rounded_d2d, resolved_display_font_family,
+    resolved_mono_font_family, resolved_ui_font_family, shared_d2d_factory, shared_dwrite_factory,
     stroke_ellipse_d2d, stroke_rounded_d2d, DipRect,
 };
 pub(crate) use crate::d2d_shared::{
     build_launch_ring_geometry_scaled, dwrite_format, dwrite_format_wrapped, measure_height,
-    measure_width, resolve_font_family, shortcut_keycap_tokens, to_d2d, DISPLAY_FONT_FAMILY,
-    EMOJI_FONT_FAMILY, FONT_FAMILY, MONO_FONT_FAMILY,
+    measure_width, shortcut_keycap_tokens, to_d2d, EMOJI_FONT_FAMILY,
 };
 use crate::model::{IconBitmap, IconKind, Model, MASTER_SPLIT_RATIO};
 use crate::theme::{Appearance, Color, Theme};
@@ -57,8 +58,23 @@ use crate::theme::{Appearance, Color, Theme};
 /// Maximum GPU-cached application icon bitmaps to keep RAM strictly bounded.
 const MAX_CACHED_BITMAPS: usize = 128;
 
+/// Maximum pixel dimension for GPU bitmaps retained across palette hides
+/// (keeps small app/file icons warm while releasing large clipboard/detail previews).
+const MAX_IDLE_BITMAP_EDGE_PX: u32 = 64;
+
+/// Maximum small icon bitmaps retained across palette hides.
+const MAX_IDLE_CACHED_BITMAPS: usize = 48;
+
 /// Maximum cached DirectWrite text layouts per renderer (cleared cleanly at cap or on DPI change).
 const MAX_TEXT_LAYOUT_CACHE: usize = 256;
+
+/// Maximum cached DirectWrite text layouts retained across palette hides.
+const MAX_IDLE_TEXT_LAYOUTS: usize = 192;
+
+#[inline]
+pub(super) fn should_retain_bitmap_on_hide(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= MAX_IDLE_BITMAP_EDGE_PX && height <= MAX_IDLE_BITMAP_EDGE_PX
+}
 
 /// Maximum text byte length eligible for `IDWriteTextLayout` caching.
 const MAX_CACHED_TEXT_BYTES: usize = 8192;
@@ -200,7 +216,8 @@ pub struct Renderer {
     logo_arrow: Option<ID2D1PathGeometry>,
     solid_brush: ID2D1SolidColorBrush,
     effect_brush: ID2D1SolidColorBrush,
-    bitmaps: HashMap<String, ID2D1Bitmap>,
+    bitmaps: HashMap<String, (ID2D1Bitmap, u32, u32)>,
+    emoji_atlas: Option<emoji_atlas::EmojiGlyphAtlas>,
     text_layouts: RefCell<HashMap<TextLayoutCacheKey, IDWriteTextLayout>>,
     surface_gradient: Option<(SurfaceGradientKey, ID2D1LinearGradientBrush)>,
     footer_hit_boxes: Vec<FooterHitBox>,
@@ -214,18 +231,16 @@ impl Renderer {
         let dwrite = shared_dwrite_factory()?;
         let dpi = dpi.max(96.0);
         let (target, solid_brush, last_pixel_size) =
-            create_hwnd_render_target(&factory, hwnd, dpi, false)?;
+            create_hwnd_render_target(&factory, hwnd, dpi, true)?;
         let effect_brush = unsafe {
             target
                 .CreateSolidColorBrush(&to_d2d(Color::rgba(0, 0, 0, 0)), None)
                 .map_err(|error| format!("effect brush could not be created: {error}"))?
         };
 
-        let ui_family = resolve_font_family(&dwrite, &[FONT_FAMILY, "Segoe UI"]);
-        let display_family =
-            resolve_font_family(&dwrite, &[DISPLAY_FONT_FAMILY, FONT_FAMILY, "Segoe UI"]);
-        let mono_family =
-            resolve_font_family(&dwrite, &[MONO_FONT_FAMILY, "Consolas", "Courier New"]);
+        let ui_family = resolved_ui_font_family(&dwrite);
+        let display_family = resolved_display_font_family(&dwrite);
+        let mono_family = resolved_mono_font_family(&dwrite);
         let body_size = if dpi <= 96.0 { 12.9 } else { 13.0 };
 
         let fmt = |fam, w, sz, al| dwrite_format(&dwrite, fam, w, sz, al);
@@ -447,6 +462,7 @@ impl Renderer {
             solid_brush,
             effect_brush,
             bitmaps: HashMap::new(),
+            emoji_atlas: None,
             text_layouts: RefCell::new(HashMap::with_capacity(64)),
             surface_gradient: None,
             footer_hit_boxes: Vec::new(),
@@ -459,10 +475,109 @@ impl Renderer {
         if (self.dpi - dpi).abs() > f32::EPSILON {
             self.text_layouts.borrow_mut().clear();
             self.surface_gradient = None;
+            self.emoji_atlas = None;
+            self.dpi = dpi;
+            unsafe {
+                self.target.SetDpi(dpi, dpi);
+            }
         }
-        self.dpi = dpi;
-        unsafe {
-            self.target.SetDpi(dpi, dpi);
+    }
+
+    /// Pre-warms a batch of emoji glyphs into the software-rasterized GPU sprite atlas
+    /// while hidden so the very first Emoji Picker open is instant with zero stall.
+    pub fn prewarm_emoji_batch(&mut self, glyphs: &[&str], theme: &Theme) {
+        self.ensure_emoji_batch(glyphs, theme.text);
+    }
+
+    pub(super) fn ensure_emoji_batch(&mut self, glyphs: &[&str], text_color: Color) {
+        if glyphs.is_empty() {
+            return;
+        }
+        if self
+            .emoji_atlas
+            .as_ref()
+            .is_none_or(|a| (a.dpi() - self.dpi).abs() > f32::EPSILON)
+        {
+            self.emoji_atlas =
+                emoji_atlas::EmojiGlyphAtlas::new(&self.target, self.dpi, text_color);
+        }
+        if let Some(atlas) = self.emoji_atlas.as_mut() {
+            atlas.ensure_glyphs_batch(&self.dwrite, &self.emoji_glyph_format, glyphs, text_color);
+        }
+    }
+
+    pub(super) fn draw_emoji_sprite(
+        &mut self,
+        glyph: &str,
+        center_x: f32,
+        top_y: f32,
+        text_color: Color,
+    ) -> bool {
+        if self
+            .emoji_atlas
+            .as_ref()
+            .is_none_or(|a| (a.dpi() - self.dpi).abs() > f32::EPSILON)
+        {
+            self.emoji_atlas =
+                emoji_atlas::EmojiGlyphAtlas::new(&self.target, self.dpi, text_color);
+        }
+        let Some(atlas) = self.emoji_atlas.as_mut() else {
+            return false;
+        };
+        let (tile_w, tile_h) = atlas.tile_dip_size();
+        let scale = self.dpi / 96.0;
+        let left = ((center_x - tile_w * 0.5) * scale).round() / scale;
+        let top = (top_y * scale).round() / scale;
+        let dest = d2d_rect(left, top, left + tile_w, top + tile_h);
+        atlas.draw_glyph(
+            &self.target,
+            &self.dwrite,
+            &self.emoji_glyph_format,
+            glyph,
+            dest,
+            text_color,
+        )
+    }
+
+    pub(super) fn draw_emoji_sprite_sized(
+        &mut self,
+        glyph: &str,
+        dest: DipRect,
+        text_color: Color,
+    ) -> bool {
+        if self
+            .emoji_atlas
+            .as_ref()
+            .is_none_or(|a| (a.dpi() - self.dpi).abs() > f32::EPSILON)
+        {
+            self.emoji_atlas =
+                emoji_atlas::EmojiGlyphAtlas::new(&self.target, self.dpi, text_color);
+        }
+        let Some(atlas) = self.emoji_atlas.as_mut() else {
+            return false;
+        };
+        atlas.draw_glyph(
+            &self.target,
+            &self.dwrite,
+            &self.emoji_glyph_format,
+            glyph,
+            dest.to_d2d(),
+            text_color,
+        )
+    }
+
+    /// Releases large transient GPU textures (such as clipboard/detail image previews)
+    /// and oversized layout caches when hiding the palette, while keeping the render
+    /// target, text formats, brushes, and small launcher app icons warm for instant reveal.
+    pub fn trim_for_hide(&mut self) {
+        self.bitmaps
+            .retain(|_, (_, w, h)| should_retain_bitmap_on_hide(*w, *h));
+        if self.bitmaps.len() > MAX_IDLE_CACHED_BITMAPS {
+            self.bitmaps.clear();
+        }
+        let mut layouts = self.text_layouts.borrow_mut();
+        if layouts.len() > MAX_IDLE_TEXT_LAYOUTS {
+            layouts.clear();
         }
     }
 
@@ -662,7 +777,7 @@ impl Renderer {
     }
 
     fn cached_bitmap(&mut self, key: &str, image: &IconBitmap) -> Option<ID2D1Bitmap> {
-        if let Some(existing) = self.bitmaps.get(key) {
+        if let Some((existing, _, _)) = self.bitmaps.get(key) {
             return Some(existing.clone());
         }
         let (size, pitch) = validate_icon_bitmap(image)?;
@@ -687,7 +802,8 @@ impl Renderer {
                 )
                 .ok()?
         };
-        self.bitmaps.insert(key.to_string(), bitmap.clone());
+        self.bitmaps
+            .insert(key.to_string(), (bitmap.clone(), size.width, size.height));
         Some(bitmap)
     }
 
